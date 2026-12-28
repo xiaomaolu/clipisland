@@ -25,7 +25,7 @@ fn main() {
     #[cfg(windows)]
     {
         if let Err(err) = platform_win::island_window::run_windows_app(config) {
-            eprintln!("ClipIsland startup error: {err}");
+            eprintln!("布吉岛 startup error: {err}");
             std::process::exit(1);
         }
     }
@@ -42,7 +42,7 @@ fn main() {
             .list(&ListQuery::default())
             .expect("failed to query storage");
         println!(
-            "ClipIsland core initialized (non-Windows host). Stored items: {}",
+            "布吉岛 core initialized (non-Windows host). Stored items: {}",
             page.total
         );
         println!("Build on Windows x64 (`cargo build --release`) to launch the native Win32/Direct2D Dynamic Island UI.");

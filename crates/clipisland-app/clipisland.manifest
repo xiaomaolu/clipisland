@@ -6,7 +6,7 @@
     name="ClipIsland.App"
     type="win32"
   />
-  <description>ClipIsland Native Windows Clipboard Manager</description>
+  <description>布吉岛 Native Windows Clipboard Manager</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <!-- Windows 10 and Windows 11 -->

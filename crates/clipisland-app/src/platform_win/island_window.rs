@@ -5,6 +5,7 @@ use crate::platform_win::clipboard::{
     write_rich_text, CaptureWorker, ClipboardFormats, WM_CAPTURE_READY,
 };
 use crate::platform_win::dpapi::WindowsDpapiProtector;
+use crate::platform_win::desktop_widgets;
 use crate::platform_win::drag_drop::{
     materialize_drag_image, open_url_in_browser, start_ole_drag, DragPayload,
 };
@@ -25,15 +26,17 @@ use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
 use crate::platform_win::ocr::{OcrWorker, WM_OCR_READY};
 use crate::platform_win::paste::send_direct_paste;
 use crate::platform_win::settings_window::{
-    close_settings_window, open_settings_window, resolve_dark, restore_settings,
-    take_updated_config, update_hotkey_status, update_updater_state,
-    WM_SETTINGS_ACTION_APPLY_UPDATE, WM_SETTINGS_ACTION_CHECK_UPDATE,
-    WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
-    WM_SETTINGS_ACTION_OPEN_RELEASES, WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_APPLIED,
+    close_settings_window, open_desktop_widgets_settings, open_settings_window,
+    refresh_settings_config, resolve_dark, restore_settings, take_updated_config,
+    update_hotkey_status, update_updater_state, WM_SETTINGS_ACTION_APPLY_UPDATE,
+    WM_SETTINGS_ACTION_CHECK_UPDATE, WM_SETTINGS_ACTION_CLEAR_THUMBS,
+    WM_SETTINGS_ACTION_EXPORT_CSV, WM_SETTINGS_ACTION_OPEN_RELEASES,
+    WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_APPLIED,
 };
 use crate::platform_win::tray::{
-    TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES,
-    MENU_ID_EXPORT_JSON, MENU_ID_OPEN, MENU_ID_PAUSE, MENU_ID_QUIT, MENU_ID_SETTINGS, WM_TRAY_ICON,
+    TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_DESKTOP_WIDGETS, MENU_ID_EXPORT_CSV,
+    MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON, MENU_ID_OPEN, MENU_ID_PAUSE, MENU_ID_QUIT,
+    MENU_ID_SETTINGS, WM_TRAY_ICON,
 };
 use crate::platform_win::updater::{
     apply_staged_update, UpdateEvent, UpdateWorker, WM_UPDATE_EVENT,
@@ -50,6 +53,7 @@ use clipisland_core::smart::{
 use clipisland_core::storage::{SqliteStorage, StorageLayout};
 use clipisland_core::trigger::{EdgeTriggerStateMachine, IslandVisibility, TriggerAction};
 use clipisland_core::updater::{UpdateState, RELEASES_PAGE_URL};
+use clipisland_core::widgets::DesktopWidgetConfig;
 use clipisland_core::ClipIslandEngine;
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -250,7 +254,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             class_name,
-            w!("ClipIsland"),
+            w!("布吉岛"),
             WS_POPUP,
             600,
             0,
@@ -338,6 +342,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         if config.trigger.show_icon {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+        desktop_widgets::init(hwnd, &config);
         // Event-driven trigger timer: zero idle wakeups while resting in Pill mode!
         let _ = SetTimer(hwnd, TIMER_FS_CHECK, 1500, None);
         let _ = SetTimer(hwnd, TIMER_BACKUP, 300_000, None);
@@ -352,6 +357,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         }
 
         close_settings_window();
+        desktop_widgets::shutdown();
         APP.with(|slot| {
             if let Some(rt) = slot.borrow_mut().take() {
                 detach_listener(rt.hwnd);
@@ -1106,6 +1112,126 @@ fn perform_hot_swap(rt: &mut AppRuntime, version: String, staged_exe: PathBuf) {
     }
 }
 
+fn open_desktop_settings_from_runtime(rt: &AppRuntime) {
+    let (ws, handles) = query_process_metrics();
+    let perf = rt.engine.perf_snapshot(ws, handles);
+    open_desktop_widgets_settings(
+        rt.hwnd,
+        rt.engine.config().clone(),
+        perf,
+        rt.hotkey_status,
+        rt.update_state.clone(),
+        None,
+    );
+}
+
+pub(super) fn open_desktop_settings_from_anywhere() {
+    APP.with(|slot| {
+        if let Some(ref rt) = *slot.borrow() {
+            open_desktop_settings_from_runtime(rt);
+        }
+    });
+}
+
+/// Opens the settings window on the desktop-tabs page and optionally the widget editor
+/// (`id == ""` creates a new widget).
+pub(super) fn open_widget_editor_by_id(id: &str) {
+    let launch = APP.with(|slot| {
+        slot.borrow().as_ref().map(|rt| {
+            let (ws, handles) = query_process_metrics();
+            let perf = rt.engine.perf_snapshot(ws, handles);
+            let widgets = &rt.engine.config().desktop_widgets.widgets;
+            let start_editor = if id.is_empty() {
+                Some(None)
+            } else {
+                widgets
+                    .iter()
+                    .position(|w| w.id == id)
+                    .map(|idx| Some(idx))
+            };
+            (
+                rt.hwnd,
+                rt.engine.config().clone(),
+                perf,
+                rt.hotkey_status,
+                rt.update_state.clone(),
+                start_editor,
+            )
+        })
+    });
+    if let Some((hwnd, config, perf, hotkey_status, update_state, start_editor)) = launch {
+        open_desktop_widgets_settings(hwnd, config, perf, hotkey_status, update_state, start_editor);
+    }
+}
+
+/// Persists a desktop-widget change through `engine.update_config` (atomic config save),
+/// refreshes the settings copy and re-syncs widget windows.
+fn apply_app_config_change(change: impl FnOnce(&mut AppConfig)) -> bool {
+    let mut updated: Option<AppConfig> = None;
+    APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return;
+        };
+        let mut cfg = rt.engine.config().clone();
+        change(&mut cfg);
+        let protector = WindowsDpapiProtector;
+        match rt.engine.update_config(cfg, &protector) {
+            Ok(()) => {
+                let normalized = rt.engine.config().clone();
+                refresh_settings_config(&normalized);
+                updated = Some(normalized);
+            }
+            Err(_) => {
+                rt.engine.record_error("CONFIG_SAVE_FAILED");
+            }
+        }
+    });
+    if let Some(cfg) = updated {
+        desktop_widgets::sync(&cfg);
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn persist_widget_geometry(id: &str, x: i32, y: i32, width: i32, height: i32) -> bool {
+    apply_app_config_change(|cfg| {
+        if let Some(w) = cfg.desktop_widgets.widgets.iter_mut().find(|w| w.id == id) {
+            w.x = x;
+            w.y = y;
+            w.width = width;
+            w.height = height;
+        }
+    })
+}
+
+pub(super) fn update_desktop_widget(
+    id: &str,
+    change: impl FnOnce(&mut DesktopWidgetConfig),
+) -> bool {
+    apply_app_config_change(|cfg| {
+        if let Some(w) = cfg.desktop_widgets.widgets.iter_mut().find(|w| w.id == id) {
+            change(w);
+        }
+    })
+}
+
+pub(super) fn remove_desktop_widget(id: &str) -> bool {
+    apply_app_config_change(|cfg| {
+        cfg.desktop_widgets.widgets.retain(|w| w.id != id);
+    })
+}
+
+pub(super) fn resync_desktop_widgets() {
+    let cfg = APP.with(|slot| slot.borrow().as_ref().map(|rt| rt.engine.config().clone()));
+    if let Some(cfg) = cfg {
+        desktop_widgets::sync(&cfg);
+    }
+}
+
 fn is_key_down(vk: u16) -> bool {
     unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
@@ -1335,6 +1461,8 @@ unsafe extern "system" fn wnd_proc(
                             rt.ui.dark_mode = resolve_dark(&next_cfg);
                             rt.ui.layout_mode = next_cfg.appearance.layout_mode;
                             rt.ui.low_power = next_cfg.performance.low_power;
+                            refresh_settings_config(rt.engine.config());
+                            desktop_widgets::sync(rt.engine.config());
                             rt.ui.scroll_offset = 0;
                             rt.ui.anim.sel_y_initialized = false;
                             if rt.ui.visibility == IslandVisibility::Expanded {
@@ -1574,7 +1702,7 @@ unsafe extern "system" fn wnd_proc(
                             let layout = StorageLayout::new(rt.engine.config().resolve_data_dir());
                             rt.backup = Some(std::thread::spawn(move || {
                                 if let Err(error) = SqliteStorage::backup_database(&layout) {
-                                    eprintln!("ClipIsland backup failed: {error}");
+                                    eprintln!("布吉岛 backup failed: {error}");
                                 }
                             }));
                         }
@@ -1644,6 +1772,7 @@ unsafe extern "system" fn wnd_proc(
                             render_and_present(rt);
                         }
                         MENU_ID_SETTINGS => open_settings_from_runtime(rt),
+                        MENU_ID_DESKTOP_WIDGETS => open_desktop_settings_from_runtime(rt),
                         MENU_ID_CHECK_UPDATE => {
                             open_settings_tab_from_runtime(rt, true);
                             start_update_check(rt, false);
