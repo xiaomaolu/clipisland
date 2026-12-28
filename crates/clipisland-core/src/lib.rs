@@ -8,10 +8,10 @@ pub mod search;
 pub mod storage;
 pub mod trigger;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, HistoryConfig};
 use crate::diagnostics::DiagnosticLogger;
 use crate::model::{
-    ClipboardItem, ClipboardPayload, ItemType, ListQuery, Page, PerfSnapshot, PruneReport, Result,
+    CaptureContext, ClipboardItem, ClipboardPayload, NormalizedItem, ItemType, ListQuery, Page, PerfSnapshot, PruneReport, Result,
     RuntimeState,
 };
 use crate::normalizer::{DefaultNormalizer, Normalizer};
@@ -24,6 +24,32 @@ use crate::storage::{SqliteStorage, StorageLayout};
 use chrono::Utc;
 use image::GenericImageView;
 use std::path::PathBuf;
+
+/// A single authorized capture. The worker needs neither a database connection nor the master key.
+pub struct CapturePlan {
+    context: CaptureContext,
+    history: HistoryConfig,
+    privacy: PrivacyService,
+    generation: u64,
+}
+
+pub struct PreparedCapture {
+    item: NormalizedItem,
+    generation: u64,
+}
+
+impl CapturePlan {
+    pub fn prepare(self, mut payload: ClipboardPayload) -> Result<Option<PreparedCapture>> {
+        payload.context = self.context;
+        if payload.captured_at_ms == 0 {
+            payload.captured_at_ms = Utc::now().timestamp_millis();
+        }
+        let sensitive = payload.plain_text.as_deref()
+            .is_some_and(|text| self.privacy.detect_sensitive_text(text));
+        Ok(DefaultNormalizer::new(self.history).to_item(payload, sensitive)?
+            .map(|item| PreparedCapture { item, generation: self.generation }))
+    }
+}
 
 struct DeletedSnapshot {
     item: ClipboardItem,
@@ -38,7 +64,7 @@ struct DeletedSnapshot {
 pub struct ClipIslandEngine {
     config: AppConfig,
     config_path: PathBuf,
-    normalizer: DefaultNormalizer,
+    capture_generation: u64,
     privacy: PrivacyService,
     storage: SqliteStorage,
     logger: DiagnosticLogger,
@@ -60,8 +86,18 @@ impl ClipIslandEngine {
         privacy.init_encryption(&layout.key_path, protector)?;
 
         let storage = SqliteStorage::open(layout)?;
-        let normalizer = DefaultNormalizer::new(config.history.clone());
-        let (count, db_size, _, _) = storage.stats()?;
+        // A crash may leave a mix of encrypted and plain files. The last atomically
+        // saved config determines which state to restore before serving any content.
+        let pending = storage.layout().db_dir.join("migration.pending");
+        if pending.try_exists()? {
+            let mut enabled = config.privacy.clone();
+            enabled.encrypt_db = true;
+            let mut reader = PrivacyService::new(enabled);
+            reader.init_encryption(&storage.layout().key_path, protector)?;
+            storage.migrate_encryption(&reader, &privacy)?;
+            std::fs::remove_file(pending)?;
+        }
+        let (count, db_size) = storage.database_stats()?;
 
         let state = RuntimeState {
             paused: false,
@@ -80,7 +116,7 @@ impl ClipIslandEngine {
         Ok(Self {
             config,
             config_path,
-            normalizer,
+            capture_generation: 0,
             privacy,
             storage,
             logger,
@@ -102,23 +138,29 @@ impl ClipIslandEngine {
     ) -> Result<()> {
         next.normalize();
         let encryption_changed = self.config.privacy.encrypt_db != next.privacy.encrypt_db;
-        self.normalizer.update_config(next.history.clone());
-
         if encryption_changed {
             let mut next_privacy = PrivacyService::new(next.privacy.clone());
             next_privacy.init_encryption(&self.storage.layout().key_path, protector)?;
-            self.storage
-                .migrate_encryption(&self.privacy, &next_privacy)?;
+            let pending = self.storage.layout().db_dir.join("migration.pending");
+            std::fs::write(&pending, b"1")?;
+            let reader = if next.privacy.encrypt_db { &next_privacy } else { &self.privacy };
+            if let Err(error) = self.storage.migrate_encryption(reader, &next_privacy)
+                .and_then(|_| next.save(&self.config_path))
+            {
+                if self.storage.migrate_encryption(reader, &self.privacy).is_ok() {
+                    let _ = std::fs::remove_file(pending);
+                }
+                return Err(error);
+            }
+            let _ = std::fs::remove_file(pending);
             self.privacy = next_privacy;
         } else {
+            next.save(&self.config_path)?;
             self.privacy.update_config(next.privacy.clone());
-            self.privacy
-                .init_encryption(&self.storage.layout().key_path, protector)?;
         }
-
+        self.capture_generation += 1;
         self.state.low_power = next.performance.low_power;
         self.state.encrypted = self.privacy.is_encryption_active();
-        next.save(&self.config_path)?;
         self.config = next;
         let _ = self
             .storage
@@ -128,6 +170,7 @@ impl ClipIslandEngine {
     }
 
     pub fn set_paused(&mut self, paused: bool) {
+        self.capture_generation += 1;
         self.state.paused = paused;
         self.logger
             .info(if paused { "recording_paused" } else { "recording_resumed" }, None);
@@ -152,31 +195,39 @@ impl ClipIslandEngine {
 
     /// Processes an incoming OS clipboard capture through privacy filter -> normalizer ->
     /// 30s dedup -> SQLite+Blob upsert -> category/global pruning -> thumb cache LRU limit.
-    pub fn ingest(&mut self, mut payload: ClipboardPayload) -> Result<Option<ClipboardItem>> {
+    pub fn ingest(&mut self, payload: ClipboardPayload) -> Result<Option<ClipboardItem>> {
+        let Some(plan) = self.plan_capture(payload.context.clone()) else { return Ok(None) };
+        let Some(capture) = plan.prepare(payload)? else { return Ok(None) };
+        self.commit_capture(capture)
+    }
+
+    pub fn plan_capture(&mut self, context: CaptureContext) -> Option<CapturePlan> {
         if self.state.paused {
-            return Ok(None);
+            return None;
         }
-        if !self.privacy.should_record(&payload.context) {
-            self.state.recording_excluded = true;
+        self.state.recording_excluded = !self.privacy.should_record(&context);
+        if self.state.recording_excluded {
             self.logger.info("capture_excluded_by_privacy", None);
+            return None;
+        }
+        Some(CapturePlan {
+            context,
+            history: self.config.history.clone(),
+            privacy: PrivacyService::new(self.config.privacy.clone()),
+            generation: self.capture_generation,
+        })
+    }
+
+    pub fn capture_is_current(&self, plan: &CapturePlan) -> bool {
+        !self.state.paused && self.capture_generation == plan.generation
+    }
+
+    pub fn commit_capture(&mut self, capture: PreparedCapture) -> Result<Option<ClipboardItem>> {
+        if self.state.paused || self.capture_generation != capture.generation {
             return Ok(None);
         }
-        self.state.recording_excluded = false;
-
-        if payload.captured_at_ms == 0 {
-            payload.captured_at_ms = Utc::now().timestamp_millis();
-        }
-
-        let sensitive = payload
-            .plain_text
-            .as_deref()
-            .map(|t| self.privacy.detect_sensitive_text(t))
-            .unwrap_or(false);
-
-        let Some(norm) = self.normalizer.to_item(payload, sensitive)? else {
-            return Ok(None);
-        };
-
+        let norm = capture.item;
+        let has_thumb = norm.image_thumb_png.is_some();
         let (item, _deduped) = self
             .storage
             .upsert(norm, &self.config.history, &self.privacy)?;
@@ -184,9 +235,9 @@ impl ClipIslandEngine {
         let _ = self
             .storage
             .prune(&self.config.history, self.config.privacy.secure_delete_temp)?;
-        let _ = self
-            .storage
-            .enforce_thumb_cache_limit(self.config.performance.thumb_cache_max_bytes);
+        if has_thumb {
+            let _ = self.storage.enforce_thumb_cache_limit(self.config.performance.thumb_cache_max_bytes);
+        }
         self.refresh_counts();
         Ok(Some(self.privacy.mask_item(item)))
     }
@@ -459,7 +510,7 @@ impl ClipIslandEngine {
     }
 
     fn refresh_counts(&mut self) {
-        if let Ok((count, db_size, _, _)) = self.storage.stats() {
+        if let Ok((count, db_size)) = self.storage.database_stats() {
             self.state.item_count = count;
             self.state.db_size = db_size;
         }
@@ -488,6 +539,21 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.data_dir = Some(dir.to_path_buf());
         ClipIslandEngine::open(cfg, &PlainKeyProtector).unwrap()
+    }
+
+    #[test]
+    fn pause_invalidates_pending_work_even_after_resume() {
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+        let plan = engine.plan_capture(CaptureContext::default()).unwrap();
+        engine.set_paused(true);
+        assert!(engine.plan_capture(CaptureContext::default()).is_none());
+        engine.set_paused(false);
+        let capture = plan.prepare(ClipboardPayload {
+            plain_text: Some("pending".into()), ..Default::default()
+        }).unwrap().unwrap();
+        assert!(engine.commit_capture(capture).unwrap().is_none());
+        assert_eq!(engine.list(&ListQuery::default()).unwrap().total, 0);
     }
 
     #[test]
@@ -621,6 +687,34 @@ mod tests {
     }
 
     #[test]
+    fn recovery_preserves_original_if_snapshot_lost_its_blob() {
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+        let item = engine.ingest(ClipboardPayload {
+            plain_text: Some("example".into()), ..Default::default()
+        }).unwrap().unwrap();
+        engine.create_backup().unwrap();
+        engine.delete(&[item.id]).unwrap();
+        drop(engine);
+        let db = dir.path().join("db/clip.db");
+        let original = b"DAMAGED_TEST_DATABASE";
+        std::fs::write(&db, original).unwrap();
+        assert!(SqliteStorage::open(StorageLayout::new(dir.path().to_owned())).is_err());
+        assert_eq!(std::fs::read(db).unwrap(), original);
+    }
+
+    #[test]
+    fn non_database_io_errors_do_not_trigger_recovery() {
+        let dir = tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_owned());
+        layout.ensure_dirs().unwrap();
+        std::fs::create_dir(&layout.db_path).unwrap();
+        assert!(SqliteStorage::open(layout.clone()).is_err());
+        assert!(layout.db_path.is_dir());
+        assert_eq!(std::fs::read_dir(layout.backups_dir).unwrap().count(), 0);
+    }
+
+    #[test]
     fn tc09_rebuild_fts_index_keeps_chinese_and_english_searchable() {
         let dir = tempdir().unwrap();
         let mut engine = test_engine(dir.path());
@@ -641,6 +735,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(page.total, 1);
+    }
+
+    #[test]
+    fn interrupted_migration_restores_last_saved_setting_on_open() {
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+        let item = engine.ingest(ClipboardPayload {
+            plain_text: Some("migration example".into()), ..Default::default()
+        }).unwrap().unwrap();
+        let mut cfg = engine.config().clone();
+        cfg.privacy.encrypt_db = true;
+        engine.update_config(cfg, &PlainKeyProtector).unwrap();
+        drop(engine);
+        // Simulate a crash after converting a blob but before saving the new config.
+        std::fs::write(dir.path().join("db/migration.pending"), b"1").unwrap();
+        let reopened = test_engine(dir.path());
+        assert_eq!(reopened.read_copy_text(&item.id).unwrap(), "migration example");
+        assert!(!dir.path().join("db/migration.pending").exists());
+        let path = dir.path().join("blobs").join(item.text_ref.unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), b"migration example");
     }
 
     #[test]

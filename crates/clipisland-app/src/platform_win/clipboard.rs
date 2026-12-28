@@ -1,4 +1,6 @@
 use clipisland_core::model::{CaptureContext, ClipboardPayload};
+use clipisland_core::{CapturePlan, ClipIslandEngine, PreparedCapture};
+use std::sync::mpsc::{self, Receiver, Sender};
 use image::ImageFormat;
 use std::ffi::OsStr;
 use std::io::Cursor;
@@ -8,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, MAX_PATH};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, MAX_PATH, WPARAM};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
@@ -22,11 +24,84 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, PostMessageW, WM_APP,
 };
 
 static LAST_SELF_SEQ: AtomicU32 = AtomicU32::new(0);
 
+pub const WM_CAPTURE_READY: u32 = WM_APP + 21;
+
+struct Request {
+    sequence: u32,
+    plan: CapturePlan,
+}
+
+type CaptureResult = clipisland_core::model::Result<Option<PreparedCapture>>;
+
+/// One job at a time. While conversion is busy only the latest unread clipboard is still available.
+pub struct CaptureWorker {
+    requests: Sender<Request>,
+    results: Receiver<CaptureResult>,
+    busy: bool,
+    pending: Option<Request>,
+}
+
+impl CaptureWorker {
+    pub fn start(hwnd: HWND, formats: ClipboardFormats) -> std::io::Result<Self> {
+        let (requests, jobs) = mpsc::channel::<Request>();
+        let (tx, results) = mpsc::channel();
+        let target = hwnd.0 as isize;
+        thread::Builder::new().name("clipboard-capture".into()).spawn(move || {
+            let hwnd = HWND(target as *mut _);
+            while let Ok(job) = jobs.recv() {
+                let result = match read_current_payload(hwnd, &formats, job.sequence) {
+                    Some(payload) => job.plan.prepare(payload),
+                    None => Ok(None),
+                };
+                if tx.send(result).is_err() {
+                    break;
+                }
+                unsafe {
+                    if PostMessageW(hwnd, WM_CAPTURE_READY, WPARAM(0), LPARAM(0)).is_err() {
+                        break;
+                    }
+                }
+            }
+        })?;
+        Ok(Self { requests, results, busy: false, pending: None })
+    }
+
+    pub fn request(&mut self, engine: &mut ClipIslandEngine) {
+        self.pending = None;
+        if engine.is_paused() {
+            return;
+        }
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        if sequence != 0 && sequence == LAST_SELF_SEQ.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(plan) = engine.plan_capture(unsafe { capture_source_context() }) else { return };
+        let job = Request { sequence, plan };
+        if self.busy {
+            self.pending = Some(job);
+        } else {
+            self.busy = self.requests.send(job).is_ok();
+        }
+    }
+
+    pub fn receive(&mut self, engine: &ClipIslandEngine) -> Option<CaptureResult> {
+        let result = self.results.try_recv().ok()?;
+        self.busy = false;
+        if let Some(job) = self.pending.take() {
+            if engine.capture_is_current(&job.plan) {
+                self.busy = self.requests.send(job).is_ok();
+            }
+        }
+        Some(result)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct ClipboardFormats {
     pub self_write: u32,
     pub png: u32,
@@ -77,24 +152,24 @@ fn open_clipboard_with_retry(hwnd: HWND) -> bool {
 }
 
 /// Reads the current Windows clipboard into a `ClipboardPayload`, skipping self-writes.
-pub fn read_current_payload(hwnd: HWND, fmts: &ClipboardFormats) -> Option<ClipboardPayload> {
-    let seq = unsafe { GetClipboardSequenceNumber() };
-    if seq != 0 && seq == LAST_SELF_SEQ.load(Ordering::Relaxed) {
-        return None;
-    }
-
+fn read_current_payload(hwnd: HWND, fmts: &ClipboardFormats, sequence: u32) -> Option<ClipboardPayload> {
     if !open_clipboard_with_retry(hwnd) {
         return None;
     }
 
-    let result = unsafe {
-        if fmts.self_write != 0 && IsClipboardFormatAvailable(fmts.self_write).is_ok() {
+    let mut bmp = None;
+    let mut result = unsafe {
+        if GetClipboardSequenceNumber() != sequence
+            || (fmts.self_write != 0 && IsClipboardFormatAvailable(fmts.self_write).is_ok()) {
             None
         } else {
-            let context = capture_source_context();
             let files = read_hdrop();
             let image_bytes = if files.is_none() {
-                read_png(fmts.png).or_else(|| read_dib_as_png())
+                let png = read_png(fmts.png);
+                if png.is_none() {
+                    bmp = read_dib_as_bmp();
+                }
+                png
             } else {
                 None
             };
@@ -108,7 +183,7 @@ pub fn read_current_payload(hwnd: HWND, fmts: &ClipboardFormats) -> Option<Clipb
                 html,
                 rtf,
                 plain_text,
-                context,
+                context: CaptureContext::default(),
                 captured_at_ms: chrono::Utc::now().timestamp_millis(),
             })
         }
@@ -116,6 +191,10 @@ pub fn read_current_payload(hwnd: HWND, fmts: &ClipboardFormats) -> Option<Clipb
 
     unsafe {
         let _ = CloseClipboard();
+    }
+    // Decoding may take much longer than copying the bytes. Release the clipboard first.
+    if let (Some(payload), Some(bmp)) = (&mut result, bmp) {
+        payload.image_bytes = bmp_to_png(&bmp);
     }
     result
 }
@@ -329,7 +408,7 @@ unsafe fn read_png(png_fmt: u32) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-unsafe fn read_dib_as_png() -> Option<Vec<u8>> {
+unsafe fn read_dib_as_bmp() -> Option<Vec<u8>> {
     if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_err() {
         return None;
     }
@@ -357,7 +436,11 @@ unsafe fn read_dib_as_png() -> Option<Vec<u8>> {
     bmp.extend_from_slice(dib);
     let _ = GlobalUnlock(hglobal);
 
-    let img = image::load_from_memory_with_format(&bmp, ImageFormat::Bmp).ok()?;
+    Some(bmp)
+}
+
+fn bmp_to_png(bmp: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory_with_format(bmp, ImageFormat::Bmp).ok()?;
     let mut png = Vec::new();
     img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png).ok()?;
     Some(png)

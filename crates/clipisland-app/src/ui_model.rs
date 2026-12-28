@@ -358,6 +358,7 @@ pub struct IslandUiModel {
     pub selected_index: usize,
     pub scroll_offset: usize,
     pub preview_open: bool,
+    pub preview_left: bool,
     pub preview_pinned: bool,
     pub preview_from_hover: bool,
     pub preview_override_idx: Option<usize>,
@@ -389,6 +390,7 @@ impl Default for IslandUiModel {
             selected_index: 0,
             scroll_offset: 0,
             preview_open: false,
+            preview_left: false,
             preview_pinned: false,
             preview_from_hover: false,
             preview_override_idx: None,
@@ -457,8 +459,17 @@ impl IslandUiModel {
         }
     }
 
+    /// Extra space to the left of the main panel, shared by painting and hit testing.
+    pub fn panel_inset(&self) -> f32 {
+        if self.preview_left && !self.is_horizontal() && (self.preview_open || self.anim.preview_t > 0.001) {
+            (Self::PREVIEW_WIDTH + Self::PREVIEW_GAP) as f32
+        } else {
+            0.0
+        }
+    }
+
     /// Preview popover logical rectangle `(x, y, w, h)` relative to `(ox, oy)` (the main island top-left).
-    /// - Vertical mode: docked to the right of the island.
+    /// - Vertical mode: docked on the side with enough room.
     /// - Horizontal mode: docked directly below the horizontal shelf, centered horizontally.
     pub fn preview_rect_logical(&self) -> (f32, f32, f32, f32) {
         let (ew, eh) = self.expanded_size();
@@ -469,7 +480,11 @@ impl IslandUiModel {
             let py = eh + Self::PREVIEW_GAP as f32;
             (px, py, pw, ph)
         } else {
-            let px = ew + Self::PREVIEW_GAP as f32;
+            let px = if self.preview_left {
+                -((Self::PREVIEW_WIDTH + Self::PREVIEW_GAP) as f32)
+            } else {
+                ew + Self::PREVIEW_GAP as f32
+            };
             (px, 0.0, Self::PREVIEW_WIDTH as f32, eh)
         }
     }
@@ -572,6 +587,53 @@ impl IslandUiModel {
         (total_w, total_h)
     }
 
+    const PAGE_SIZE: usize = 200;
+
+    pub fn next_page(&self, direction: isize) -> Option<ListQuery> {
+        let loaded = self.items.len();
+        if loaded >= self.total_items {
+            return None;
+        }
+        let wrapping = direction < 0 && self.selected_index == 0;
+        let near_end = self.selected_index.max(self.scroll_offset) + self.visible_rows() + 1 >= loaded;
+        if !wrapping && !near_end {
+            return None;
+        }
+        Some(ListQuery {
+            offset: loaded,
+            limit: if wrapping { self.total_items - loaded } else { Self::PAGE_SIZE },
+            ..self.to_list_query()
+        })
+    }
+
+    pub fn reset_results(&mut self) {
+        self.items.clear();
+        self.total_items = 0;
+        self.selected_index = 0;
+        self.scroll_offset = 0;
+        self.preview_override_idx = None;
+        self.hover_preview_candidate = None;
+        self.anim.sel_y_initialized = false;
+        self.revealed_sensitive.clear();
+    }
+
+    pub fn replace_results(&mut self, items: Vec<ClipboardItem>, total: usize) {
+        let relocate = |index| self.items.get(index).and_then(|old: &ClipboardItem| {
+            items.iter().position(|item| item.id == old.id)
+        });
+        if let Some(index) = relocate(self.selected_index) {
+            self.selected_index = index;
+        }
+        if let Some(first) = relocate(self.scroll_offset) {
+            self.scroll_offset = first;
+        }
+        self.preview_override_idx = self.preview_override_idx.and_then(relocate);
+        self.hover_preview_candidate = None;
+        self.items = items;
+        self.total_items = total;
+        self.clamp_selection();
+    }
+
     pub fn to_list_query(&self) -> ListQuery {
         let item_type = match self.active_filter {
             FilterTab::Text => Some(ItemType::Text),
@@ -590,7 +652,7 @@ impl IslandUiModel {
             favorite_only: self.active_filter == FilterTab::Favorite,
             sort: self.sort_order,
             offset: 0,
-            limit: 200,
+            limit: Self::PAGE_SIZE.max(self.items.len()),
             ..Default::default()
         }
     }
@@ -682,6 +744,7 @@ impl IslandUiModel {
             self.hover_preview_candidate = None;
             self.anim.preview_target = 0.0;
         } else {
+            self.scroll_offset = self.scroll_offset.min(self.items.len().saturating_sub(self.visible_rows()));
             if self.selected_index >= self.items.len() {
                 self.selected_index = self.items.len() - 1;
             }
@@ -732,6 +795,19 @@ mod tests {
         ui.anim.toast_target = 1.0;
         ui.anim.step(1.0, None, true);
         assert_eq!(ui.current_island_size().0, 156.0);
+    }
+
+    #[test]
+    fn left_preview_keeps_the_panel_and_hit_test_in_the_same_space() {
+        let mut ui = IslandUiModel::default();
+        ui.preview_left = true;
+        assert_eq!(ui.panel_inset(), 0.0);
+        ui.preview_open = true;
+        let (x, _, width, _) = ui.preview_rect_logical();
+        assert_eq!(x + ui.panel_inset(), 0.0);
+        assert_eq!(x + width, -(IslandUiModel::PREVIEW_GAP as f32));
+        ui.layout_mode = LayoutMode::Horizontal;
+        assert_eq!(ui.panel_inset(), 0.0);
     }
 
     #[test]
@@ -807,5 +883,36 @@ mod tests {
         ui.move_selection(1);
         assert_eq!(ui.preview_override_idx, None);
         assert_eq!(ui.preview_item().map(|i| i.id.as_str()), Some("id-2"));
+    }
+
+    #[test]
+    fn new_entries_keep_selection_and_a_new_query_resets_scroll() {
+        let mut ui = IslandUiModel::default();
+        ui.replace_results((1..201).map(mock_item).collect(), 201);
+        ui.selected_index = 34;
+        ui.scroll_offset = 32;
+        ui.preview_override_idx = Some(35);
+        ui.replace_results((0..201).map(mock_item).collect(), 202);
+        assert_eq!(ui.selected_item().unwrap().id, "id-35");
+        assert_eq!(ui.preview_item().unwrap().id, "id-36");
+        assert_eq!(ui.scroll_offset, 33);
+        ui.reset_results();
+        ui.replace_results(vec![mock_item(99)], 1);
+        assert_eq!(ui.scroll_offset, 0);
+        assert_eq!(ui.selected_item().unwrap().id, "id-99");
+    }
+
+    #[test]
+    fn scroll_and_keyboard_can_reach_past_first_page() {
+        let mut ui = IslandUiModel::default();
+        ui.replace_results((0..200).map(mock_item).collect(), 801);
+        assert_eq!(ui.next_page(-1).unwrap().limit, 601);
+        assert!(ui.next_page(1).is_none());
+        ui.scroll_offset = 194;
+        assert_eq!(ui.next_page(1).unwrap().offset, 200);
+        ui.items.extend((200..400).map(mock_item));
+        ui.selected_index = 199;
+        ui.move_selection(1);
+        assert_eq!(ui.selected_item().unwrap().id, "id-200");
     }
 }

@@ -13,7 +13,10 @@ fn main() {
         config.portable_mode = true;
     }
     let config_path = config.resolve_data_dir().join("config.json");
-    let config = AppConfig::load_or_default(&config_path);
+    let portable = config.portable_mode;
+    let mut config = AppConfig::load_or_default(&config_path);
+    // A first portable launch has no config file yet.
+    config.portable_mode |= portable;
 
     #[cfg(windows)]
     {
