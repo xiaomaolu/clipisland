@@ -445,6 +445,27 @@ pub unsafe fn draw_bell(
     draw_kubai_icon(rt, KubaiIcon::Bell, x, y, 16.0, brush, stroke, active);
 }
 
+pub unsafe fn draw_inbox(
+    rt: &ID2D1RenderTarget,
+    x: f32,
+    y: f32,
+    active: bool,
+    brush: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    draw_kubai_icon(rt, KubaiIcon::Inbox, x, y, 16.0, brush, stroke, active);
+}
+
+pub unsafe fn draw_folder(
+    rt: &ID2D1RenderTarget,
+    x: f32,
+    y: f32,
+    brush: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    draw_kubai_icon(rt, KubaiIcon::Folder, x, y, 16.0, brush, stroke, false);
+}
+
 /// Draws clean bare 16x16 Kubai Icons item type marks (ZERO background box, round caps/joins).
 pub unsafe fn draw_item_bare_icon(
     rt: &ID2D1RenderTarget,
