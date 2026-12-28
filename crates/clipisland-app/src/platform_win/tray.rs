@@ -1,3 +1,4 @@
+use clipisland_core::updater::CURRENT_VERSION;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
@@ -22,6 +23,7 @@ pub const MENU_ID_EXPORT_CSV: usize = 1005;
 pub const MENU_ID_EXPORT_IMAGES: usize = 1006;
 pub const MENU_ID_CLEAR: usize = 1007;
 pub const MENU_ID_QUIT: usize = 1008;
+pub const MENU_ID_CHECK_UPDATE: usize = 1009;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -43,18 +45,24 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self, paused: bool) {
+    pub fn show_context_menu(&self, paused: bool, open_hotkey: &str) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            append_item(menu, MENU_ID_OPEN, "打开 ClipIsland (Ctrl+Shift+V)");
+            let open_label = if open_hotkey.trim().is_empty() {
+                "打开 ClipIsland".to_string()
+            } else {
+                format!("打开 ClipIsland ({open_hotkey})")
+            };
+            append_item(menu, MENU_ID_OPEN, &open_label);
             append_item(
                 menu,
                 MENU_ID_PAUSE,
                 if paused { "恢复剪贴板记录" } else { "暂停剪贴板记录" },
             );
             append_item(menu, MENU_ID_SETTINGS, "设置与性能诊断...");
+            append_item(menu, MENU_ID_CHECK_UPDATE, &format!("检查更新 (v{CURRENT_VERSION})..."));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append_item(menu, MENU_ID_EXPORT_JSON, "导出历史 (JSON)");
             append_item(menu, MENU_ID_EXPORT_CSV, "导出历史 (CSV)");
@@ -96,12 +104,12 @@ impl Drop for TrayIcon {
 
 fn build_nid(hwnd: HWND, paused: bool) -> NOTIFYICONDATAW {
     let tip = if paused {
-        "ClipIsland — 已暂停记录"
+        format!("ClipIsland v{CURRENT_VERSION} — 已暂停记录")
     } else {
-        "ClipIsland — 剪贴板监听中"
+        format!("ClipIsland v{CURRENT_VERSION} — 剪贴板监听中")
     };
     let mut tip_buf = [0u16; 128];
-    for (dst, src) in tip_buf.iter_mut().zip(OsStr::new(tip).encode_wide()) {
+    for (dst, src) in tip_buf.iter_mut().zip(OsStr::new(&tip).encode_wide()) {
         *dst = src;
     }
 

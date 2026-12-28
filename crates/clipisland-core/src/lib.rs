@@ -8,6 +8,7 @@ pub mod search;
 pub mod smart;
 pub mod storage;
 pub mod trigger;
+pub mod updater;
 
 use crate::config::{AppConfig, HistoryConfig};
 use crate::diagnostics::DiagnosticLogger;

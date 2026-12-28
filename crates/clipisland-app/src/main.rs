@@ -8,6 +8,9 @@ mod platform_win;
 use clipisland_core::config::AppConfig;
 
 fn main() {
+    #[cfg(windows)]
+    platform_win::updater::handle_post_update_startup();
+
     let mut config = AppConfig::default();
     if std::env::args().any(|a| a == "--portable") {
         config.portable_mode = true;
