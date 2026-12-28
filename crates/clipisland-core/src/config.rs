@@ -229,6 +229,8 @@ impl Default for HotkeyConfig {
 #[serde(default)]
 pub struct AppConfig {
     pub autostart: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     pub portable_mode: bool,
     pub data_dir: Option<PathBuf>,
     pub history: HistoryConfig,
@@ -243,6 +245,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             autostart: false,
+            auto_check_updates: true,
             portable_mode: false,
             data_dir: None,
             history: HistoryConfig::default(),

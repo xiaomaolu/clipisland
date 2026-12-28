@@ -17,6 +17,7 @@ rand.workspace = true
 rusqlite.workspace = true
 image.workspace = true
 directories.workspace = true
+flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3.13"

@@ -26,12 +26,17 @@ use crate::platform_win::ocr::{OcrWorker, WM_OCR_READY};
 use crate::platform_win::paste::send_direct_paste;
 use crate::platform_win::settings_window::{
     close_settings_window, open_settings_window, resolve_dark, restore_settings,
-    take_updated_config, update_hotkey_status, WM_SETTINGS_ACTION_CLEAR_THUMBS,
-    WM_SETTINGS_ACTION_EXPORT_CSV, WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_APPLIED,
+    take_updated_config, update_hotkey_status, update_updater_state,
+    WM_SETTINGS_ACTION_APPLY_UPDATE, WM_SETTINGS_ACTION_CHECK_UPDATE,
+    WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
+    WM_SETTINGS_ACTION_OPEN_RELEASES, WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_APPLIED,
 };
 use crate::platform_win::tray::{
-    TrayIcon, MENU_ID_CLEAR, MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON,
-    MENU_ID_OPEN, MENU_ID_PAUSE, MENU_ID_QUIT, MENU_ID_SETTINGS, WM_TRAY_ICON,
+    TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES,
+    MENU_ID_EXPORT_JSON, MENU_ID_OPEN, MENU_ID_PAUSE, MENU_ID_QUIT, MENU_ID_SETTINGS, WM_TRAY_ICON,
+};
+use crate::platform_win::updater::{
+    apply_staged_update, UpdateEvent, UpdateWorker, WM_UPDATE_EVENT,
 };
 use crate::ui_model::{
     format_bytes, format_relative_time, lerp, FilterTab, HoverTarget, IslandUiModel, RowAction,
@@ -44,6 +49,7 @@ use clipisland_core::smart::{
 };
 use clipisland_core::storage::{SqliteStorage, StorageLayout};
 use clipisland_core::trigger::{EdgeTriggerStateMachine, IslandVisibility, TriggerAction};
+use clipisland_core::updater::{UpdateState, RELEASES_PAGE_URL};
 use clipisland_core::ClipIslandEngine;
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -101,6 +107,7 @@ const TIMER_HOVER_PREVIEW_OPEN: usize = 6;
 const TIMER_HOVER_PREVIEW_CLOSE: usize = 7;
 const TIMER_AUTO_PASTE: usize = 8;
 const TIMER_CARET: usize = 9;
+const TIMER_STARTUP_UPDATE_CHECK: usize = 10;
 
 #[derive(Clone)]
 struct PaletteBrushes {
@@ -196,6 +203,8 @@ struct AppRuntime {
     capture: CaptureWorker,
     ocr: OcrWorker,
     preview_decoder: AsyncBitmapDecoder,
+    updater: UpdateWorker,
+    update_state: UpdateState,
     hotkey_status: HotkeyRegistrationStatus,
     backup: Option<std::thread::JoinHandle<()>>,
     tray: Option<TrayIcon>,
@@ -303,6 +312,8 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             capture: CaptureWorker::start(hwnd, formats)?,
             ocr: OcrWorker::start(hwnd)?,
             preview_decoder: AsyncBitmapDecoder::start(hwnd)?,
+            updater: UpdateWorker::start(hwnd)?,
+            update_state: UpdateState::Idle,
             hotkey_status: hk,
             backup: None,
             tray,
@@ -330,6 +341,9 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         // Event-driven trigger timer: zero idle wakeups while resting in Pill mode!
         let _ = SetTimer(hwnd, TIMER_FS_CHECK, 1500, None);
         let _ = SetTimer(hwnd, TIMER_BACKUP, 300_000, None);
+        if config.auto_check_updates {
+            let _ = SetTimer(hwnd, TIMER_STARTUP_UPDATE_CHECK, 6_000, None);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -350,6 +364,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                 let _ = KillTimer(rt.hwnd, TIMER_HOVER_PREVIEW_CLOSE);
                 let _ = KillTimer(rt.hwnd, TIMER_AUTO_PASTE);
                 let _ = KillTimer(rt.hwnd, TIMER_CARET);
+                let _ = KillTimer(rt.hwnd, TIMER_STARTUP_UPDATE_CHECK);
                 if rt.anim_timer_running {
                     let _ = KillTimer(rt.hwnd, TIMER_ANIM);
                 }
@@ -1022,9 +1037,73 @@ fn collapse_to_pill(rt: &mut AppRuntime) {
 }
 
 fn open_settings_from_runtime(rt: &AppRuntime) {
+    open_settings_tab_from_runtime(rt, false);
+}
+
+fn open_settings_tab_from_runtime(rt: &AppRuntime, open_about: bool) {
     let (ws, handles) = query_process_metrics();
     let perf = rt.engine.perf_snapshot(ws, handles);
-    open_settings_window(rt.hwnd, rt.engine.config().clone(), perf, rt.hotkey_status);
+    open_settings_window(
+        rt.hwnd,
+        rt.engine.config().clone(),
+        perf,
+        rt.hotkey_status,
+        rt.update_state.clone(),
+        open_about,
+    );
+}
+
+fn start_update_check(rt: &mut AppRuntime, silent: bool) {
+    if matches!(
+        rt.update_state,
+        UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Applying { .. }
+    ) {
+        return;
+    }
+    if !silent {
+        rt.update_state = UpdateState::Checking;
+        update_updater_state(rt.update_state.clone());
+    }
+    rt.updater.request_check(silent);
+}
+
+fn start_or_apply_update(rt: &mut AppRuntime) {
+    match rt.update_state.clone() {
+        UpdateState::Available(info) => {
+            let staging_dir = rt.engine.config().resolve_data_dir().join("updates");
+            rt.update_state = UpdateState::Downloading {
+                version: info.version.clone(),
+                downloaded: 0,
+                total: info.asset_size,
+            };
+            update_updater_state(rt.update_state.clone());
+            rt.updater.request_download(info, staging_dir);
+        }
+        UpdateState::ReadyToRestart {
+            version,
+            staged_exe,
+        } => {
+            perform_hot_swap(rt, version, staged_exe);
+        }
+        _ => {}
+    }
+}
+
+fn perform_hot_swap(rt: &mut AppRuntime, version: String, staged_exe: PathBuf) {
+    rt.update_state = UpdateState::Applying {
+        version: version.clone(),
+    };
+    update_updater_state(rt.update_state.clone());
+    let _ = rt.engine.create_backup();
+    match apply_staged_update(&staged_exe) {
+        Ok(()) => unsafe {
+            PostQuitMessage(0);
+        },
+        Err(msg) => {
+            rt.update_state = UpdateState::Error(msg);
+            update_updater_state(rt.update_state.clone());
+        }
+    }
 }
 
 fn is_key_down(vk: u16) -> bool {
@@ -1305,6 +1384,93 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_SETTINGS_ACTION_CHECK_UPDATE => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    start_update_check(rt, false);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETTINGS_ACTION_APPLY_UPDATE => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    start_or_apply_update(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETTINGS_ACTION_OPEN_RELEASES => {
+            APP.with(|slot| {
+                if let Some(ref rt) = *slot.borrow() {
+                    let url = match &rt.update_state {
+                        UpdateState::Available(info) => info.html_url.as_str(),
+                        _ => RELEASES_PAGE_URL,
+                    };
+                    let _ = open_url_in_browser(url);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_UPDATE_EVENT => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    let events = rt.updater.drain_events();
+                    for ev in events {
+                        match ev {
+                            UpdateEvent::CheckedUpToDate { checked_at, silent } => {
+                                rt.update_state = UpdateState::UpToDate { checked_at };
+                                update_updater_state(rt.update_state.clone());
+                                if !silent {
+                                    trigger_pill_toast(rt, "已是最新版本");
+                                }
+                            }
+                            UpdateEvent::CheckedAvailable { info } => {
+                                let ver = info.version.clone();
+                                rt.update_state = UpdateState::Available(info);
+                                update_updater_state(rt.update_state.clone());
+                                trigger_pill_toast(rt, &format!("新版本 v{ver}"));
+                            }
+                            UpdateEvent::Progress {
+                                version,
+                                downloaded,
+                                total,
+                            } => {
+                                rt.update_state = UpdateState::Downloading {
+                                    version,
+                                    downloaded,
+                                    total,
+                                };
+                                update_updater_state(rt.update_state.clone());
+                            }
+                            UpdateEvent::DownloadedReady {
+                                version,
+                                staged_exe,
+                            } => {
+                                rt.update_state = UpdateState::ReadyToRestart {
+                                    version: version.clone(),
+                                    staged_exe: staged_exe.clone(),
+                                };
+                                update_updater_state(rt.update_state.clone());
+                                perform_hot_swap(rt, version, staged_exe);
+                            }
+                            UpdateEvent::Failed { message, silent } => {
+                                if silent {
+                                    if matches!(rt.update_state, UpdateState::Checking) {
+                                        rt.update_state = UpdateState::Idle;
+                                        update_updater_state(rt.update_state.clone());
+                                    }
+                                } else {
+                                    rt.update_state = UpdateState::Error(message);
+                                    update_updater_state(rt.update_state.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER => {
             let id = wparam.0;
             APP.with(|slot| {
@@ -1334,6 +1500,11 @@ unsafe extern "system" fn wnd_proc(
                     } else if id == TIMER_AUTO_PASTE {
                         let _ = KillTimer(hwnd, TIMER_AUTO_PASTE);
                         send_direct_paste(rt.prev_foreground);
+                    } else if id == TIMER_STARTUP_UPDATE_CHECK {
+                        let _ = KillTimer(hwnd, TIMER_STARTUP_UPDATE_CHECK);
+                        if rt.engine.config().auto_check_updates {
+                            start_update_check(rt, true);
+                        }
                     } else if id == TIMER_CARET {
                         if rt.ui.visibility == IslandVisibility::Expanded {
                             rt.ui.caret_visible = !rt.ui.caret_visible;
@@ -1442,7 +1613,10 @@ unsafe extern "system" fn wnd_proc(
                 APP.with(|slot| {
                     if let Some(ref rt) = *slot.borrow() {
                         if let Some(ref tray) = rt.tray {
-                            tray.show_context_menu(rt.engine.is_paused());
+                            tray.show_context_menu(
+                                rt.engine.is_paused(),
+                                &rt.engine.config().hotkey.open,
+                            );
                         }
                     }
                 });
@@ -1470,6 +1644,10 @@ unsafe extern "system" fn wnd_proc(
                             render_and_present(rt);
                         }
                         MENU_ID_SETTINGS => open_settings_from_runtime(rt),
+                        MENU_ID_CHECK_UPDATE => {
+                            open_settings_tab_from_runtime(rt, true);
+                            start_update_check(rt, false);
+                        }
                         MENU_ID_EXPORT_JSON => {
                             let _ = rt.engine.export_json();
                         }

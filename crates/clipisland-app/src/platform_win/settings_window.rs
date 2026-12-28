@@ -1,8 +1,9 @@
 use crate::platform_win::dwm::{apply_window_material, is_system_dark_mode};
 use crate::platform_win::hotkey::HotkeyRegistrationStatus;
-use crate::ui_model::ThemePalette;
+use crate::ui_model::{format_bytes, ThemePalette};
 use clipisland_core::config::{AppConfig, LayoutMode, ThemeMode, TriggerConfig};
 use clipisland_core::model::PerfSnapshot;
+use clipisland_core::updater::{UpdateState, CURRENT_VERSION};
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -39,6 +40,9 @@ pub const WM_SETTINGS_APPLIED: u32 = WM_APP + 30;
 pub const WM_SETTINGS_ACTION_REBUILD_FTS: u32 = WM_APP + 31;
 pub const WM_SETTINGS_ACTION_CLEAR_THUMBS: u32 = WM_APP + 32;
 pub const WM_SETTINGS_ACTION_EXPORT_CSV: u32 = WM_APP + 33;
+pub const WM_SETTINGS_ACTION_CHECK_UPDATE: u32 = WM_APP + 34;
+pub const WM_SETTINGS_ACTION_APPLY_UPDATE: u32 = WM_APP + 35;
+pub const WM_SETTINGS_ACTION_OPEN_RELEASES: u32 = WM_APP + 36;
 
 /// Logical DIP client dimensions (automatically scaled by Per-Monitor V2 DPI so zero clipping!).
 const CLIENT_W_DIP: i32 = 700;
@@ -53,16 +57,18 @@ enum SettingsTab {
     Storage,
     Privacy,
     Perf,
+    About,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 6] = [
+    const ALL: [SettingsTab; 7] = [
         SettingsTab::Trigger,
         SettingsTab::Shortcuts,
         SettingsTab::Appearance,
         SettingsTab::Storage,
         SettingsTab::Privacy,
         SettingsTab::Perf,
+        SettingsTab::About,
     ];
 
     fn label(&self) -> &'static str {
@@ -73,6 +79,7 @@ impl SettingsTab {
             SettingsTab::Storage => "存储与限额",
             SettingsTab::Privacy => "隐私与安全",
             SettingsTab::Perf => "性能诊断",
+            SettingsTab::About => "关于与更新",
         }
     }
 }
@@ -202,6 +209,7 @@ struct SettingsState {
     config: AppConfig,
     save_failed: bool,
     hotkey_status: HotkeyRegistrationStatus,
+    update_state: UpdateState,
     perf: PerfSnapshot,
     d2d: Option<SettingsD2d>,
 }
@@ -226,12 +234,25 @@ pub fn update_hotkey_status(status: HotkeyRegistrationStatus) {
     });
 }
 
+pub fn update_updater_state(state: UpdateState) {
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            st.update_state = state;
+            unsafe {
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
+}
+
 /// Opens (or brings to front) the native Win32 + Direct2D Settings & Diagnostics window (FR-008).
 pub fn open_settings_window(
     owner_hwnd: HWND,
     config: AppConfig,
     perf: PerfSnapshot,
     hotkey_status: HotkeyRegistrationStatus,
+    update_state: UpdateState,
+    open_about: bool,
 ) {
     let existing = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
     if let Some(hwnd) = existing {
@@ -240,6 +261,10 @@ pub fn open_settings_window(
                 st.config = config;
                 st.perf = perf;
                 st.hotkey_status = hotkey_status;
+                st.update_state = update_state;
+                if open_about {
+                    st.tab = SettingsTab::About;
+                }
             }
         });
         unsafe {
@@ -335,10 +360,15 @@ pub fn open_settings_window(
             *slot.borrow_mut() = Some(SettingsState {
                 hwnd,
                 owner_hwnd,
-                tab: SettingsTab::Trigger,
+                tab: if open_about {
+                    SettingsTab::About
+                } else {
+                    SettingsTab::Trigger
+                },
                 config,
                 save_failed: false,
                 hotkey_status,
+                update_state,
                 perf,
                 d2d,
             });
@@ -553,8 +583,18 @@ unsafe extern "system" fn settings_wnd_proc(
 
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
-                    // Sidebar tab click
+                    // Sidebar tab click + bottom version badge click
                     if x < SIDEBAR_W {
+                        let win_h = st
+                            .d2d
+                            .as_ref()
+                            .map(|d| d.rt.GetSize().height)
+                            .unwrap_or(CLIENT_H_DIP as f32);
+                        if y >= win_h - 42.0 {
+                            st.tab = SettingsTab::About;
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return;
+                        }
                         let idx = ((y - 46.0) / 36.0).floor() as isize;
                         if idx >= 0 && (idx as usize) < SettingsTab::ALL.len() {
                             st.tab = SettingsTab::ALL[idx as usize];
@@ -568,6 +608,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         .as_ref()
                         .map(|d| d.rt.GetSize().width)
                         .unwrap_or(CLIENT_W_DIP as f32);
+                    let cx = SIDEBAR_W + 24.0;
                     let cr = client_w - 28.0;
 
                     // Content rows start at y = 62, each row height = 56px
@@ -710,6 +751,62 @@ unsafe extern "system" fn settings_wnd_proc(
                                 );
                             }
                         }
+                        SettingsTab::About => {
+                            let busy = matches!(
+                                st.update_state,
+                                UpdateState::Checking
+                                    | UpdateState::Downloading { .. }
+                                    | UpdateState::Applying { .. }
+                            );
+                            let has_avail = matches!(
+                                st.update_state,
+                                UpdateState::Available(_) | UpdateState::ReadyToRestart { .. }
+                            );
+                            // Action buttons inside Version Card: y in [158..190]
+                            if (156.0..=194.0).contains(&y) {
+                                if x >= cx + 16.0 && x <= cx + 156.0 && !busy {
+                                    let msg = if has_avail {
+                                        WM_SETTINGS_ACTION_APPLY_UPDATE
+                                    } else {
+                                        WM_SETTINGS_ACTION_CHECK_UPDATE
+                                    };
+                                    let _ = PostMessageW(st.owner_hwnd, msg, WPARAM(0), LPARAM(0));
+                                } else if x >= cx + 166.0 && x <= cx + 276.0 {
+                                    if has_avail && !busy {
+                                        let _ = PostMessageW(
+                                            st.owner_hwnd,
+                                            WM_SETTINGS_ACTION_CHECK_UPDATE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    } else if !has_avail {
+                                        let _ = PostMessageW(
+                                            st.owner_hwnd,
+                                            WM_SETTINGS_ACTION_OPEN_RELEASES,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                } else if has_avail && x >= cx + 286.0 && x <= cx + 396.0 {
+                                    let _ = PostMessageW(
+                                        st.owner_hwnd,
+                                        WM_SETTINGS_ACTION_OPEN_RELEASES,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            } else if (224.0..280.0).contains(&y) {
+                                st.config.auto_check_updates = !st.config.auto_check_updates;
+                                changed = true;
+                            } else if (336.0..392.0).contains(&y) {
+                                let _ = PostMessageW(
+                                    st.owner_hwnd,
+                                    WM_SETTINGS_ACTION_OPEN_RELEASES,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
                     }
 
                     if changed {
@@ -803,6 +900,8 @@ fn paint_settings(st: &SettingsState) {
             let _ = rt.EndDraw(None, None);
             return;
         };
+        let b_ok = mk_brush(rt, pal.status_ok).unwrap_or_else(|| b_accent.clone());
+        let b_warn = mk_brush(rt, pal.status_warn).unwrap_or_else(|| b_accent.clone());
 
         // Sidebar divider
         rt.DrawLine(
@@ -843,12 +942,59 @@ fn paint_settings(st: &SettingsState) {
                 D2D_RECT_F {
                     left: 20.0,
                     top: ty + 6.0,
-                    right: SIDEBAR_W - 14.0,
+                    right: SIDEBAR_W - 20.0,
                     bottom: ty + 28.0,
                 },
                 if *tab == st.tab { &b_ink1 } else { &b_ink2 },
             );
+            if *tab == SettingsTab::About && st.update_state.has_available_update() {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: SIDEBAR_W - 22.0,
+                            y: ty + 15.0,
+                        },
+                        radiusX: 3.5,
+                        radiusY: 3.5,
+                    },
+                    &b_accent,
+                );
+            }
         }
+
+        // Bottom-left persistent version badge (clickable -> jumps to About & Update tab)
+        let ver_badge_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 12.0,
+                top: win_h - 38.0,
+                right: SIDEBAR_W - 12.0,
+                bottom: win_h - 12.0,
+            },
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        rt.FillRoundedRectangle(&ver_badge_rr, &b_sel);
+        let badge_txt = if st.update_state.has_available_update() {
+            format!("v{CURRENT_VERSION} · 有新版本")
+        } else {
+            format!("版本 v{CURRENT_VERSION}")
+        };
+        draw_str(
+            rt,
+            &d2d.font_small,
+            &badge_txt,
+            D2D_RECT_F {
+                left: 20.0,
+                top: win_h - 33.0,
+                right: SIDEBAR_W - 16.0,
+                bottom: win_h - 14.0,
+            },
+            if st.update_state.has_available_update() {
+                &b_accent
+            } else {
+                &b_ink3
+            },
+        );
 
         // Section Header
         let cx = SIDEBAR_W + 24.0;
@@ -952,7 +1098,7 @@ fn paint_settings(st: &SettingsState) {
                 draw_value_row(
                     rt, d2d, cx, cr, 286.0,
                     "面板内效率快捷键",
-                    "1~9/Alt+1~9 直选 · Tab 切分类 · Ctrl+P 固定 · Ctrl+D 收藏",
+                    "Alt+1~9 直选 · Tab 切分类 · Ctrl+P 固定 · Ctrl+D 收藏",
                     "已内置",
                     &b_ink1, &b_ink3, &b_hair, &b_ink2,
                 );
@@ -1095,6 +1241,252 @@ fn paint_settings(st: &SettingsState) {
                     "清空磁盘缩略图缓存",
                     "不影响原图，下次查看图片时按需重新生成",
                     "立即清理",
+                    &b_ink1, &b_ink3, &b_hair, &b_accent,
+                );
+            }
+            SettingsTab::About => {
+                // Hero Version & Hot-Update Card
+                let card_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx,
+                        top: 64.0,
+                        right: cr,
+                        bottom: 206.0,
+                    },
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                };
+                rt.FillRoundedRectangle(&card_rr, &b_sel);
+                rt.DrawRoundedRectangle(&card_rr, &b_hair, 1.0, None);
+
+                let ver_title = format!("ClipIsland v{CURRENT_VERSION}");
+                draw_str(
+                    rt,
+                    &d2d.font_title,
+                    &ver_title,
+                    D2D_RECT_F { left: cx + 16.0, top: 76.0, right: cr - 150.0, bottom: 102.0 },
+                    &b_ink1,
+                );
+
+                let (status_badge, badge_brush) = match &st.update_state {
+                    UpdateState::Idle => ("未检查更新".to_string(), &b_ink3),
+                    UpdateState::Checking => ("正在检查…".to_string(), &b_accent),
+                    UpdateState::UpToDate { .. } => ("已是最新版本".to_string(), &b_ok),
+                    UpdateState::Available(info) => (format!("新版本 v{}", info.version), &b_accent),
+                    UpdateState::Downloading { downloaded, total, .. } => {
+                        if *total > 0 {
+                            let pct = ((*downloaded as f64 / *total as f64) * 100.0).round() as u32;
+                            (format!("下载中 {pct}%"), &b_accent)
+                        } else {
+                            ("下载中…".to_string(), &b_accent)
+                        }
+                    }
+                    UpdateState::Applying { .. } => ("正在热重启…".to_string(), &b_accent),
+                    UpdateState::ReadyToRestart { version, .. } => {
+                        (format!("v{version} 就绪"), &b_ok)
+                    }
+                    UpdateState::Error(_) => ("检查/更新失败".to_string(), &b_warn),
+                };
+                draw_str(
+                    rt,
+                    &d2d.font_val_right,
+                    &status_badge,
+                    D2D_RECT_F { left: cr - 160.0, top: 80.0, right: cr - 16.0, bottom: 102.0 },
+                    badge_brush,
+                );
+
+                draw_str(
+                    rt,
+                    &d2d.font_small,
+                    "Windows x64 原生 Direct2D · 零 WebView2 · 支持在线热更新",
+                    D2D_RECT_F { left: cx + 16.0, top: 104.0, right: cr - 16.0, bottom: 124.0 },
+                    &b_ink3,
+                );
+
+                // Status Detail or Live Progress Bar
+                match &st.update_state {
+                    UpdateState::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    } => {
+                        let bar_l = cx + 16.0;
+                        let bar_r = cr - 16.0;
+                        let track_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: bar_l,
+                                top: 130.0,
+                                right: bar_r,
+                                bottom: 136.0,
+                            },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        };
+                        rt.FillRoundedRectangle(&track_rr, &b_hair);
+                        let frac = if *total > 0 {
+                            (*downloaded as f32 / *total as f32).clamp(0.04, 1.0)
+                        } else {
+                            0.35
+                        };
+                        let fill_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: bar_l,
+                                top: 130.0,
+                                right: bar_l + (bar_r - bar_l) * frac,
+                                bottom: 136.0,
+                            },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        };
+                        rt.FillRoundedRectangle(&fill_rr, &b_accent);
+                        let prog_txt = if *total > 0 {
+                            format!(
+                                "正在下载 v{version}：{} / {}",
+                                format_bytes(*downloaded as usize),
+                                format_bytes(*total as usize)
+                            )
+                        } else {
+                            format!("正在下载 v{version}：{}", format_bytes(*downloaded as usize))
+                        };
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            &prog_txt,
+                            D2D_RECT_F { left: cx + 16.0, top: 139.0, right: cr - 16.0, bottom: 156.0 },
+                            &b_ink2,
+                        );
+                    }
+                    other => {
+                        let (detail, detail_brush) = match other {
+                            UpdateState::Idle => (
+                                "点击「手动检查更新」从 GitHub Releases 获取最新正式版".to_string(),
+                                &b_ink2,
+                            ),
+                            UpdateState::Checking => (
+                                "正在连接 GitHub Releases（自动适配系统代理）…".to_string(),
+                                &b_ink2,
+                            ),
+                            UpdateState::UpToDate { checked_at } => (
+                                format!("当前 v{CURRENT_VERSION} 已是最新正式版（上次检查 {checked_at}）"),
+                                &b_ink2,
+                            ),
+                            UpdateState::Available(info) => (
+                                format!(
+                                    "v{}（{}）：{}",
+                                    info.version,
+                                    format_bytes(info.asset_size as usize),
+                                    info.release_notes
+                                ),
+                                &b_ink1,
+                            ),
+                            UpdateState::Applying { version } => (
+                                format!("正在热替换 v{version} 并自动重启，所有历史数据将完整保留…"),
+                                &b_accent,
+                            ),
+                            UpdateState::ReadyToRestart { version, .. } => (
+                                format!("v{version} 已校验完成，点击「立即热更新重启」生效"),
+                                &b_ok,
+                            ),
+                            UpdateState::Error(msg) => (msg.clone(), &b_warn),
+                            UpdateState::Downloading { .. } => unreachable!(),
+                        };
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            &detail,
+                            D2D_RECT_F { left: cx + 16.0, top: 128.0, right: cr - 16.0, bottom: 150.0 },
+                            detail_brush,
+                        );
+                    }
+                }
+
+                // Action Buttons Row (y = 158..190)
+                let busy = matches!(
+                    st.update_state,
+                    UpdateState::Checking
+                        | UpdateState::Downloading { .. }
+                        | UpdateState::Applying { .. }
+                );
+                let has_avail = matches!(
+                    st.update_state,
+                    UpdateState::Available(_) | UpdateState::ReadyToRestart { .. }
+                );
+                let primary_lbl = match &st.update_state {
+                    UpdateState::Available(_) => "立即下载并热更新",
+                    UpdateState::ReadyToRestart { .. } => "立即热更新重启",
+                    UpdateState::Checking => "检查中…",
+                    UpdateState::Downloading { .. } => "下载中…",
+                    UpdateState::Applying { .. } => "热重启中…",
+                    _ => "手动检查更新",
+                };
+                let btn1 = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx + 16.0,
+                        top: 158.0,
+                        right: cx + 156.0,
+                        bottom: 190.0,
+                    },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                rt.FillRoundedRectangle(&btn1, if busy { &b_hair } else { &b_accent });
+                draw_str(
+                    rt,
+                    &d2d.font_seg_center,
+                    primary_lbl,
+                    btn1.rect,
+                    if busy { &b_ink3 } else { &b_white },
+                );
+
+                let btn2_lbl = if has_avail { "重新检查" } else { "打开发布页" };
+                let btn2 = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx + 166.0,
+                        top: 158.0,
+                        right: cx + 276.0,
+                        bottom: 190.0,
+                    },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                rt.DrawRoundedRectangle(&btn2, &b_hair, 1.0, None);
+                draw_str(rt, &d2d.font_seg_center, btn2_lbl, btn2.rect, &b_ink2);
+
+                if has_avail {
+                    let btn3 = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx + 286.0,
+                            top: 158.0,
+                            right: cx + 396.0,
+                            bottom: 190.0,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    rt.DrawRoundedRectangle(&btn3, &b_hair, 1.0, None);
+                    draw_str(rt, &d2d.font_seg_center, "打开发布页", btn3.rect, &b_ink2);
+                }
+
+                // Auto-check toggle & safety details below card
+                draw_switch_row(
+                    rt, d2d, cx, cr, 224.0,
+                    "启动时自动检查更新",
+                    "启动后在后台静默检查 GitHub Releases，有新版本时轻提示",
+                    st.config.auto_check_updates,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+                draw_value_row(
+                    rt, d2d, cx, cr, 280.0,
+                    "热更新与数据安全",
+                    "升级前自动备份数据库，完整保留历史与便携模式配置，失败自动回滚",
+                    "PE 原子热替换",
+                    &b_ink1, &b_ink3, &b_hair, &b_ink2,
+                );
+                draw_value_row(
+                    rt, d2d, cx, cr, 336.0,
+                    "开源项目仓库",
+                    "github.com/xiaomaolu/clipisland（点击前往 Releases）",
+                    "查看更新日志",
                     &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
             }

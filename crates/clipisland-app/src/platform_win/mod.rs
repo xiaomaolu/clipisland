@@ -13,3 +13,4 @@ pub mod ocr;
 pub mod paste;
 pub mod settings_window;
 pub mod tray;
+pub mod updater;
