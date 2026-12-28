@@ -1,27 +1,33 @@
 use crate::platform_win::autostart::set_autostart;
-use crate::platform_win::bitmap_cache::D2dBitmapLru;
+use crate::platform_win::bitmap_cache::{AsyncBitmapDecoder, D2dBitmapLru, WM_PREVIEW_BMP_READY};
 use crate::platform_win::clipboard::{
-    attach_listener, detach_listener, CaptureWorker, WM_CAPTURE_READY, write_file_drop, write_image_png,
-    write_plain_text, write_rich_text, ClipboardFormats,
+    attach_listener, detach_listener, write_file_drop, write_image_png, write_plain_text,
+    write_rich_text, CaptureWorker, ClipboardFormats, WM_CAPTURE_READY,
 };
 use crate::platform_win::dpapi::WindowsDpapiProtector;
+use crate::platform_win::drag_drop::{
+    materialize_drag_image, open_url_in_browser, start_ole_drag, DragPayload,
+};
 use crate::platform_win::dwm::{disable_dwm_frame, query_process_metrics};
 use crate::platform_win::edge_trigger::{
     detect_fullscreen_and_rdp, monitor_for_point, MouseEdgeHook, WM_EDGE_CURSOR,
 };
 use crate::platform_win::hotkey::{
-    register_default_hotkeys, unregister_all_hotkeys, HOTKEY_ID_OPEN, HOTKEY_ID_PAUSE,
+    register_configured_hotkeys, unregister_all_hotkeys, HotkeyRegistrationStatus, HOTKEY_ID_OPEN,
+    HOTKEY_ID_PAUSE,
 };
 use crate::platform_win::icons::{
     self, create_round_stroke_style, draw_batch, draw_brand_mark, draw_chevron_up, draw_close,
     draw_eye, draw_item_bare_icon, draw_pause_or_play, draw_pin, draw_rotate, draw_search,
     draw_settings, draw_star, draw_trash, draw_zoom,
 };
-use crate::platform_win::layered_surface::LayeredD2dSurface;
+use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
+use crate::platform_win::ocr::{OcrWorker, WM_OCR_READY};
+use crate::platform_win::paste::send_direct_paste;
 use crate::platform_win::settings_window::{
-    close_settings_window, open_settings_window, resolve_dark, restore_settings, take_updated_config,
-    WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
-    WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_APPLIED,
+    close_settings_window, open_settings_window, resolve_dark, restore_settings,
+    take_updated_config, update_hotkey_status, WM_SETTINGS_ACTION_CLEAR_THUMBS,
+    WM_SETTINGS_ACTION_EXPORT_CSV, WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_APPLIED,
 };
 use crate::platform_win::tray::{
     TrayIcon, MENU_ID_CLEAR, MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON,
@@ -29,15 +35,20 @@ use crate::platform_win::tray::{
 };
 use crate::ui_model::{
     format_bytes, format_relative_time, lerp, FilterTab, HoverTarget, IslandUiModel, RowAction,
+    ThemePalette,
 };
 use clipisland_core::config::AppConfig;
 use clipisland_core::model::{ClipboardItem, ItemType};
+use clipisland_core::smart::{
+    extract_link_domain, extract_ocr_text, parse_color, try_pretty_json,
+};
 use clipisland_core::storage::{SqliteStorage, StorageLayout};
 use clipisland_core::trigger::{EdgeTriggerStateMachine, IslandVisibility, TriggerAction};
 use clipisland_core::ClipIslandEngine;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -54,25 +65,31 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::Ime::{
+    ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SPACE, VK_UP, VK_Z,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_O,
+    VK_OEM_COMMA, VK_P, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    IDC_ARROW, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const TIMER_TRIGGER_TICK: usize = 1;
@@ -82,11 +99,70 @@ const TIMER_ANIM: usize = 4;
 const TIMER_TOAST_HIDE: usize = 5;
 const TIMER_HOVER_PREVIEW_OPEN: usize = 6;
 const TIMER_HOVER_PREVIEW_CLOSE: usize = 7;
+const TIMER_AUTO_PASTE: usize = 8;
+const TIMER_CARET: usize = 9;
+
+#[derive(Clone)]
+struct PaletteBrushes {
+    dark_mode: bool,
+    bg: ID2D1SolidColorBrush,
+    border: ID2D1SolidColorBrush,
+    inner_hl: ID2D1SolidColorBrush,
+    ink1: ID2D1SolidColorBrush,
+    ink2: ID2D1SolidColorBrush,
+    ink3: ID2D1SolidColorBrush,
+    hair: ID2D1SolidColorBrush,
+    hover: ID2D1SolidColorBrush,
+    sel: ID2D1SolidColorBrush,
+    btn_hov: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    accent_soft: ID2D1SolidColorBrush,
+    ok: ID2D1SolidColorBrush,
+    warn: ID2D1SolidColorBrush,
+    danger: ID2D1SolidColorBrush,
+    white: ID2D1SolidColorBrush,
+    scrim_dark: ID2D1SolidColorBrush,
+    scroll_thumb: ID2D1SolidColorBrush,
+}
+
+impl PaletteBrushes {
+    unsafe fn create(rt: &ID2D1RenderTarget, dark_mode: bool, pal: ThemePalette) -> Option<Self> {
+        Some(Self {
+            dark_mode,
+            bg: make_brush(rt, pal.island_bg)?,
+            border: make_brush(rt, pal.island_border)?,
+            inner_hl: make_brush(rt, pal.island_inner_hl)?,
+            ink1: make_brush(rt, pal.ink_primary)?,
+            ink2: make_brush(rt, pal.ink_secondary)?,
+            ink3: make_brush(rt, pal.ink_muted)?,
+            hair: make_brush(rt, pal.hairline)?,
+            hover: make_brush(rt, pal.row_hover)?,
+            sel: make_brush(rt, pal.row_selected)?,
+            btn_hov: make_brush(rt, pal.btn_hover)?,
+            accent: make_brush(rt, pal.accent)?,
+            accent_soft: make_brush(rt, pal.accent_soft)?,
+            ok: make_brush(rt, pal.status_ok)?,
+            warn: make_brush(rt, pal.status_warn)?,
+            danger: make_brush(rt, pal.status_danger)?,
+            white: make_brush(rt, [1.0, 1.0, 1.0, 1.0])?,
+            scrim_dark: make_brush(rt, [0.04, 0.045, 0.06, 0.72])?,
+            scroll_thumb: make_brush(
+                rt,
+                if dark_mode {
+                    [1.0, 1.0, 1.0, 0.24]
+                } else {
+                    [0.059, 0.090, 0.165, 0.22]
+                },
+            )?,
+        })
+    }
+}
 
 struct D2dResources {
     d2d_factory: ID2D1Factory,
-    _dwrite_factory: IDWriteFactory,
+    dwrite_factory: IDWriteFactory,
     surface: LayeredD2dSurface,
+    brushes: Option<PaletteBrushes>,
     round_stroke: Option<ID2D1StrokeStyle>,
     font_body: IDWriteTextFormat,
     font_card_wrap: IDWriteTextFormat,
@@ -97,6 +173,20 @@ struct D2dResources {
     font_mono: IDWriteTextFormat,
 }
 
+impl D2dResources {
+    unsafe fn cached_brushes(&mut self, dark_mode: bool, pal: ThemePalette) -> Option<PaletteBrushes> {
+        let needs_rebuild = match &self.brushes {
+            Some(b) => b.dark_mode != dark_mode,
+            None => true,
+        };
+        if needs_rebuild {
+            let rt: ID2D1RenderTarget = self.surface.rt.clone().into();
+            self.brushes = PaletteBrushes::create(&rt, dark_mode, pal);
+        }
+        self.brushes.clone()
+    }
+}
+
 struct AppRuntime {
     hwnd: HWND,
     engine: ClipIslandEngine,
@@ -104,6 +194,9 @@ struct AppRuntime {
     trigger: EdgeTriggerStateMachine,
     formats: ClipboardFormats,
     capture: CaptureWorker,
+    ocr: OcrWorker,
+    preview_decoder: AsyncBitmapDecoder,
+    hotkey_status: HotkeyRegistrationStatus,
     backup: Option<std::thread::JoinHandle<()>>,
     tray: Option<TrayIcon>,
     _mouse_hook: Option<MouseEdgeHook>,
@@ -116,6 +209,9 @@ struct AppRuntime {
     boot_instant: Instant,
     last_anim_instant: Instant,
     anim_timer_running: bool,
+    trigger_timer_running: bool,
+    caret_timer_running: bool,
+    drag_candidate: Option<(f32, f32, usize)>,
 }
 
 thread_local! {
@@ -124,6 +220,7 @@ thread_local! {
 
 pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
+        let _ = OleInitialize(None);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinstance = GetModuleHandleW(None)?;
         let class_name = w!("ClipIslandWindowClass");
@@ -179,7 +276,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
 
         let formats = ClipboardFormats::register();
         let _ = attach_listener(hwnd);
-        let hk = register_default_hotkeys(hwnd);
+        let hk = register_configured_hotkeys(hwnd, &config.hotkey);
         if !hk.open_registered || !hk.pause_registered {
             engine.record_error("HOTKEY_CONFLICT");
         }
@@ -204,6 +301,9 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             trigger,
             formats,
             capture: CaptureWorker::start(hwnd, formats)?,
+            ocr: OcrWorker::start(hwnd)?,
+            preview_decoder: AsyncBitmapDecoder::start(hwnd)?,
+            hotkey_status: hk,
             backup: None,
             tray,
             _mouse_hook: mouse_hook,
@@ -216,6 +316,9 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             boot_instant: now,
             last_anim_instant: now,
             anim_timer_running: false,
+            trigger_timer_running: false,
+            caret_timer_running: false,
+            drag_candidate: None,
         };
         render_and_present(&mut runtime);
 
@@ -224,7 +327,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         if config.trigger.show_icon {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
-        let _ = SetTimer(hwnd, TIMER_TRIGGER_TICK, 36, None);
+        // Event-driven trigger timer: zero idle wakeups while resting in Pill mode!
         let _ = SetTimer(hwnd, TIMER_FS_CHECK, 1500, None);
         let _ = SetTimer(hwnd, TIMER_BACKUP, 300_000, None);
 
@@ -243,6 +346,10 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                 let _ = KillTimer(rt.hwnd, TIMER_FS_CHECK);
                 let _ = KillTimer(rt.hwnd, TIMER_BACKUP);
                 let _ = KillTimer(rt.hwnd, TIMER_TOAST_HIDE);
+                let _ = KillTimer(rt.hwnd, TIMER_HOVER_PREVIEW_OPEN);
+                let _ = KillTimer(rt.hwnd, TIMER_HOVER_PREVIEW_CLOSE);
+                let _ = KillTimer(rt.hwnd, TIMER_AUTO_PASTE);
+                let _ = KillTimer(rt.hwnd, TIMER_CARET);
                 if rt.anim_timer_running {
                     let _ = KillTimer(rt.hwnd, TIMER_ANIM);
                 }
@@ -252,6 +359,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                 let _ = rt.engine.create_backup();
             }
         });
+        OleUninitialize();
     }
     Ok(())
 }
@@ -369,8 +477,9 @@ fn init_d2d() -> windows::core::Result<D2dResources> {
 
         Ok(D2dResources {
             d2d_factory,
-            _dwrite_factory: dwrite_factory,
+            dwrite_factory,
             surface,
+            brushes: None,
             round_stroke,
             font_body,
             font_card_wrap,
@@ -392,6 +501,46 @@ fn dpi_scale(hwnd: HWND) -> f32 {
     }
 }
 
+fn set_trigger_timer_active(rt: &mut AppRuntime, active: bool) {
+    if active == rt.trigger_timer_running {
+        return;
+    }
+    unsafe {
+        if active {
+            let _ = SetTimer(rt.hwnd, TIMER_TRIGGER_TICK, 36, None);
+        } else {
+            let _ = KillTimer(rt.hwnd, TIMER_TRIGGER_TICK);
+        }
+    }
+    rt.trigger_timer_running = active;
+}
+
+fn set_caret_timer_active(rt: &mut AppRuntime, active: bool) {
+    let want = active && !rt.ui.low_power && rt.engine.config().performance.animations_enabled;
+    if want == rt.caret_timer_running {
+        return;
+    }
+    unsafe {
+        if want {
+            let _ = SetTimer(rt.hwnd, TIMER_CARET, 530, None);
+        } else {
+            let _ = KillTimer(rt.hwnd, TIMER_CARET);
+        }
+    }
+    rt.caret_timer_running = want;
+}
+
+fn finish_hidden_collapse_if_ready(rt: &AppRuntime) {
+    if rt.ui.visibility == IslandVisibility::Pill
+        && !rt.engine.config().trigger.show_icon
+        && rt.ui.anim.expand_t <= 0.005
+    {
+        unsafe {
+            let _ = ShowWindow(rt.hwnd, SW_HIDE);
+        }
+    }
+}
+
 fn ensure_anim_timer(rt: &mut AppRuntime) {
     let paused = rt.engine.is_paused();
     let fs = rt.engine.runtime_state().fullscreen_detected;
@@ -402,6 +551,7 @@ fn ensure_anim_timer(rt: &mut AppRuntime) {
         rt.ui.anim.step(1.0, sel_y, true);
         stop_anim_timer(rt);
         render_and_present(rt);
+        finish_hidden_collapse_if_ready(rt);
         return;
     }
 
@@ -415,6 +565,7 @@ fn ensure_anim_timer(rt: &mut AppRuntime) {
         }
     } else {
         stop_anim_timer(rt);
+        finish_hidden_collapse_if_ready(rt);
     }
 }
 
@@ -475,6 +626,19 @@ fn refresh_preview_data(rt: &mut AppRuntime) {
             .engine
             .preview_text(&item.id)
             .map(|p| {
+                if !p.truncated {
+                    if let Some(col) = parse_color(&p.content) {
+                        return format!(
+                            "HEX:  {}\nRGB:  {}\nHSL:  {}\n\n提示：按 Shift+Enter 可直接转换并复制 HEX / RGB 色值",
+                            col.to_hex(),
+                            col.to_rgb_string(),
+                            col.to_hsl_string()
+                        );
+                    }
+                    if let Some(pretty) = try_pretty_json(&p.content) {
+                        return pretty;
+                    }
+                }
                 if p.truncated {
                     format!(
                         "{}\n\n[仅显示前 {} 字符，总计 {}]",
@@ -490,7 +654,15 @@ fn refresh_preview_data(rt: &mut AppRuntime) {
         ItemType::Link => rt
             .engine
             .preview_link(&item.id)
-            .map(|p| format!("{}\n\nMarkdown 链接：\n{}", p.url, p.markdown))
+            .map(|p| {
+                let dom = extract_link_domain(&p.url).unwrap_or_default();
+                let header = if dom.is_empty() {
+                    String::new()
+                } else {
+                    format!("域名：{dom}\n\n")
+                };
+                format!("{header}{}\n\nMarkdown 链接：\n{}", p.url, p.markdown)
+            })
             .unwrap_or(item.preview),
         ItemType::File => rt
             .engine
@@ -511,7 +683,8 @@ fn refresh_preview_data(rt: &mut AppRuntime) {
                     .join("\n\n")
             })
             .unwrap_or(item.preview),
-        ItemType::Image => format!("{}  {}", item.preview, format_bytes(item.size_bytes)),
+        ItemType::Image => extract_ocr_text(&item.metadata_json)
+            .unwrap_or_else(|| format!("{}  {}", item.preview, format_bytes(item.size_bytes))),
     };
     rt.ui.preview_text = Some(text);
 }
@@ -524,6 +697,7 @@ fn copy_selected_item(rt: &mut AppRuntime, plain_alt: bool) {
 }
 
 fn copy_item(rt: &mut AppRuntime, item: ClipboardItem, plain_alt: bool) {
+    let mut color_converted = false;
     let ok = match item.item_type {
         ItemType::Image => rt
             .engine
@@ -567,20 +741,48 @@ fn copy_item(rt: &mut AppRuntime, item: ClipboardItem, plain_alt: bool) {
         ItemType::Text => rt
             .engine
             .read_copy_text(&item.id)
-            .map(|t| write_plain_text(rt.hwnd, &rt.formats, &t))
+            .map(|t| {
+                if plain_alt {
+                    if let Some(col) = parse_color(&t) {
+                        color_converted = true;
+                        let alt = col.alternate_format(&t);
+                        return write_plain_text(rt.hwnd, &rt.formats, &alt);
+                    }
+                }
+                write_plain_text(rt.hwnd, &rt.formats, &t)
+            })
             .unwrap_or(false),
     };
 
     if ok {
         let _ = rt.engine.mark_used(&item.id);
-        let msg = match (item.item_type, plain_alt) {
-            (ItemType::File, true) => "已复制路径",
-            (ItemType::Link, true) => "已复制 Markdown",
-            (ItemType::Rich, true) => "已复制纯文本",
-            _ => "已复制",
+        let should_paste = !rt.ui.preview_pinned
+            && rt.engine.config().hotkey.auto_paste
+            && !rt.prev_foreground.0.is_null();
+        let msg = if color_converted {
+            if should_paste { "已转换并粘贴" } else { "已转换色值" }
+        } else if should_paste {
+            match (item.item_type, plain_alt) {
+                (ItemType::File, true) => "已粘贴路径",
+                (ItemType::Link, true) => "已粘贴 Markdown",
+                (ItemType::Rich, true) => "已粘贴纯文本",
+                _ => "已粘贴",
+            }
+        } else {
+            match (item.item_type, plain_alt) {
+                (ItemType::File, true) => "已复制路径",
+                (ItemType::Link, true) => "已复制 Markdown",
+                (ItemType::Rich, true) => "已复制纯文本",
+                _ => "已复制",
+            }
         };
         if !rt.ui.preview_pinned {
             collapse_to_pill(rt);
+            if should_paste {
+                unsafe {
+                    let _ = SetTimer(rt.hwnd, TIMER_AUTO_PASTE, 40, None);
+                }
+            }
             trigger_pill_toast(rt, msg);
         } else {
             rt.ui.toast_message = Some(msg.into());
@@ -588,6 +790,39 @@ fn copy_item(rt: &mut AppRuntime, item: ClipboardItem, plain_alt: bool) {
         }
     } else {
         rt.engine.record_error("CLIPBOARD_WRITE_BUSY");
+    }
+}
+
+fn build_drag_payload(rt: &AppRuntime, item: &ClipboardItem) -> Option<DragPayload> {
+    match item.item_type {
+        ItemType::Image => {
+            let png = rt.engine.read_copy_image_png(&item.id).ok()?;
+            let dir = rt.engine.config().resolve_data_dir();
+            let path = materialize_drag_image(&dir, &item.id, &png)?;
+            Some(DragPayload::Files(vec![path]))
+        }
+        ItemType::File => {
+            let paths: Vec<PathBuf> = item
+                .files
+                .iter()
+                .map(|f| PathBuf::from(&f.path))
+                .filter(|p| p.exists())
+                .collect();
+            if paths.is_empty() {
+                None
+            } else {
+                Some(DragPayload::Files(paths))
+            }
+        }
+        ItemType::Link => {
+            let url = item.link_url.clone().unwrap_or_else(|| item.preview.clone());
+            Some(DragPayload::Text(url))
+        }
+        ItemType::Text | ItemType::Rich => rt
+            .engine
+            .read_copy_text(&item.id)
+            .ok()
+            .map(DragPayload::Text),
     }
 }
 
@@ -716,9 +951,13 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
             rt.prev_foreground = fg;
         }
         let _ = KillTimer(rt.hwnd, TIMER_TOAST_HIDE);
+        let _ = KillTimer(rt.hwnd, TIMER_AUTO_PASTE);
     }
     cancel_hover_preview_timers(rt.hwnd);
+    set_trigger_timer_active(rt, false);
+    rt.drag_candidate = None;
     rt.ui.visibility = IslandVisibility::Expanded;
+    rt.ui.caret_visible = true;
     rt.ui.anim.expand_target = 1.0;
     rt.ui.anim.toast_target = 0.0;
     rt.ui.anim.pill_hover_target = 0.0;
@@ -726,10 +965,13 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
     rt.ui.toast_message = None;
     rt.trigger.set_visibility(IslandVisibility::Expanded);
     restart_results(rt);
+    set_caret_timer_active(rt, true);
     ensure_anim_timer(rt);
     render_and_present(rt);
     if !rt.engine.config().trigger.show_icon {
-        unsafe { let _ = ShowWindow(rt.hwnd, SW_SHOWNOACTIVATE); }
+        unsafe {
+            let _ = ShowWindow(rt.hwnd, SW_SHOWNOACTIVATE);
+        }
     }
     if acquire_focus {
         unsafe {
@@ -742,12 +984,18 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
 
 fn collapse_to_pill(rt: &mut AppRuntime) {
     cancel_hover_preview_timers(rt.hwnd);
+    set_trigger_timer_active(rt, false);
+    set_caret_timer_active(rt, false);
+    rt.drag_candidate = None;
     rt.ui.visibility = IslandVisibility::Pill;
     rt.ui.revealed_sensitive.clear();
     rt.ui.search_query.clear();
     rt.ui.preview_text = None;
-    if !rt.engine.config().trigger.show_icon {
-        unsafe { let _ = ShowWindow(rt.hwnd, SW_HIDE); }
+    let instant = rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
+    if !rt.engine.config().trigger.show_icon && instant {
+        unsafe {
+            let _ = ShowWindow(rt.hwnd, SW_HIDE);
+        }
         rt.ui.anim.expand_t = 0.0;
         rt.ui.anim.preview_t = 0.0;
     }
@@ -776,7 +1024,7 @@ fn collapse_to_pill(rt: &mut AppRuntime) {
 fn open_settings_from_runtime(rt: &AppRuntime) {
     let (ws, handles) = query_process_metrics();
     let perf = rt.engine.perf_snapshot(ws, handles);
-    open_settings_window(rt.hwnd, rt.engine.config().clone(), perf);
+    open_settings_window(rt.hwnd, rt.engine.config().clone(), perf, rt.hotkey_status);
 }
 
 fn is_key_down(vk: u16) -> bool {
@@ -816,6 +1064,13 @@ unsafe extern "system" fn wnd_proc(
                         }) {
                             Ok(Some(item)) => {
                                 rt.ui.undo_banner_active = false;
+                                if item.item_type == ItemType::Image
+                                    && rt.engine.config().performance.ocr_enabled
+                                {
+                                    if let Ok(png) = rt.engine.read_copy_image_png(&item.id) {
+                                        rt.ocr.enqueue(item.id.clone(), png);
+                                    }
+                                }
                                 if rt.ui.visibility == IslandVisibility::Pill {
                                     let tag = match item.item_type {
                                         ItemType::Image => "已记录截图",
@@ -843,18 +1098,62 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_OCR_READY => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    let mut updated = false;
+                    while let Some(res) = rt.ocr.try_recv() {
+                        if rt
+                            .engine
+                            .update_item_ocr_text(&res.item_id, &res.text)
+                            .is_ok()
+                        {
+                            updated = true;
+                        }
+                    }
+                    if updated && rt.ui.visibility == IslandVisibility::Expanded {
+                        refresh_list(rt);
+                        render_and_present(rt);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_PREVIEW_BMP_READY => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    let ready = rt.preview_decoder.drain_ready();
+                    if !ready.is_empty() {
+                        if let Some(ref d2d) = rt.d2d {
+                            let d2d_rt: ID2D1RenderTarget = d2d.surface.rt.clone().into();
+                            for decoded in ready {
+                                rt.preview_bitmaps.insert_decoded(&d2d_rt, decoded);
+                            }
+                        }
+                        if rt.ui.preview_open {
+                            render_and_present(rt);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_EDGE_CURSOR => {
             let raw = lparam.0 as usize;
             let x = (raw & 0xFFFF) as u16 as i16 as i32;
             let y = ((raw >> 16) & 0xFFFF) as u16 as i16 as i32;
             APP.with(|slot| {
-                if let Some(ref mut rt) = *slot.borrow_mut() {
+                let Ok(mut borrow) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ref mut rt) = *borrow {
                     let pt = POINT { x, y };
                     let (mon_rect, rel_y) = monitor_for_point(pt);
                     if rt.pointer_monitor != mon_rect {
                         rt.pointer_monitor = mon_rect;
                         rt.trigger.reset_pointer();
                         rt.ui.anim.cue_target = 0.0;
+                        set_trigger_timer_active(rt, false);
                     }
                     let mut wr = RECT::default();
                     let scale = dpi_scale(hwnd);
@@ -877,7 +1176,10 @@ unsafe extern "system" fn wnd_proc(
                             ensure_anim_timer(rt);
                         }
                     } else if !inside {
-                        // Cursor left the expanded island/preview completely: clear hover & close hover-preview after grace period
+                        // Cursor left the expanded island/preview completely: start auto-collapse countdown
+                        if !rt.ui.preview_pinned && rt.ui.search_query.is_empty() {
+                            set_trigger_timer_active(rt, true);
+                        }
                         if rt.ui.hover != HoverTarget::None {
                             rt.ui.hover = HoverTarget::None;
                             render_and_present(rt);
@@ -889,20 +1191,27 @@ unsafe extern "system" fn wnd_proc(
                         if rt.ui.preview_open && rt.ui.preview_from_hover && !rt.ui.preview_pinned {
                             let _ = SetTimer(hwnd, TIMER_HOVER_PREVIEW_CLOSE, 160, None);
                         }
+                    } else {
+                        // Cursor back inside expanded panel: pause trigger countdown timer
+                        set_trigger_timer_active(rt, false);
                     }
 
                     let now = rt.boot_instant.elapsed().as_millis() as u64;
                     match rt.trigger.on_cursor_move(x - mon_rect.left, rel_y, mon_rect.right - mon_rect.left, inside, now) {
                         TriggerAction::ShowMicroCue => {
+                            rt.active_monitor = mon_rect;
+                            set_trigger_timer_active(rt, true);
                             if !rt.engine.config().trigger.show_icon {
                                 return;
                             }
-                            rt.active_monitor = mon_rect;
                             rt.ui.anim.cue_target = 1.0;
                             ensure_anim_timer(rt);
                         }
                         TriggerAction::HideMicroCue => {
                             rt.ui.anim.cue_target = 0.0;
+                            if rt.ui.visibility == IslandVisibility::Pill {
+                                set_trigger_timer_active(rt, false);
+                            }
                             ensure_anim_timer(rt);
                         }
                         TriggerAction::Expand { .. } => {
@@ -923,9 +1232,19 @@ unsafe extern "system" fn wnd_proc(
                         let protector = WindowsDpapiProtector;
                         let was_visible = rt.engine.config().trigger.show_icon;
                         let change_autostart = next_cfg.autostart != rt.engine.config().autostart;
+                        let change_hotkey = next_cfg.hotkey.open != rt.engine.config().hotkey.open
+                            || next_cfg.hotkey.pause != rt.engine.config().hotkey.pause;
                         if rt.engine.update_config(next_cfg.clone(), &protector).is_ok() {
                             if change_autostart {
                                 let _ = set_autostart(next_cfg.autostart);
+                            }
+                            if change_hotkey {
+                                let hk = register_configured_hotkeys(hwnd, &next_cfg.hotkey);
+                                rt.hotkey_status = hk;
+                                update_hotkey_status(hk);
+                                if !hk.open_registered || !hk.pause_registered {
+                                    rt.engine.record_error("HOTKEY_CONFLICT");
+                                }
                             }
                             rt.trigger.update_config(next_cfg.trigger.clone());
                             rt.ui.revealed_sensitive.clear();
@@ -939,8 +1258,12 @@ unsafe extern "system" fn wnd_proc(
                             rt.ui.low_power = next_cfg.performance.low_power;
                             rt.ui.scroll_offset = 0;
                             rt.ui.anim.sel_y_initialized = false;
+                            if rt.ui.visibility == IslandVisibility::Expanded {
+                                set_caret_timer_active(rt, true);
+                            }
                             rt.thumb_bitmaps.clear();
                             rt.preview_bitmaps.clear();
+                            rt.preview_decoder.clear_in_flight();
                             refresh_list(rt);
                             render_and_present(rt);
                         } else {
@@ -967,6 +1290,7 @@ unsafe extern "system" fn wnd_proc(
                     let _ = rt.engine.clear_thumb_cache();
                     rt.thumb_bitmaps.clear();
                     rt.preview_bitmaps.clear();
+                    rt.preview_decoder.clear_in_flight();
                     trigger_pill_toast(rt, "已清空缓存");
                 }
             });
@@ -984,7 +1308,10 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             let id = wparam.0;
             APP.with(|slot| {
-                if let Some(ref mut rt) = *slot.borrow_mut() {
+                let Ok(mut borrow) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ref mut rt) = *borrow {
                     if id == TIMER_ANIM {
                         let now = Instant::now();
                         let dt = (now - rt.last_anim_instant).as_secs_f32();
@@ -998,11 +1325,22 @@ unsafe extern "system" fn wnd_proc(
                         render_and_present(rt);
                         if !still_going {
                             stop_anim_timer(rt);
+                            finish_hidden_collapse_if_ready(rt);
                         }
                     } else if id == TIMER_TOAST_HIDE {
                         let _ = KillTimer(hwnd, TIMER_TOAST_HIDE);
                         rt.ui.anim.toast_target = 0.0;
                         ensure_anim_timer(rt);
+                    } else if id == TIMER_AUTO_PASTE {
+                        let _ = KillTimer(hwnd, TIMER_AUTO_PASTE);
+                        send_direct_paste(rt.prev_foreground);
+                    } else if id == TIMER_CARET {
+                        if rt.ui.visibility == IslandVisibility::Expanded {
+                            rt.ui.caret_visible = !rt.ui.caret_visible;
+                            render_and_present(rt);
+                        } else {
+                            set_caret_timer_active(rt, false);
+                        }
                     } else if id == TIMER_HOVER_PREVIEW_OPEN {
                         let _ = KillTimer(hwnd, TIMER_HOVER_PREVIEW_OPEN);
                         if rt.ui.visibility == IslandVisibility::Expanded && !rt.ui.batch_mode {
@@ -1145,6 +1483,7 @@ unsafe extern "system" fn wnd_proc(
                             let _ = rt.engine.clear_all(false);
                             rt.thumb_bitmaps.clear();
                             rt.preview_bitmaps.clear();
+                            rt.preview_decoder.clear_in_flight();
                             refresh_list(rt);
                             render_and_present(rt);
                         }
@@ -1159,16 +1498,68 @@ unsafe extern "system" fn wnd_proc(
             let (x, y) = to_panel_coords(hwnd, lparam);
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
-                    handle_left_click(rt, x - rt.ui.panel_inset(), y);
+                    let px = x - rt.ui.panel_inset();
+                    // Allow drag-out from item body (when not in batch mode / Ctrl-select)
+                    if rt.ui.visibility == IslandVisibility::Expanded
+                        && !rt.ui.batch_mode
+                        && !is_key_down(VK_CONTROL.0)
+                    {
+                        if let HoverTarget::Row(idx) = hit_test_hover(rt, px, y) {
+                            if idx < rt.ui.items.len() {
+                                rt.ui.selected_index = idx;
+                                rt.drag_candidate = Some((px, y, idx));
+                                ensure_anim_timer(rt);
+                                render_and_present(rt);
+                                return;
+                            }
+                        }
+                    }
+                    rt.drag_candidate = None;
+                    handle_left_click(rt, px, y);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    if let Some((_, _, idx)) = rt.drag_candidate.take() {
+                        if idx < rt.ui.items.len() {
+                            rt.ui.selected_index = idx;
+                            copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                        }
+                    }
                 }
             });
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let (x, y) = to_panel_coords(hwnd, lparam);
+            // Prepare OLE Drag-Out outside the APP RefCell borrow because DoDragDrop runs a modal loop!
+            let mut drag_to_launch: Option<(String, DragPayload)> = None;
             APP.with(|slot| {
-                if let Some(ref mut rt) = *slot.borrow_mut() {
-                    let next_hover = hit_test_hover(rt, x - rt.ui.panel_inset(), y);
+                let Ok(mut borrow) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ref mut rt) = *borrow {
+                    let px = x - rt.ui.panel_inset();
+                    if (wparam.0 & MK_LBUTTON.0 as usize) != 0 {
+                        if let Some((sx, sy, idx)) = rt.drag_candidate {
+                            if (px - sx).hypot(y - sy) >= 6.0 {
+                                rt.drag_candidate = None;
+                                if let Some(item) = rt.ui.items.get(idx).cloned() {
+                                    if let Some(payload) = build_drag_payload(rt, &item) {
+                                        drag_to_launch = Some((item.id, payload));
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    } else {
+                        rt.drag_candidate = None;
+                    }
+
+                    let next_hover = hit_test_hover(rt, px, y);
                     let changed = rt.ui.hover != next_hover;
                     if changed {
                         rt.ui.hover = next_hover;
@@ -1177,6 +1568,21 @@ unsafe extern "system" fn wnd_proc(
                     handle_hover_image_zoom(rt, next_hover);
                 }
             });
+
+            if let Some((item_id, payload)) = drag_to_launch {
+                let dropped = start_ole_drag(payload);
+                APP.with(|slot| {
+                    if let Some(ref mut rt) = *slot.borrow_mut() {
+                        if dropped {
+                            let _ = rt.engine.mark_used(&item_id);
+                            if !rt.ui.preview_pinned {
+                                collapse_to_pill(rt);
+                                trigger_pill_toast(rt, "已拖放");
+                            }
+                        }
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -1196,7 +1602,9 @@ unsafe extern "system" fn wnd_proc(
                             rt.ui.preview_zoom = (rt.ui.preview_zoom + step).clamp(0.5, 2.5);
                             render_and_present(rt);
                         } else {
-                            if delta < 0 { load_more(rt, 1); }
+                            if delta < 0 {
+                                load_more(rt, 1);
+                            }
                             rt.ui.scroll_by(if delta > 0 { -1 } else { 1 });
                             ensure_anim_timer(rt);
                             render_and_present(rt);
@@ -1206,6 +1614,31 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u16;
+            let mut handled = false;
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    if rt.ui.visibility == IslandVisibility::Expanded
+                        && is_key_down(VK_MENU.0)
+                        && (b'1' as u16..=b'9' as u16).contains(&vk)
+                    {
+                        let offset = (vk - b'1' as u16) as usize;
+                        let target = rt.ui.scroll_offset + offset;
+                        if target < rt.ui.items.len() {
+                            rt.ui.selected_index = target;
+                            copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                            handled = true;
+                        }
+                    }
+                }
+            });
+            if handled {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             APP.with(|slot| {
@@ -1213,13 +1646,59 @@ unsafe extern "system" fn wnd_proc(
                     if rt.ui.visibility != IslandVisibility::Expanded {
                         return;
                     }
-                    if vk == VK_Z.0 && is_key_down(VK_CONTROL.0) && rt.engine.can_undo_delete() {
-                        trigger_undo_delete(rt);
-                        return;
+                    let ctrl = is_key_down(VK_CONTROL.0);
+                    let shift = is_key_down(VK_SHIFT.0);
+                    if ctrl {
+                        if vk == VK_Z.0 && rt.engine.can_undo_delete() {
+                            trigger_undo_delete(rt);
+                            return;
+                        }
+                        if vk == VK_P.0 {
+                            if let Some(item) = rt.ui.selected_item().cloned() {
+                                let _ = rt.engine.set_pinned(&item.id, !item.pinned);
+                                refresh_list(rt);
+                                render_and_present(rt);
+                            }
+                            return;
+                        }
+                        if vk == VK_D.0 {
+                            if let Some(item) = rt.ui.selected_item().cloned() {
+                                let _ = rt.engine.set_favorite(&item.id, !item.favorite);
+                                refresh_list(rt);
+                                render_and_present(rt);
+                            }
+                            return;
+                        }
+                        if vk == VK_O.0 {
+                            if let Some(item) = rt.ui.selected_item().cloned() {
+                                if item.item_type == ItemType::Link {
+                                    let url = item.link_url.unwrap_or(item.preview);
+                                    if open_url_in_browser(&url) {
+                                        collapse_to_pill(rt);
+                                        trigger_pill_toast(rt, "已打开链接");
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if vk == VK_OEM_COMMA.0 {
+                            open_settings_from_runtime(rt);
+                            return;
+                        }
                     }
-                    if vk == VK_ESCAPE.0 {
+
+                    if vk == VK_TAB.0 {
+                        rt.ui.cycle_filter(if shift { -1 } else { 1 });
+                        restart_results(rt);
+                        render_and_present(rt);
+                    } else if vk == VK_ESCAPE.0 {
                         if rt.ui.preview_open {
                             set_preview_open(rt, false);
+                        } else if !rt.ui.search_query.is_empty() {
+                            rt.ui.search_query.clear();
+                            rt.ui.caret_visible = true;
+                            restart_results(rt);
+                            render_and_present(rt);
                         } else if rt.ui.batch_mode {
                             rt.ui.clear_batch();
                             render_and_present(rt);
@@ -1239,7 +1718,7 @@ unsafe extern "system" fn wnd_proc(
                         ensure_anim_timer(rt);
                         render_and_present(rt);
                     } else if vk == VK_RETURN.0 {
-                        copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                        copy_selected_item(rt, shift);
                     } else if vk == VK_DELETE.0 && rt.ui.search_query.is_empty() {
                         if let Some(item) = rt.ui.selected_item().cloned() {
                             delete_item_with_undo(rt, &item.id);
@@ -1248,6 +1727,7 @@ unsafe extern "system" fn wnd_proc(
                         set_preview_open(rt, !rt.ui.preview_open);
                     } else if vk == VK_BACK.0 && !rt.ui.search_query.is_empty() {
                         rt.ui.search_query.pop();
+                        rt.ui.caret_visible = true;
                         restart_results(rt);
                         render_and_present(rt);
                     }
@@ -1255,14 +1735,43 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_IME_STARTCOMPOSITION => {
+            APP.with(|slot| {
+                if let Some(ref rt) = *slot.borrow() {
+                    let himc = ImmGetContext(hwnd);
+                    if !himc.is_invalid() {
+                        let scale = dpi_scale(hwnd);
+                        let x = ((IslandUiModel::SHADOW_PAD_X as f32 + rt.ui.panel_inset() + 36.0)
+                            * scale)
+                            .round() as i32;
+                        let y = ((IslandUiModel::SHADOW_PAD_TOP as f32
+                            + IslandUiModel::HEADER_HEIGHT
+                            - 4.0)
+                            * scale)
+                            .round() as i32;
+                        let form = COMPOSITIONFORM {
+                            dwStyle: CFS_POINT,
+                            ptCurrentPos: POINT { x, y },
+                            rcArea: RECT::default(),
+                        };
+                        let _ = ImmSetCompositionWindow(himc, &form);
+                        let _ = ImmReleaseContext(hwnd, himc);
+                    }
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 if !ch.is_control() {
                     APP.with(|slot| {
                         if let Some(ref mut rt) = *slot.borrow_mut() {
                             if rt.ui.visibility == IslandVisibility::Expanded {
-                                if ch == ' ' && rt.ui.search_query.is_empty() { return; }
+                                if ch == ' ' && rt.ui.search_query.is_empty() {
+                                    return;
+                                }
                                 rt.ui.search_query.push(ch);
+                                rt.ui.caret_visible = true;
                                 restart_results(rt);
                                 render_and_present(rt);
                             }
@@ -1324,6 +1833,12 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
                 if idx < FilterTab::ALL.len() {
                     return HoverTarget::FilterTab(idx);
                 }
+            }
+        }
+        if !rt.ui.search_query.is_empty() {
+            let clear_right = if horiz { 274.0 } else { ew - 142.0 };
+            if x >= clear_right - 24.0 && x <= clear_right {
+                return HoverTarget::SearchClear;
             }
         }
         return HoverTarget::None;
@@ -1511,6 +2026,14 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                 restart_results(rt);
                 render_and_present(rt);
             }
+        } else if !rt.ui.search_query.is_empty()
+            && x >= (if horiz { 250.0 } else { ew - 166.0 })
+            && x <= (if horiz { 274.0 } else { ew - 142.0 })
+        {
+            rt.ui.search_query.clear();
+            rt.ui.caret_visible = true;
+            restart_results(rt);
+            render_and_present(rt);
         } else {
             unsafe {
                 let _ = SetForegroundWindow(rt.hwnd);
@@ -1719,12 +2242,30 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                 if x >= px + pw - 120.0 {
                     copy_item(rt, item, false);
                 } else if x >= px + 14.0 && x <= px + 148.0 {
-                    if item.item_type == ItemType::Image {
-                        if rt.engine.save_image_to_exports(&item.id).is_ok() {
-                            trigger_pill_toast(rt, "已保存至 exports/");
+                    match item.item_type {
+                        ItemType::Image => {
+                            if let Some(ocr) = extract_ocr_text(&item.metadata_json) {
+                                if write_plain_text(rt.hwnd, &rt.formats, &ocr) {
+                                    if !rt.ui.preview_pinned {
+                                        collapse_to_pill(rt);
+                                        trigger_pill_toast(rt, "已复制识别文字");
+                                    } else {
+                                        rt.ui.toast_message = Some("已复制识别文字".into());
+                                        render_and_present(rt);
+                                    }
+                                }
+                            } else if rt.engine.save_image_to_exports(&item.id).is_ok() {
+                                trigger_pill_toast(rt, "已保存至 exports/");
+                            }
                         }
-                    } else {
-                        copy_item(rt, item, true);
+                        ItemType::Link => {
+                            let url = item.link_url.clone().unwrap_or(item.preview.clone());
+                            if open_url_in_browser(&url) {
+                                collapse_to_pill(rt);
+                                trigger_pill_toast(rt, "已打开链接");
+                            }
+                        }
+                        _ => copy_item(rt, item, true),
                     }
                 }
             }
@@ -1772,7 +2313,8 @@ unsafe fn draw_icon_hover_pill(
 /// Renders the entire per-pixel alpha layered Dynamic Island + optional Preview Popover
 /// and commits atomically via `UpdateLayeredWindow`.
 fn render_and_present(app: &mut AppRuntime) {
-    if app.ui.visibility == IslandVisibility::Pill && !app.engine.config().trigger.show_icon {
+    let hidden_icon_mode = !app.engine.config().trigger.show_icon;
+    if app.ui.visibility == IslandVisibility::Pill && hidden_icon_mode && app.ui.anim.expand_t <= 0.005 {
         return;
     }
     let scale = dpi_scale(app.hwnd);
@@ -1804,6 +2346,11 @@ fn render_and_present(app: &mut AppRuntime) {
     let (prev_rel_x, prev_rel_y, prev_w, prev_h) = app.ui.preview_rect_logical();
     let prev_draw_x = ox + prev_rel_x + if horiz { 0.0 } else { lerp(if app.ui.preview_left { 14.0 } else { -14.0 }, 0.0, prev_e) };
     let prev_draw_y = oy + prev_rel_y + if horiz { lerp(-12.0, 0.0, prev_e) } else { 0.0 };
+    let hidden_fade = if hidden_icon_mode {
+        (expand_e * 2.0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
 
     let Some(ref mut d2d) = app.d2d else {
         return;
@@ -1812,120 +2359,86 @@ fn render_and_present(app: &mut AppRuntime) {
         return;
     }
 
-    // Clear DIB to transparent and paint true C-infinity smooth Gaussian SDF drop shadows
-    // directly into the premultiplied BGRA buffer (zero concentric rings, zero banding!).
-    d2d.surface.clear_transparent();
-    if !app.ui.low_power {
+    // Prepare transparent DIB + cached interior-skipping Gaussian SDF shadows (0 erfc on static repaints).
+    let shadow_specs = if !app.ui.low_power {
         let shadow_dy = lerp(3.5, 9.0, expand_e);
         let shadow_sigma = lerp(5.5, 12.0, expand_e);
-        let shadow_alpha = if app.ui.dark_mode {
+        let base_alpha = if app.ui.dark_mode {
             lerp(0.32, 0.38, expand_e)
         } else {
             lerp(0.18, 0.24, expand_e)
         };
-        d2d.surface.paint_gaussian_shadow(
-            ox,
-            oy,
-            iw,
-            ih,
-            corner_r,
-            shadow_dy,
-            shadow_sigma,
-            shadow_alpha,
-        );
-        if prev_e > 0.01 && expand_e > 0.5 {
-            d2d.surface.paint_gaussian_shadow(
-                prev_draw_x,
-                prev_draw_y,
-                prev_w,
-                prev_h,
-                26.0,
-                9.0,
-                12.0,
-                shadow_alpha * prev_e,
-            );
-        }
-    }
+        let shadow_alpha = base_alpha * hidden_fade;
+        let primary = Some(ShadowSpec {
+            x: ox,
+            y: oy,
+            w: iw,
+            h: ih,
+            radius: corner_r,
+            offset_y: shadow_dy,
+            sigma: shadow_sigma,
+            max_alpha: shadow_alpha,
+        });
+        let preview = if prev_e > 0.01 && expand_e > 0.5 {
+            Some(ShadowSpec {
+                x: prev_draw_x,
+                y: prev_draw_y,
+                w: prev_w,
+                h: prev_h,
+                radius: 26.0,
+                offset_y: 9.0,
+                sigma: 12.0,
+                max_alpha: shadow_alpha * prev_e,
+            })
+        } else {
+            None
+        };
+        [primary, preview]
+    } else {
+        [None, None]
+    };
+    d2d.surface.prepare_frame_shadows(shadow_specs);
 
     let pal = app.ui.palette();
+    let Some(brushes) = (unsafe { d2d.cached_brushes(app.ui.dark_mode, pal) }) else {
+        return;
+    };
     let rt: ID2D1RenderTarget = d2d.surface.rt.clone().into();
     let d2d_factory = d2d.d2d_factory.clone();
+    let dwrite_factory = d2d.dwrite_factory.clone();
     let stroke = d2d.round_stroke.as_ref();
     let paused = app.engine.is_paused();
     let fs = app.engine.runtime_state().fullscreen_detected;
     let now_ms = chrono::Utc::now().timestamp_millis();
 
+    let PaletteBrushes {
+        bg: b_bg,
+        border: b_border,
+        inner_hl: b_inner_hl,
+        ink1: b_ink1,
+        ink2: b_ink2,
+        ink3: b_ink3,
+        hair: b_hair,
+        hover: b_hover,
+        sel: b_sel,
+        btn_hov: b_btn_hov,
+        accent: b_accent,
+        accent_soft: b_accent_soft,
+        ok: b_ok,
+        warn: b_warn,
+        danger: b_danger,
+        white: b_white,
+        scrim_dark: b_scrim_dark,
+        scroll_thumb: b_scroll_thumb,
+        ..
+    } = brushes;
+
     unsafe {
         // NOTE: Do NOT call rt.Clear() here so Direct2D composites cleanly onto our Gaussian shadow!
         rt.BeginDraw();
 
-        let Some(b_bg) = make_brush(&rt, pal.island_bg) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_border) = make_brush(&rt, pal.island_border) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_inner_hl) = make_brush(&rt, pal.island_inner_hl) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_ink1) = make_brush(&rt, pal.ink_primary) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_ink2) = make_brush(&rt, pal.ink_secondary) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_ink3) = make_brush(&rt, pal.ink_muted) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_hair) = make_brush(&rt, pal.hairline) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_hover) = make_brush(&rt, pal.row_hover) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_sel) = make_brush(&rt, pal.row_selected) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_btn_hov) = make_brush(&rt, pal.btn_hover) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_accent) = make_brush(&rt, pal.accent) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_accent_soft) = make_brush(&rt, pal.accent_soft) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_ok) = make_brush(&rt, pal.status_ok) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_warn) = make_brush(&rt, pal.status_warn) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_danger) = make_brush(&rt, pal.status_danger) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-        let Some(b_white) = make_brush(&rt, [1.0, 1.0, 1.0, 1.0]) else {
-            let _ = rt.EndDraw(None, None);
-            return;
-        };
-
         // Top hot-zone micro-cue glow bar (subtle accent indicator while dwelling)
-        if app.ui.anim.cue_t > 0.01 && expand_e < 0.25 {
+        if app.ui.anim.cue_t > 0.01 && expand_e < 0.25 && !hidden_icon_mode {
             if let Some(b_cue) = make_brush(&rt, scale_alpha(pal.accent, app.ui.anim.cue_t * 0.9)) {
                 let cue_w = lerp(34.0, 56.0, app.ui.anim.cue_t);
                 let cx = ox + iw * 0.5;
@@ -1954,7 +2467,13 @@ fn render_and_present(app: &mut AppRuntime) {
             radiusX: corner_r,
             radiusY: corner_r,
         };
-        rt.FillRoundedRectangle(&panel_rr, &b_bg);
+        if hidden_fade < 0.99 {
+            if let Some(b_fade_bg) = make_brush(&rt, scale_alpha(pal.island_bg, hidden_fade)) {
+                rt.FillRoundedRectangle(&panel_rr, &b_fade_bg);
+            }
+        } else {
+            rt.FillRoundedRectangle(&panel_rr, &b_bg);
+        }
 
         // Clip all interior content cleanly to the exact rounded island geometry during morph
         let clip_geom = d2d_factory.CreateRoundedRectangleGeometry(&panel_rr).ok();
@@ -1964,7 +2483,7 @@ fn render_and_present(app: &mut AppRuntime) {
                 geometricMask: std::mem::ManuallyDrop::new(Some(geom.clone().into())),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
+                opacity: hidden_fade,
                 opacityBrush: std::mem::ManuallyDrop::new(None),
                 layerOptions: D2D1_LAYER_OPTIONS_NONE,
             };
@@ -1972,18 +2491,18 @@ fn render_and_present(app: &mut AppRuntime) {
         }
 
         // Render macOS Dynamic Island compact icon capsule when collapsed (crossfade out by expand_e 0.45)
-        if expand_e < 0.45 {
+        if expand_e < 0.45 && !hidden_icon_mode {
             let pill_alpha = (1.0 - expand_e / 0.45).clamp(0.0, 1.0);
             let toast_e = app.ui.anim.eased_toast();
             let hover_e = app.ui.anim.eased_pill_hover().max(app.ui.anim.cue_t);
 
             let icon_alpha = pill_alpha * lerp(0.90, 1.0, hover_e.max(toast_e));
             let b_p_icon = make_brush(&rt, scale_alpha(pal.ink_primary, icon_alpha))
-                .unwrap_or(b_ink1.clone());
+                .unwrap_or_else(|| b_ink1.clone());
             let b_p_clasp = make_brush(&rt, scale_alpha(pal.accent, icon_alpha))
-                .unwrap_or(b_accent.clone());
+                .unwrap_or_else(|| b_accent.clone());
             let b_p_lines = make_brush(&rt, scale_alpha(pal.ink_secondary, icon_alpha))
-                .unwrap_or(b_ink2.clone());
+                .unwrap_or_else(|| b_ink2.clone());
             let b_p_dot = make_brush(
                 &rt,
                 scale_alpha(
@@ -1997,7 +2516,7 @@ fn render_and_present(app: &mut AppRuntime) {
                     pill_alpha,
                 ),
             )
-            .unwrap_or(b_ok.clone());
+            .unwrap_or_else(|| b_ok.clone());
 
             // Dead-center ClipIsland signature mark inside 64x32 capsule; glides left on toast
             let icon_x = lerp(ox + iw * 0.5 - 8.0, ox + 14.0, toast_e);
@@ -2030,7 +2549,7 @@ fn render_and_present(app: &mut AppRuntime) {
                     let toast_alpha = ((toast_e - 0.15) / 0.85).clamp(0.0, 1.0) * pill_alpha;
                     if toast_alpha > 0.01 {
                         let b_toast = make_brush(&rt, scale_alpha(pal.ink_primary, toast_alpha))
-                            .unwrap_or(b_ink1.clone());
+                            .unwrap_or_else(|| b_ink1.clone());
                         draw_text(
                             &rt,
                             &d2d.font_small,
@@ -2053,9 +2572,24 @@ fn render_and_present(app: &mut AppRuntime) {
             let content_alpha = ((expand_e - 0.25) / 0.75).clamp(0.0, 1.0);
             let (ew, eh) = app.ui.expanded_size();
 
-            let b_c_ink1 = make_brush(&rt, scale_alpha(pal.ink_primary, content_alpha)).unwrap_or(b_ink1.clone());
-            let b_c_ink2 = make_brush(&rt, scale_alpha(pal.ink_secondary, content_alpha)).unwrap_or(b_ink2.clone());
-            let b_c_ink3 = make_brush(&rt, scale_alpha(pal.ink_muted, content_alpha)).unwrap_or(b_ink3.clone());
+            let b_c_ink1 = if content_alpha > 0.99 {
+                b_ink1.clone()
+            } else {
+                make_brush(&rt, scale_alpha(pal.ink_primary, content_alpha))
+                    .unwrap_or_else(|| b_ink1.clone())
+            };
+            let b_c_ink2 = if content_alpha > 0.99 {
+                b_ink2.clone()
+            } else {
+                make_brush(&rt, scale_alpha(pal.ink_secondary, content_alpha))
+                    .unwrap_or_else(|| b_ink2.clone())
+            };
+            let b_c_ink3 = if content_alpha > 0.99 {
+                b_ink3.clone()
+            } else {
+                make_brush(&rt, scale_alpha(pal.ink_muted, content_alpha))
+                    .unwrap_or_else(|| b_ink3.clone())
+            };
             let b_card_bg = make_brush(
                 &rt,
                 if app.ui.dark_mode {
@@ -2064,19 +2598,25 @@ fn render_and_present(app: &mut AppRuntime) {
                     [0.059, 0.090, 0.165, 0.032 * content_alpha]
                 },
             )
-            .unwrap_or(b_hover.clone());
+            .unwrap_or_else(|| b_hover.clone());
             let b_card_border = make_brush(&rt, scale_alpha(pal.island_border, content_alpha * 0.8))
-                .unwrap_or(b_hair.clone());
+                .unwrap_or_else(|| b_hair.clone());
 
-            // 1. Header: Search magnifying glass + input (+ inline filter tabs & sort in Horizontal mode) + 4 toolbar icons
+            // 1. Header: Search magnifying glass + input + blinking caret + clear `×` + toolbar icons
             draw_search(&rt, ox + 14.0, oy + 16.0, &b_c_ink3, stroke);
 
-            let search_display = if app.ui.search_query.is_empty() {
-                "搜索剪贴板历史"
-            } else {
+            let has_query = !app.ui.search_query.is_empty();
+            let search_display = if has_query {
                 app.ui.search_query.as_str()
+            } else {
+                "搜索剪贴板历史"
             };
-            let search_right = if horiz { ox + 274.0 } else { ox + ew - 142.0 };
+            let search_right_full = if horiz { ox + 274.0 } else { ox + ew - 142.0 };
+            let search_text_right = if has_query {
+                search_right_full - 24.0
+            } else {
+                search_right_full
+            };
             draw_text(
                 &rt,
                 &d2d.font_body,
@@ -2084,15 +2624,57 @@ fn render_and_present(app: &mut AppRuntime) {
                 D2D_RECT_F {
                     left: ox + 36.0,
                     top: oy + 15.0,
-                    right: search_right,
+                    right: search_text_right,
                     bottom: oy + 36.0,
                 },
-                if app.ui.search_query.is_empty() {
-                    &b_c_ink3
-                } else {
-                    &b_c_ink1
-                },
+                if has_query { &b_c_ink1 } else { &b_c_ink3 },
             );
+
+            // Blinking accent search caret
+            if content_alpha > 0.95 && app.ui.caret_visible {
+                let caret_offset = if has_query {
+                    measure_text_width(
+                        &dwrite_factory,
+                        &d2d.font_body,
+                        &app.ui.search_query,
+                        (search_text_right - (ox + 36.0)).max(8.0),
+                    )
+                } else {
+                    0.0
+                };
+                let caret_x = (ox + 36.5 + caret_offset).min(search_text_right - 1.0);
+                let caret_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: caret_x,
+                        top: oy + 15.5,
+                        right: caret_x + 1.6,
+                        bottom: oy + 32.5,
+                    },
+                    radiusX: 0.8,
+                    radiusY: 0.8,
+                };
+                rt.FillRoundedRectangle(&caret_rr, &b_accent);
+            }
+
+            // Clickable clear `×` button when search query is non-empty
+            if has_query {
+                let cx_btn = search_right_full - 24.0;
+                let cy_btn = oy + 12.0;
+                if app.ui.hover == HoverTarget::SearchClear {
+                    draw_icon_hover_pill(&rt, cx_btn, cy_btn, 24.0, &b_btn_hov);
+                }
+                draw_close(
+                    &rt,
+                    cx_btn + 4.0,
+                    cy_btn + 4.0,
+                    if app.ui.hover == HoverTarget::SearchClear {
+                        &b_c_ink1
+                    } else {
+                        &b_c_ink3
+                    },
+                    stroke,
+                );
+            }
 
             // Inline Filter Tabs + Sort inside Header when Horizontal panoramic mode is active
             if horiz {
@@ -2306,13 +2888,35 @@ fn render_and_present(app: &mut AppRuntime) {
                 let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             }
 
-            // 4. Content: Panoramic Horizontal 4-Card Shelf OR Vertical List Rows
+            // 4. Content: Empty State OR Panoramic Horizontal 4-Card Shelf OR Vertical List Rows
             let list_top = oy + app.ui.list_top_y(paused, fs);
+            let list_bot = oy + eh - IslandUiModel::FOOTER_HEIGHT;
             let visible = app.ui.visible_rows_with_state(paused, fs);
 
-            if horiz {
+            if app.ui.items.is_empty() {
+                let mid_x = ox + ew * 0.5;
+                let mid_y = (list_top + list_bot) * 0.5;
+                draw_brand_mark(&rt, mid_x - 8.0, mid_y - 26.0, &b_c_ink3, &b_accent, &b_c_ink3, stroke);
+                let empty_msg = if app.ui.search_query.is_empty() {
+                    "暂无剪贴板记录 · 复制任意文本或截图自动收入"
+                } else {
+                    "未找到匹配记录 · 按 Esc 清空搜索"
+                };
+                draw_text(
+                    &rt,
+                    &d2d.font_small_center,
+                    empty_msg,
+                    D2D_RECT_F {
+                        left: ox + 24.0,
+                        top: mid_y + 2.0,
+                        right: ox + ew - 24.0,
+                        bottom: mid_y + 28.0,
+                    },
+                    &b_c_ink3,
+                );
+            } else if horiz {
                 let card_top = list_top + 10.0;
-                let card_bot = oy + eh - IslandUiModel::FOOTER_HEIGHT - 10.0;
+                let card_bot = list_bot - 12.0;
                 let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                 let stride = cw + IslandUiModel::HORIZ_CARD_GAP;
 
@@ -2334,6 +2938,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         HoverTarget::Row(i) | HoverTarget::RowAction(i, _) if i == item_idx
                     );
                     let is_checked = app.ui.is_batch_selected(&item.id);
+                    let show_actions = (is_sel || is_hov) && !app.ui.batch_mode;
 
                     let card_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -2355,26 +2960,6 @@ fn render_and_present(app: &mut AppRuntime) {
                         &b_card_bg
                     };
                     rt.FillRoundedRectangle(&card_rr, fill_brush);
-                    rt.DrawRoundedRectangle(
-                        &card_rr,
-                        if is_sel || is_checked { &b_accent } else { &b_card_border },
-                        if is_sel || is_checked { 1.25 } else { 0.8 },
-                        None,
-                    );
-
-                    // Card Header: bare type icon + source app + relative time
-                    let icon_brush = if item.sensitive {
-                        &b_danger
-                    } else {
-                        match item.item_type {
-                            ItemType::Image => &b_ok,
-                            ItemType::Link => &b_accent,
-                            ItemType::File => &b_warn,
-                            ItemType::Rich => &b_c_ink1,
-                            ItemType::Text => &b_c_ink2,
-                        }
-                    };
-                    draw_item_bare_icon(&rt, item, cx + 11.0, card_top + 10.0, icon_brush, stroke);
 
                     let app_name = item
                         .source_app
@@ -2382,38 +2967,456 @@ fn render_and_present(app: &mut AppRuntime) {
                         .map(|s| s.strip_suffix(".exe").or_else(|| s.strip_suffix(".EXE")).unwrap_or(s))
                         .unwrap_or("剪贴板");
                     let rel_time = format_relative_time(item.created_at, now_ms);
-                    let hdr_meta = format!("{app_name} · {rel_time}");
-                    draw_text(
-                        &rt,
-                        &d2d.font_small,
-                        &hdr_meta,
-                        D2D_RECT_F {
-                            left: cx + 32.0,
-                            top: card_top + 10.5,
-                            right: cx + cw - 10.0,
-                            bottom: card_top + 28.0,
-                        },
-                        &b_c_ink3,
-                    );
+                    let has_ocr = item.item_type == ItemType::Image
+                        && extract_ocr_text(&item.metadata_json).is_some();
 
-                    // Card Body: large rounded image preview OR wrapped multi-line snippet
-                    let body_top = card_top + 34.0;
-                    let body_bot = card_bot - 36.0;
+                    // Full-Bleed Horizontal Image Card (Edge-to-Edge rounded image + frosted badges)
+                    let mut rendered_full_bleed = false;
+                    if item.item_type == ItemType::Image {
+                        let engine_ref = &app.engine;
+                        if let Some((bmp, bw, bh)) = app.thumb_bitmaps.get_or_load(&rt, &item.id, || {
+                            engine_ref.read_thumb_png(&item.id).ok().flatten()
+                        }) {
+                            let img_rect = D2D_RECT_F {
+                                left: cx + 5.0,
+                                top: card_top + 5.0,
+                                right: cx + cw - 5.0,
+                                bottom: card_bot - 5.0,
+                            };
+                            let img_rr = D2D1_ROUNDED_RECT {
+                                rect: img_rect,
+                                radiusX: 12.0,
+                                radiusY: 12.0,
+                            };
+                            if let Ok(tgeom) = d2d_factory.CreateRoundedRectangleGeometry(&img_rr) {
+                                let lp = D2D1_LAYER_PARAMETERS {
+                                    contentBounds: img_rect,
+                                    geometricMask: std::mem::ManuallyDrop::new(Some(tgeom.into())),
+                                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                    maskTransform: Matrix3x2::identity(),
+                                    opacity: content_alpha,
+                                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                                };
+                                rt.PushLayer(&lp, None);
+                                let box_w = img_rect.right - img_rect.left;
+                                let box_h = img_rect.bottom - img_rect.top;
+                                let scale_fill = (box_w / bw.max(1) as f32).max(box_h / bh.max(1) as f32);
+                                let dw = bw as f32 * scale_fill;
+                                let dh = bh as f32 * scale_fill;
+                                let mcx = (img_rect.left + img_rect.right) * 0.5;
+                                let mcy = (img_rect.top + img_rect.bottom) * 0.5;
+                                let dest = D2D_RECT_F {
+                                    left: mcx - dw * 0.5,
+                                    top: mcy - dh * 0.5,
+                                    right: mcx + dw * 0.5,
+                                    bottom: mcy + dh * 0.5,
+                                };
+                                rt.DrawBitmap(
+                                    bmp,
+                                    Some(&dest),
+                                    1.0,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                                rt.PopLayer();
+                            }
+
+                            // Frosted top-left pill: source app · time
+                            let top_pill = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: cx + 10.0,
+                                    top: card_top + 10.0,
+                                    right: cx + cw - 10.0,
+                                    bottom: card_top + 30.0,
+                                },
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            rt.FillRoundedRectangle(&top_pill, &b_scrim_dark);
+                            let top_meta = if has_ocr {
+                                format!("{app_name} · {rel_time} · OCR")
+                            } else {
+                                format!("{app_name} · {rel_time}")
+                            };
+                            draw_text(
+                                &rt,
+                                &d2d.font_small,
+                                &top_meta,
+                                D2D_RECT_F {
+                                    left: cx + 16.0,
+                                    top: card_top + 12.0,
+                                    right: cx + cw - 16.0,
+                                    bottom: card_top + 29.0,
+                                },
+                                &b_white,
+                            );
+
+                            // Frosted bottom bar: dimensions/size on left + hover action icons on right
+                            let bot_pill = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: cx + 10.0,
+                                    top: card_bot - 34.0,
+                                    right: cx + cw - 10.0,
+                                    bottom: card_bot - 8.0,
+                                },
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            rt.FillRoundedRectangle(&bot_pill, &b_scrim_dark);
+                            let dim_label = format!(
+                                "{}{}",
+                                item.preview.trim_start_matches("图片 "),
+                                if item.pinned { " · 固" } else if item.favorite { " · 藏" } else { "" }
+                            );
+                            draw_text(
+                                &rt,
+                                &d2d.font_small,
+                                &dim_label,
+                                D2D_RECT_F {
+                                    left: cx + 15.0,
+                                    top: card_bot - 29.0,
+                                    right: if show_actions { cx + cw - 110.0 } else { cx + cw - 15.0 },
+                                    bottom: card_bot - 10.0,
+                                },
+                                &b_white,
+                            );
+
+                            if show_actions {
+                                let ay = card_bot - 33.0;
+                                let actions = [
+                                    (cx + cw - 108.0, RowAction::Preview),
+                                    (cx + cw - 82.0, RowAction::Pin),
+                                    (cx + cw - 56.0, RowAction::Favorite),
+                                    (cx + cw - 30.0, RowAction::Delete),
+                                ];
+                                for (ax, act) in actions {
+                                    let btn_hovered = app.ui.hover == HoverTarget::RowAction(item_idx, act);
+                                    if btn_hovered {
+                                        draw_icon_hover_pill(&rt, ax, ay, 24.0, &b_btn_hov);
+                                    }
+                                    let ix = ax + 4.0;
+                                    let iy = ay + 4.0;
+                                    match act {
+                                        RowAction::Preview => draw_eye(&rt, ix, iy, &b_white, stroke),
+                                        RowAction::Pin => draw_pin(&rt, ix, iy, item.pinned, if item.pinned { &b_accent } else { &b_white }, stroke),
+                                        RowAction::Favorite => draw_star(&rt, ix, iy, item.favorite, if item.favorite { &b_warn } else { &b_white }, stroke),
+                                        RowAction::Delete => draw_trash(&rt, ix, iy, if btn_hovered { &b_danger } else { &b_white }, stroke),
+                                    }
+                                }
+                            }
+                            rendered_full_bleed = true;
+                        }
+                    }
+
+                    if !rendered_full_bleed {
+                        // Card Header: smart color swatch OR bare type icon + source/domain + time
+                        let smart_col = if item.item_type == ItemType::Text {
+                            parse_color(&item.preview)
+                        } else {
+                            None
+                        };
+                        if let Some(col) = smart_col {
+                            if let Some(b_sw) = make_brush(&rt, scale_alpha(col.rgba_f32(), content_alpha)) {
+                                let ell = D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: cx + 19.0, y: card_top + 18.0 },
+                                    radiusX: 7.0,
+                                    radiusY: 7.0,
+                                };
+                                rt.FillEllipse(&ell, &b_sw);
+                                rt.DrawEllipse(&ell, &b_card_border, 1.0, None);
+                            }
+                        } else {
+                            let icon_brush = if item.sensitive {
+                                &b_danger
+                            } else {
+                                match item.item_type {
+                                    ItemType::Image => &b_ok,
+                                    ItemType::Link => &b_accent,
+                                    ItemType::File => &b_warn,
+                                    ItemType::Rich => &b_c_ink1,
+                                    ItemType::Text => &b_c_ink2,
+                                }
+                            };
+                            draw_item_bare_icon(&rt, item, cx + 11.0, card_top + 10.0, icon_brush, stroke);
+                        }
+
+                        let link_dom = if item.item_type == ItemType::Link {
+                            item.link_url
+                                .as_deref()
+                                .or(Some(item.preview.as_str()))
+                                .and_then(extract_link_domain)
+                        } else {
+                            None
+                        };
+                        let hdr_meta = if let Some(dom) = link_dom {
+                            format!("{dom} · {rel_time}")
+                        } else {
+                            format!("{app_name} · {rel_time}")
+                        };
+                        draw_text(
+                            &rt,
+                            &d2d.font_small,
+                            &hdr_meta,
+                            D2D_RECT_F {
+                                left: cx + 32.0,
+                                top: card_top + 10.5,
+                                right: cx + cw - 10.0,
+                                bottom: card_top + 28.0,
+                            },
+                            &b_c_ink3,
+                        );
+
+                        // Card Body: smart color preview banner OR wrapped snippet
+                        let body_top = card_top + 34.0;
+                        let body_bot = card_bot - 36.0;
+                        if let Some(col) = smart_col {
+                            if let Some(b_sw) = make_brush(&rt, scale_alpha(col.rgba_f32(), content_alpha)) {
+                                let sw_rr = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: cx + 12.0,
+                                        top: body_top + 2.0,
+                                        right: cx + cw - 12.0,
+                                        bottom: body_top + 46.0,
+                                    },
+                                    radiusX: 10.0,
+                                    radiusY: 10.0,
+                                };
+                                rt.FillRoundedRectangle(&sw_rr, &b_sw);
+                                rt.DrawRoundedRectangle(&sw_rr, &b_card_border, 0.8, None);
+                            }
+                            let col_lines = format!("{}\n{}", col.to_hex(), col.to_rgb_string());
+                            draw_text(
+                                &rt,
+                                &d2d.font_card_wrap,
+                                &col_lines,
+                                D2D_RECT_F {
+                                    left: cx + 12.0,
+                                    top: body_top + 54.0,
+                                    right: cx + cw - 12.0,
+                                    bottom: body_bot,
+                                },
+                                &b_c_ink1,
+                            );
+                        } else {
+                            draw_text(
+                                &rt,
+                                &d2d.font_card_wrap,
+                                &item.preview,
+                                D2D_RECT_F {
+                                    left: cx + 12.0,
+                                    top: body_top + 2.0,
+                                    right: cx + cw - 12.0,
+                                    bottom: body_bot,
+                                },
+                                &b_c_ink1,
+                            );
+                        }
+
+                        // Card Footer: size/badges on left + 4 crisp action buttons on hover/selection
+                        let size_str = format_bytes(item.size_bytes);
+                        let badge = if item.pinned {
+                            format!("{size_str} · 固定")
+                        } else if item.favorite {
+                            format!("{size_str} · 收藏")
+                        } else {
+                            size_str
+                        };
+                        draw_text(
+                            &rt,
+                            &d2d.font_small,
+                            &badge,
+                            D2D_RECT_F {
+                                left: cx + 12.0,
+                                top: card_bot - 26.0,
+                                right: if show_actions { cx + cw - 110.0 } else { cx + cw - 12.0 },
+                                bottom: card_bot - 8.0,
+                            },
+                            &b_c_ink3,
+                        );
+
+                        if show_actions {
+                            let ay = card_bot - 30.0;
+                            let actions = [
+                                (cx + cw - 108.0, RowAction::Preview),
+                                (cx + cw - 82.0, RowAction::Pin),
+                                (cx + cw - 56.0, RowAction::Favorite),
+                                (cx + cw - 30.0, RowAction::Delete),
+                            ];
+                            for (ax, act) in actions {
+                                let btn_hovered = app.ui.hover == HoverTarget::RowAction(item_idx, act);
+                                if btn_hovered {
+                                    draw_icon_hover_pill(&rt, ax, ay, 24.0, &b_btn_hov);
+                                }
+                                let ix = ax + 4.0;
+                                let iy = ay + 4.0;
+                                match act {
+                                    RowAction::Preview => draw_eye(&rt, ix, iy, if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
+                                    RowAction::Pin => draw_pin(&rt, ix, iy, item.pinned, if item.pinned { &b_accent } else if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
+                                    RowAction::Favorite => draw_star(&rt, ix, iy, item.favorite, if item.favorite { &b_warn } else if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
+                                    RowAction::Delete => draw_trash(&rt, ix, iy, if btn_hovered { &b_danger } else { &b_c_ink2 }, stroke),
+                                }
+                            }
+                        }
+                    }
+
+                    rt.DrawRoundedRectangle(
+                        &card_rr,
+                        if is_sel || is_checked { &b_accent } else { &b_card_border },
+                        if is_sel || is_checked { 1.35 } else { 0.8 },
+                        None,
+                    );
+                }
+
+                // Subtle Horizontal scroll indicator bar right above footer when more items exist
+                if app.ui.total_items > visible {
+                    let track_w = 140.0;
+                    let track_l = ox + (ew - track_w) * 0.5;
+                    let track_y = list_bot - 6.0;
+                    let max_off = app.ui.total_items.saturating_sub(visible).max(1) as f32;
+                    let frac_w = (visible as f32 / app.ui.total_items as f32).clamp(0.16, 1.0);
+                    let thumb_w = track_w * frac_w;
+                    let ratio = (app.ui.scroll_offset as f32 / max_off).clamp(0.0, 1.0);
+                    let thumb_l = track_l + (track_w - thumb_w) * ratio;
+                    let track_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: track_l,
+                            top: track_y,
+                            right: track_l + track_w,
+                            bottom: track_y + 3.0,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    };
+                    let thumb_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: thumb_l,
+                            top: track_y,
+                            right: thumb_l + thumb_w,
+                            bottom: track_y + 3.0,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    };
+                    rt.FillRoundedRectangle(&track_rr, &b_hair);
+                    rt.FillRoundedRectangle(&thumb_rr, &b_scroll_thumb);
+                }
+            } else {
+                // Vertical List Rows with smoothly gliding selection pill + bare icons + rounded thumbs
+                if !app.ui.batch_mode {
+                    if let Some(target_y) = app.ui.selected_row_target_y(paused, fs) {
+                        let sy = if app.ui.anim.sel_y_initialized {
+                            oy + app.ui.anim.sel_y
+                        } else {
+                            oy + target_y
+                        };
+                        let sel_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: ox + 8.0,
+                                top: sy + 2.0,
+                                right: ox + ew - 10.0,
+                                bottom: sy + IslandUiModel::ROW_HEIGHT - 2.0,
+                            },
+                            radiusX: 14.0,
+                            radiusY: 14.0,
+                        };
+                        rt.FillRoundedRectangle(&sel_rr, &b_sel);
+                    }
+                }
+
+                let items_snapshot: Vec<ClipboardItem> = app
+                    .ui
+                    .items
+                    .iter()
+                    .skip(app.ui.scroll_offset)
+                    .take(visible)
+                    .cloned()
+                    .collect();
+
+                for (row_idx, item) in items_snapshot.iter().enumerate() {
+                    let item_idx = app.ui.scroll_offset + row_idx;
+                    let ry = list_top + row_idx as f32 * IslandUiModel::ROW_HEIGHT;
+                    let is_sel = item_idx == app.ui.selected_index;
+                    let is_hov = matches!(
+                        app.ui.hover,
+                        HoverTarget::Row(i) | HoverTarget::RowAction(i, _) if i == item_idx
+                    );
+                    let is_checked = app.ui.is_batch_selected(&item.id);
+
+                    if is_checked {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: ox + 8.0,
+                                top: ry + 2.0,
+                                right: ox + ew - 10.0,
+                                bottom: ry + IslandUiModel::ROW_HEIGHT - 2.0,
+                            },
+                            radiusX: 14.0,
+                            radiusY: 14.0,
+                        };
+                        rt.FillRoundedRectangle(&rr, &b_accent_soft);
+                    } else if is_hov && !is_sel {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: ox + 8.0,
+                                top: ry + 2.0,
+                                right: ox + ew - 10.0,
+                                bottom: ry + IslandUiModel::ROW_HEIGHT - 2.0,
+                            },
+                            radiusX: 14.0,
+                            radiusY: 14.0,
+                        };
+                        rt.FillRoundedRectangle(&rr, &b_hover);
+                    }
+
+                    // Smart circular color swatch OR bare 16px rounded-cap item type icon
+                    let smart_col = if item.item_type == ItemType::Text {
+                        parse_color(&item.preview)
+                    } else {
+                        None
+                    };
+                    if let Some(col) = smart_col {
+                        if let Some(b_sw) = make_brush(&rt, scale_alpha(col.rgba_f32(), content_alpha)) {
+                            let ell = D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: ox + 26.0, y: ry + 22.0 },
+                                radiusX: 7.5,
+                                radiusY: 7.5,
+                            };
+                            rt.FillEllipse(&ell, &b_sw);
+                            rt.DrawEllipse(&ell, &b_card_border, 1.0, None);
+                        }
+                    } else {
+                        let icon_brush = if item.sensitive {
+                            &b_danger
+                        } else {
+                            match item.item_type {
+                                ItemType::Image => &b_ok,
+                                ItemType::Link => &b_accent,
+                                ItemType::File => &b_warn,
+                                ItemType::Rich => &b_c_ink1,
+                                ItemType::Text => &b_c_ink2,
+                            }
+                        };
+                        draw_item_bare_icon(&rt, item, ox + 18.0, ry + 14.0, icon_brush, stroke);
+                    }
+
+                    // Rounded-corner clipped image thumbnail (6px concentric inner radius)
+                    let mut text_left = ox + 44.0;
                     if item.item_type == ItemType::Image {
                         let engine_ref = &app.engine;
                         if let Some((bmp, bw, bh)) = app.thumb_bitmaps.get_or_load(&rt, &item.id, || {
                             engine_ref.read_thumb_png(&item.id).ok().flatten()
                         }) {
                             let thumb_rect = D2D_RECT_F {
-                                left: cx + 12.0,
-                                top: body_top,
-                                right: cx + cw - 12.0,
-                                bottom: body_bot,
+                                left: ox + 44.0,
+                                top: ry + 11.0,
+                                right: ox + 92.0,
+                                bottom: ry + 49.0,
                             };
                             let thumb_rr = D2D1_ROUNDED_RECT {
                                 rect: thumb_rect,
-                                radiusX: 10.0,
-                                radiusY: 10.0,
+                                radiusX: 6.0,
+                                radiusY: 6.0,
                             };
                             if let Ok(tgeom) = d2d_factory.CreateRoundedRectangleGeometry(&thumb_rr) {
                                 let lp = D2D1_LAYER_PARAMETERS {
@@ -2431,13 +3434,13 @@ fn render_and_present(app: &mut AppRuntime) {
                                 let scale_fill = (box_w / bw.max(1) as f32).max(box_h / bh.max(1) as f32);
                                 let dw = bw as f32 * scale_fill;
                                 let dh = bh as f32 * scale_fill;
-                                let mcx = (thumb_rect.left + thumb_rect.right) * 0.5;
-                                let mcy = (thumb_rect.top + thumb_rect.bottom) * 0.5;
+                                let cx = (thumb_rect.left + thumb_rect.right) * 0.5;
+                                let cy = (thumb_rect.top + thumb_rect.bottom) * 0.5;
                                 let dest = D2D_RECT_F {
-                                    left: mcx - dw * 0.5,
-                                    top: mcy - dh * 0.5,
-                                    right: mcx + dw * 0.5,
-                                    bottom: mcy + dh * 0.5,
+                                    left: cx - dw * 0.5,
+                                    top: cy - dh * 0.5,
+                                    right: cx + dw * 0.5,
+                                    bottom: cy + dh * 0.5,
                                 };
                                 rt.DrawBitmap(
                                     bmp,
@@ -2448,74 +3451,93 @@ fn render_and_present(app: &mut AppRuntime) {
                                 );
                                 rt.PopLayer();
                             }
-                            rt.DrawRoundedRectangle(&thumb_rr, &b_hair, 0.8, None);
-                        } else {
-                            draw_text(
-                                &rt,
-                                &d2d.font_card_wrap,
-                                &item.preview,
-                                D2D_RECT_F {
-                                    left: cx + 12.0,
-                                    top: body_top + 4.0,
-                                    right: cx + cw - 12.0,
-                                    bottom: body_bot,
-                                },
-                                &b_c_ink1,
-                            );
+                            rt.DrawRoundedRectangle(&thumb_rr, &b_hair, 1.0, None);
+                            text_left = ox + 102.0;
                         }
-                    } else {
-                        draw_text(
-                            &rt,
-                            &d2d.font_card_wrap,
-                            &item.preview,
-                            D2D_RECT_F {
-                                left: cx + 12.0,
-                                top: body_top + 2.0,
-                                right: cx + cw - 12.0,
-                                bottom: body_bot,
-                            },
-                            &b_c_ink1,
-                        );
                     }
 
-                    // Card Footer: size/badges on left + 4 crisp action buttons on hover/selection
                     let show_actions = (is_sel || is_hov) && !app.ui.batch_mode;
-                    let size_str = format_bytes(item.size_bytes);
-                    let badge = if item.pinned {
-                        format!("{size_str} · 固定")
-                    } else if item.favorite {
-                        format!("{size_str} · 收藏")
+                    let text_right = if show_actions {
+                        ox + ew - 128.0
                     } else {
-                        size_str
+                        ox + ew - 18.0
+                    };
+
+                    // Primary content line (Regular/Medium weight + automatic `…` ellipsis trimming!)
+                    let title_font = if item.item_type == ItemType::Image || item.item_type == ItemType::File {
+                        &d2d.font_medium
+                    } else {
+                        &d2d.font_body
                     };
                     draw_text(
                         &rt,
-                        &d2d.font_small,
-                        &badge,
+                        title_font,
+                        &item.preview,
                         D2D_RECT_F {
-                            left: cx + 12.0,
-                            top: card_bot - 26.0,
-                            right: if show_actions { cx + cw - 110.0 } else { cx + cw - 12.0 },
-                            bottom: card_bot - 8.0,
+                            left: text_left,
+                            top: ry + 12.0,
+                            right: text_right,
+                            bottom: ry + 32.0,
+                        },
+                        &b_c_ink1,
+                    );
+
+                    // Clean human-readable metadata: domain/app · relative_time · size · OCR/pin/fav
+                    let rel_time = format_relative_time(item.created_at, now_ms);
+                    let size_str = format_bytes(item.size_bytes);
+                    let app_name = item
+                        .source_app
+                        .as_deref()
+                        .map(|s| s.strip_suffix(".exe").or_else(|| s.strip_suffix(".EXE")).unwrap_or(s))
+                        .unwrap_or("剪贴板");
+                    let lead = if item.item_type == ItemType::Link {
+                        item.link_url
+                            .as_deref()
+                            .or(Some(item.preview.as_str()))
+                            .and_then(extract_link_domain)
+                            .unwrap_or_else(|| app_name.to_string())
+                    } else if let Some(col) = smart_col {
+                        col.to_rgb_string()
+                    } else {
+                        app_name.to_string()
+                    };
+                    let has_ocr = item.item_type == ItemType::Image
+                        && extract_ocr_text(&item.metadata_json).is_some();
+                    let meta = format!(
+                        "{lead}   {rel_time}   {size_str}{}{}{}",
+                        if has_ocr { "   OCR" } else { "" },
+                        if item.pinned { "   已固定" } else { "" },
+                        if item.favorite { "   收藏" } else { "" }
+                    );
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        &meta,
+                        D2D_RECT_F {
+                            left: text_left,
+                            top: ry + 35.0,
+                            right: text_right,
+                            bottom: ry + 53.0,
                         },
                         &b_c_ink3,
                     );
 
+                    // 4 Crisp Round-Cap Vector Icon Buttons on Hover/Selection
                     if show_actions {
-                        let ay = card_bot - 30.0;
+                        let ay = ry + 18.0;
                         let actions = [
-                            (cx + cw - 108.0, RowAction::Preview),
-                            (cx + cw - 82.0, RowAction::Pin),
-                            (cx + cw - 56.0, RowAction::Favorite),
-                            (cx + cw - 30.0, RowAction::Delete),
+                            (ox + ew - 124.0, RowAction::Preview),
+                            (ox + ew - 96.0, RowAction::Pin),
+                            (ox + ew - 68.0, RowAction::Favorite),
+                            (ox + ew - 40.0, RowAction::Delete),
                         ];
                         for (ax, act) in actions {
                             let btn_hovered = app.ui.hover == HoverTarget::RowAction(item_idx, act);
                             if btn_hovered {
-                                draw_icon_hover_pill(&rt, ax, ay, 24.0, &b_btn_hov);
+                                draw_icon_hover_pill(&rt, ax, ay, 26.0, &b_btn_hov);
                             }
-                            let ix = ax + 4.0;
-                            let iy = ay + 4.0;
+                            let ix = ax + 5.0;
+                            let iy = ay + 5.0;
                             match act {
                                 RowAction::Preview => draw_eye(&rt, ix, iy, if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
                                 RowAction::Pin => draw_pin(&rt, ix, iy, item.pinned, if item.pinned { &b_accent } else if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
@@ -2525,222 +3547,28 @@ fn render_and_present(app: &mut AppRuntime) {
                         }
                     }
                 }
-            } else {
-                // Vertical List Rows with smoothly gliding selection pill + bare icons + rounded thumbs
-                if !app.ui.batch_mode {
-                if let Some(target_y) = app.ui.selected_row_target_y(paused, fs) {
-                    let sy = if app.ui.anim.sel_y_initialized {
-                        oy + app.ui.anim.sel_y
-                    } else {
-                        oy + target_y
-                    };
-                    let sel_rr = D2D1_ROUNDED_RECT {
+
+                // Sleek 4px Vertical scrollbar thumb along right edge when list exceeds viewport
+                if app.ui.total_items > visible {
+                    let track_t = list_top + 6.0;
+                    let track_h = (list_bot - list_top - 12.0).max(20.0);
+                    let frac = (visible as f32 / app.ui.total_items as f32).clamp(0.12, 1.0);
+                    let thumb_h = (track_h * frac).max(22.0);
+                    let max_off = app.ui.total_items.saturating_sub(visible).max(1) as f32;
+                    let ratio = (app.ui.scroll_offset as f32 / max_off).clamp(0.0, 1.0);
+                    let thumb_t = track_t + (track_h - thumb_h) * ratio;
+                    let sb_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: ox + 8.0,
-                            top: sy + 2.0,
-                            right: ox + ew - 8.0,
-                            bottom: sy + IslandUiModel::ROW_HEIGHT - 2.0,
+                            left: ox + ew - 6.0,
+                            top: thumb_t,
+                            right: ox + ew - 2.5,
+                            bottom: thumb_t + thumb_h,
                         },
-                        radiusX: 14.0,
-                        radiusY: 14.0,
+                        radiusX: 1.75,
+                        radiusY: 1.75,
                     };
-                    rt.FillRoundedRectangle(&sel_rr, &b_sel);
+                    rt.FillRoundedRectangle(&sb_rr, &b_scroll_thumb);
                 }
-            }
-
-            let items_snapshot: Vec<ClipboardItem> = app
-                .ui
-                .items
-                .iter()
-                .skip(app.ui.scroll_offset)
-                .take(visible)
-                .cloned()
-                .collect();
-
-            for (row_idx, item) in items_snapshot.iter().enumerate() {
-                let item_idx = app.ui.scroll_offset + row_idx;
-                let ry = list_top + row_idx as f32 * IslandUiModel::ROW_HEIGHT;
-                let is_sel = item_idx == app.ui.selected_index;
-                let is_hov = matches!(
-                    app.ui.hover,
-                    HoverTarget::Row(i) | HoverTarget::RowAction(i, _) if i == item_idx
-                );
-                let is_checked = app.ui.is_batch_selected(&item.id);
-
-                if is_checked {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: ox + 8.0,
-                            top: ry + 2.0,
-                            right: ox + ew - 8.0,
-                            bottom: ry + IslandUiModel::ROW_HEIGHT - 2.0,
-                        },
-                        radiusX: 14.0,
-                        radiusY: 14.0,
-                    };
-                    rt.FillRoundedRectangle(&rr, &b_accent_soft);
-                } else if is_hov && !is_sel {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: ox + 8.0,
-                            top: ry + 2.0,
-                            right: ox + ew - 8.0,
-                            bottom: ry + IslandUiModel::ROW_HEIGHT - 2.0,
-                        },
-                        radiusX: 14.0,
-                        radiusY: 14.0,
-                    };
-                    rt.FillRoundedRectangle(&rr, &b_hover);
-                }
-
-                // Bare 16px rounded-cap item type icon (no background box)
-                let icon_brush = if item.sensitive {
-                    &b_danger
-                } else {
-                    match item.item_type {
-                        ItemType::Image => &b_ok,
-                        ItemType::Link => &b_accent,
-                        ItemType::File => &b_warn,
-                        ItemType::Rich => &b_c_ink1,
-                        ItemType::Text => &b_c_ink2,
-                    }
-                };
-                draw_item_bare_icon(&rt, item, ox + 18.0, ry + 14.0, icon_brush, stroke);
-
-                // Rounded-corner clipped image thumbnail (6px concentric inner radius)
-                let mut text_left = ox + 44.0;
-                if item.item_type == ItemType::Image {
-                    let engine_ref = &app.engine;
-                    if let Some((bmp, bw, bh)) = app.thumb_bitmaps.get_or_load(&rt, &item.id, || {
-                        engine_ref.read_thumb_png(&item.id).ok().flatten()
-                    }) {
-                        let thumb_rect = D2D_RECT_F {
-                            left: ox + 44.0,
-                            top: ry + 11.0,
-                            right: ox + 92.0,
-                            bottom: ry + 49.0,
-                        };
-                        let thumb_rr = D2D1_ROUNDED_RECT {
-                            rect: thumb_rect,
-                            radiusX: 6.0,
-                            radiusY: 6.0,
-                        };
-                        if let Ok(tgeom) = d2d_factory.CreateRoundedRectangleGeometry(&thumb_rr) {
-                            let lp = D2D1_LAYER_PARAMETERS {
-                                contentBounds: thumb_rect,
-                                geometricMask: std::mem::ManuallyDrop::new(Some(tgeom.into())),
-                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                maskTransform: Matrix3x2::identity(),
-                                opacity: content_alpha,
-                                opacityBrush: std::mem::ManuallyDrop::new(None),
-                                layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                            };
-                            rt.PushLayer(&lp, None);
-                            // Aspect-fill crop so portrait/landscape screenshots look crisp & balanced
-                            let box_w = thumb_rect.right - thumb_rect.left;
-                            let box_h = thumb_rect.bottom - thumb_rect.top;
-                            let scale_fill = (box_w / bw.max(1) as f32).max(box_h / bh.max(1) as f32);
-                            let dw = bw as f32 * scale_fill;
-                            let dh = bh as f32 * scale_fill;
-                            let cx = (thumb_rect.left + thumb_rect.right) * 0.5;
-                            let cy = (thumb_rect.top + thumb_rect.bottom) * 0.5;
-                            let dest = D2D_RECT_F {
-                                left: cx - dw * 0.5,
-                                top: cy - dh * 0.5,
-                                right: cx + dw * 0.5,
-                                bottom: cy + dh * 0.5,
-                            };
-                            rt.DrawBitmap(
-                                bmp,
-                                Some(&dest),
-                                1.0,
-                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                                None,
-                            );
-                            rt.PopLayer();
-                        }
-                        rt.DrawRoundedRectangle(&thumb_rr, &b_hair, 1.0, None);
-                        text_left = ox + 102.0;
-                    }
-                }
-
-                let show_actions = (is_sel || is_hov) && !app.ui.batch_mode;
-                let text_right = if show_actions {
-                    ox + ew - 128.0
-                } else {
-                    ox + ew - 18.0
-                };
-
-                // Primary content line (Regular/Medium weight + automatic `…` ellipsis trimming!)
-                let title_font = if item.item_type == ItemType::Image || item.item_type == ItemType::File {
-                    &d2d.font_medium
-                } else {
-                    &d2d.font_body
-                };
-                draw_text(
-                    &rt,
-                    title_font,
-                    &item.preview,
-                    D2D_RECT_F {
-                        left: text_left,
-                        top: ry + 12.0,
-                        right: text_right,
-                        bottom: ry + 32.0,
-                    },
-                    &b_c_ink1,
-                );
-
-                // Clean human-readable metadata: app  relative_time  size
-                let rel_time = format_relative_time(item.created_at, now_ms);
-                let size_str = format_bytes(item.size_bytes);
-                let app_name = item
-                    .source_app
-                    .as_deref()
-                    .map(|s| s.strip_suffix(".exe").or_else(|| s.strip_suffix(".EXE")).unwrap_or(s))
-                    .unwrap_or("剪贴板");
-                let meta = format!(
-                    "{app_name}   {rel_time}   {size_str}{}{}",
-                    if item.pinned { "   已固定" } else { "" },
-                    if item.favorite { "   收藏" } else { "" }
-                );
-                draw_text(
-                    &rt,
-                    &d2d.font_small,
-                    &meta,
-                    D2D_RECT_F {
-                        left: text_left,
-                        top: ry + 35.0,
-                        right: text_right,
-                        bottom: ry + 53.0,
-                    },
-                    &b_c_ink3,
-                );
-
-                // 4 Crisp Round-Cap Vector Icon Buttons on Hover/Selection
-                if show_actions {
-                    let ay = ry + 18.0;
-                    let actions = [
-                        (ox + ew - 124.0, RowAction::Preview),
-                        (ox + ew - 96.0, RowAction::Pin),
-                        (ox + ew - 68.0, RowAction::Favorite),
-                        (ox + ew - 40.0, RowAction::Delete),
-                    ];
-                    for (ax, act) in actions {
-                        let btn_hovered = app.ui.hover == HoverTarget::RowAction(item_idx, act);
-                        if btn_hovered {
-                            draw_icon_hover_pill(&rt, ax, ay, 26.0, &b_btn_hov);
-                        }
-                        let ix = ax + 5.0;
-                        let iy = ay + 5.0;
-                        match act {
-                            RowAction::Preview => draw_eye(&rt, ix, iy, if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
-                            RowAction::Pin => draw_pin(&rt, ix, iy, item.pinned, if item.pinned { &b_accent } else if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
-                            RowAction::Favorite => draw_star(&rt, ix, iy, item.favorite, if item.favorite { &b_warn } else if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
-                            RowAction::Delete => draw_trash(&rt, ix, iy, if btn_hovered { &b_danger } else { &b_c_ink2 }, stroke),
-                        }
-                    }
-                }
-            }
             }
 
             // 5. Footer
@@ -2752,17 +3580,31 @@ fn render_and_present(app: &mut AppRuntime) {
                 1.0,
                 None,
             );
-            let footer_hint = match app.ui.selected_item().map(|item| &item.item_type) {
-                Some(ItemType::Link) => "Enter 复制   Shift+Enter Markdown   Space 预览",
-                Some(ItemType::File) => "Enter 复制   Shift+Enter 路径   Space 预览",
-                Some(ItemType::Rich) => "Enter 复制   Shift+Enter 纯文本   Space 预览",
-                _ if horiz => "←/→ 切换   滚轮横移   Enter 复制   Space 预览",
-                _ => "↑/↓ 切换   Enter 复制   Space 预览",
+            let act_verb = if app.engine.config().hotkey.auto_paste {
+                "粘贴"
+            } else {
+                "复制"
+            };
+            let footer_hint = match app.ui.selected_item() {
+                Some(item) if item.item_type == ItemType::Link => {
+                    format!("Enter {act_verb}   Ctrl+O 浏览器打开   Shift+Enter Markdown")
+                }
+                Some(item) if item.item_type == ItemType::File => {
+                    format!("Enter {act_verb}   Shift+Enter 路径   拖拽直出")
+                }
+                Some(item) if item.item_type == ItemType::Rich => {
+                    format!("Enter {act_verb}   Shift+Enter 纯文本   Space 预览")
+                }
+                Some(item) if item.item_type == ItemType::Text && parse_color(&item.preview).is_some() => {
+                    format!("Enter {act_verb}   Shift+Enter 转换 HEX/RGB   Space 色板")
+                }
+                _ if horiz => format!("←/→ 切换   Tab 分类   Alt+1~9 快选   拖拽直出"),
+                _ => format!("↑/↓ 切换   Tab 分类   Alt+1~9 快选   Enter {act_verb}"),
             };
             draw_text(
                 &rt,
                 &d2d.font_small,
-                footer_hint,
+                &footer_hint,
                 D2D_RECT_F {
                     left: ox + 14.0,
                     top: fy + 10.0,
@@ -2797,18 +3639,24 @@ fn render_and_present(app: &mut AppRuntime) {
         }
 
         // Crisp 1px outer border + 0.7px subtle specular highlight on the single smooth curve
-        rt.DrawRoundedRectangle(&panel_rr, &b_border, 1.0, None);
-        let inner_rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: ox + 1.0,
-                top: oy + 1.0,
-                right: ox + iw - 1.0,
-                bottom: oy + ih - 1.0,
-            },
-            radiusX: (corner_r - 1.0).max(1.0),
-            radiusY: (corner_r - 1.0).max(1.0),
-        };
-        rt.DrawRoundedRectangle(&inner_rr, &b_inner_hl, 0.7, None);
+        if hidden_fade < 0.99 {
+            if let Some(b_fb) = make_brush(&rt, scale_alpha(pal.island_border, hidden_fade)) {
+                rt.DrawRoundedRectangle(&panel_rr, &b_fb, 1.0, None);
+            }
+        } else {
+            rt.DrawRoundedRectangle(&panel_rr, &b_border, 1.0, None);
+            let inner_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: ox + 1.0,
+                    top: oy + 1.0,
+                    right: ox + iw - 1.0,
+                    bottom: oy + ih - 1.0,
+                },
+                radiusX: (corner_r - 1.0).max(1.0),
+                radiusY: (corner_r - 1.0).max(1.0),
+            };
+            rt.DrawRoundedRectangle(&inner_rr, &b_inner_hl, 0.7, None);
+        }
 
         // 6. Preview Popover (right-docked in Vertical mode, bottom-centered in Horizontal mode)
         if prev_e > 0.01 && expand_e > 0.5 {
@@ -2828,8 +3676,8 @@ fn render_and_present(app: &mut AppRuntime) {
                 radiusY: 26.0,
             };
 
-            let b_pbg = make_brush(&rt, scale_alpha(pal.island_bg, prev_e)).unwrap_or(b_bg.clone());
-            let b_pborder = make_brush(&rt, scale_alpha(pal.island_border, prev_e)).unwrap_or(b_border.clone());
+            let b_pbg = make_brush(&rt, scale_alpha(pal.island_bg, prev_e)).unwrap_or_else(|| b_bg.clone());
+            let b_pborder = make_brush(&rt, scale_alpha(pal.island_border, prev_e)).unwrap_or_else(|| b_border.clone());
             rt.FillRoundedRectangle(&prev_rr, &b_pbg);
 
             if let Ok(pgeom) = d2d_factory.CreateRoundedRectangleGeometry(&prev_rr) {
@@ -2883,6 +3731,14 @@ fn render_and_present(app: &mut AppRuntime) {
                     let locked = item.sensitive
                         && app.engine.config().privacy.mask_by_default
                         && !app.ui.revealed_sensitive.contains(&item.id);
+                    let has_ocr = item.item_type == ItemType::Image
+                        && extract_ocr_text(&item.metadata_json).is_some();
+                    let smart_col = if item.item_type == ItemType::Text {
+                        parse_color(&item.preview)
+                    } else {
+                        None
+                    };
+
                     if locked {
                         let reveal_top = (ph * 0.45).clamp(140.0, 200.0);
                         icons::draw_item_bare_icon(&rt, &item, px + pw * 0.5 - 8.0, py + reveal_top - 64.0, &b_danger, stroke);
@@ -2909,10 +3765,11 @@ fn render_and_present(app: &mut AppRuntime) {
                     } else if item.item_type == ItemType::Image {
                         let ty = py + IslandUiModel::HEADER_HEIGHT + 5.0;
                         let meta_lbl = format!(
-                            "{} · {} · {}%",
+                            "{} · {} · {}%{}",
                             item.preview,
                             format_bytes(item.size_bytes),
-                            (app.ui.preview_zoom * 100.0).round() as i32
+                            (app.ui.preview_zoom * 100.0).round() as i32,
+                            if has_ocr { " · OCR" } else { "" }
                         );
                         draw_text(
                             &rt,
@@ -2937,12 +3794,26 @@ fn render_and_present(app: &mut AppRuntime) {
                         }
                         draw_rotate(&rt, px + pw - 37.0, ty + 5.0, &b_ink2, stroke);
 
+                        // Non-blocking async full-resolution PNG decode with instant thumbnail fallback!
                         let engine_ref = &app.engine;
-                        if let Some((bmp, bw, bh)) =
-                            app.preview_bitmaps.get_or_load(&rt, &item.id, || {
+                        let full_bmp = app
+                            .preview_bitmaps
+                            .get_cached(&item.id)
+                            .map(|(b, w, h)| (b.clone(), w, h));
+                        let bmp_info = if let Some(hit) = full_bmp {
+                            Some(hit)
+                        } else {
+                            app.preview_decoder.request(&item.id, || {
                                 engine_ref.read_copy_image_png(&item.id).ok()
-                            })
-                        {
+                            });
+                            app.thumb_bitmaps
+                                .get_or_load(&rt, &item.id, || {
+                                    engine_ref.read_thumb_png(&item.id).ok().flatten()
+                                })
+                                .map(|(b, w, h)| (b.clone(), w, h))
+                        };
+
+                        if let Some((bmp, bw, bh)) = bmp_info {
                             let box_l = px + 16.0;
                             let box_t = py + IslandUiModel::HEADER_HEIGHT + 38.0;
                             let box_w = pw - 32.0;
@@ -2982,25 +3853,48 @@ fn render_and_present(app: &mut AppRuntime) {
                                 right: cx + dw * 0.5,
                                 bottom: cy + dh * 0.5,
                             };
-                            rt.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                            rt.DrawBitmap(&bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                             rt.SetTransform(&Matrix3x2::identity());
                             rt.PopAxisAlignedClip();
                         }
                     } else {
-                        let fmt = if item.item_type == ItemType::Rich || item.item_type == ItemType::File {
+                        let content = app.ui.preview_text.as_deref().unwrap_or("");
+                        let mut text_top = py + IslandUiModel::HEADER_HEIGHT + 14.0;
+                        if let Some(col) = smart_col {
+                            if let Some(b_sw) = make_brush(&rt, col.rgba_f32()) {
+                                let sw_rr = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: px + 16.0,
+                                        top: text_top,
+                                        right: px + pw - 16.0,
+                                        bottom: text_top + 48.0,
+                                    },
+                                    radiusX: 12.0,
+                                    radiusY: 12.0,
+                                };
+                                rt.FillRoundedRectangle(&sw_rr, &b_sw);
+                                rt.DrawRoundedRectangle(&sw_rr, &b_border, 1.0, None);
+                                text_top += 62.0;
+                            }
+                        }
+                        let is_code_like = item.item_type == ItemType::Rich
+                            || item.item_type == ItemType::File
+                            || smart_col.is_some()
+                            || content.starts_with('{')
+                            || content.starts_with('[');
+                        let fmt = if is_code_like {
                             &d2d.font_mono
                         } else {
                             &d2d.font_body
                         };
                         let _ = d2d.font_body.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                        let content = app.ui.preview_text.as_deref().unwrap_or("");
                         draw_text(
                             &rt,
                             fmt,
                             content,
                             D2D_RECT_F {
                                 left: px + 16.0,
-                                top: py + IslandUiModel::HEADER_HEIGHT + 14.0,
+                                top: text_top,
                                 right: px + pw - 16.0,
                                 bottom: py + ph - 52.0,
                             },
@@ -3019,14 +3913,16 @@ fn render_and_present(app: &mut AppRuntime) {
                         None,
                     );
                     let secondary_lbl = match item.item_type {
+                        ItemType::Image if has_ocr => "复制识别文字",
                         ItemType::Image => "另存为 PNG",
-                        ItemType::Link => "复制 Markdown",
+                        ItemType::Link => "浏览器打开",
                         ItemType::File => "复制路径文本",
+                        ItemType::Text if smart_col.is_some() => "转换 HEX/RGB",
                         _ => "复制纯文本",
                     };
                     if app.ui.hover == HoverTarget::PreviewCopySecondary {
                         let sec_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F { left: px + 12.0, top: pfy + 8.0, right: px + 124.0, bottom: py + ph - 8.0 },
+                            rect: D2D_RECT_F { left: px + 12.0, top: pfy + 8.0, right: px + 132.0, bottom: py + ph - 8.0 },
                             radiusX: 8.0,
                             radiusY: 8.0,
                         };
@@ -3036,7 +3932,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         &rt,
                         &d2d.font_small,
                         secondary_lbl,
-                        D2D_RECT_F { left: px + 18.0, top: pfy + 13.0, right: px + 144.0, bottom: py + ph - 6.0 },
+                        D2D_RECT_F { left: px + 18.0, top: pfy + 13.0, right: px + 148.0, bottom: py + ph - 6.0 },
                         &b_ink2,
                     );
 
@@ -3082,6 +3978,25 @@ fn render_and_present(app: &mut AppRuntime) {
     }
 
     d2d.surface.present(app.hwnd, dst_x, dst_y);
+}
+
+unsafe fn measure_text_width(
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    max_width: f32,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
+    if let Ok(layout) = dwrite.CreateTextLayout(&wide, fmt, max_width, 24.0) {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            return metrics.widthIncludingTrailingWhitespace;
+        }
+    }
+    0.0
 }
 
 unsafe fn draw_text(

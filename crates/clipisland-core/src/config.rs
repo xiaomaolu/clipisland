@@ -143,12 +143,19 @@ impl Default for PrivacyConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PerformanceConfig {
     pub low_power: bool,
     pub animations_enabled: bool,
     pub thumb_cache_max_bytes: u64,
     pub preview_text_max_bytes: usize,
+    #[serde(default = "default_true")]
+    pub ocr_enabled: bool,
 }
 
 impl Default for PerformanceConfig {
@@ -158,6 +165,7 @@ impl Default for PerformanceConfig {
             animations_enabled: true,
             thumb_cache_max_bytes: 128 * 1024 * 1024, // 128 MB
             preview_text_max_bytes: 5 * 1024 * 1024,  // 5 MB
+            ocr_enabled: true,
         }
     }
 }
@@ -176,6 +184,7 @@ impl Default for LayoutMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppearanceConfig {
     pub theme: ThemeMode,
     #[serde(default)]
@@ -188,7 +197,7 @@ pub struct AppearanceConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::System,
+            theme: ThemeMode::Dark,
             layout_mode: LayoutMode::Vertical,
             accent_color: "#4C9AFF".into(),
             reduce_transparency: false,
@@ -198,21 +207,26 @@ impl Default for AppearanceConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HotkeyConfig {
     pub open: String,
     pub pause: String,
+    #[serde(default = "default_true")]
+    pub auto_paste: bool,
 }
 
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
-            open: "Ctrl+Shift+V".into(),
+            open: "Alt+V".into(),
             pause: "Ctrl+Shift+Alt+V".into(),
+            auto_paste: true,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub autostart: bool,
     pub portable_mode: bool,
