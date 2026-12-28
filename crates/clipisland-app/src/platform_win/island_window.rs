@@ -31,7 +31,9 @@ use crate::platform_win::notifications::{
     NotificationWatcher, NotificationWorkerEvent, WM_NOTIFICATIONS_UPDATED,
 };
 use crate::platform_win::ocr::{OcrWorker, WM_OCR_READY};
+use crate::platform_win::net_monitor::{self, NetMonitor, WM_WIDGET_NET_SAMPLE};
 use crate::platform_win::paste::send_direct_paste;
+use crate::platform_win::widget_detail_view;
 use crate::platform_win::settings_window::{
     close_settings_window, open_desktop_widgets_settings,
     open_desktop_zones_settings as open_zones_settings_win, open_settings_window,
@@ -42,14 +44,14 @@ use crate::platform_win::settings_window::{
     WM_SETTINGS_ACTION_OPEN_RELEASES, WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY,
     WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_ACTION_RESET_ZONES,
     WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS, WM_SETTINGS_ACTION_TEST_NOTIFICATION,
-    WM_SETTINGS_APPLIED, WM_SETTINGS_HOTKEY_RECORDING,
+    WM_SETTINGS_APPLIED, WM_SETTINGS_HOTKEY_RECORDING, WidgetLaunch,
 };
 use crate::platform_win::shell_icons::{self, WM_SHELL_ICON_READY};
 use crate::platform_win::tray::{
     TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_DESKTOP_WIDGETS, MENU_ID_DESKTOP_ZONES,
     MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON, MENU_ID_OPEN, MENU_ID_PAUSE,
-    MENU_ID_QUIT, MENU_ID_RESTORE_DESKTOP_ICONS, MENU_ID_SETTINGS, MENU_ID_TRIGGER_OVERLAY,
-    WM_TRAY_ICON,
+    MENU_ID_QUIT, MENU_ID_RESTORE_DESKTOP_ICONS, MENU_ID_SETTINGS, MENU_ID_SHOW_HIDDEN_WIDGETS,
+    MENU_ID_TRIGGER_OVERLAY, WM_TRAY_ICON,
 };
 use crate::platform_win::trigger_overlay::{
     close_trigger_overlay, open_trigger_overlay, sync_trigger_overlay,
@@ -76,7 +78,7 @@ use clipisland_core::smart::{
 use clipisland_core::storage::{SqliteStorage, StorageLayout};
 use clipisland_core::trigger::{EdgeTriggerStateMachine, IslandVisibility, TriggerAction};
 use clipisland_core::updater::{UpdateState, RELEASES_PAGE_URL};
-use clipisland_core::widgets::DesktopWidgetConfig;
+use clipisland_core::widgets::{DesktopWidgetConfig, WidgetElement, WidgetKind};
 use clipisland_core::ClipIslandEngine;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -266,6 +268,7 @@ struct AppRuntime {
     ocr: OcrWorker,
     preview_decoder: AsyncBitmapDecoder,
     updater: UpdateWorker,
+    net_monitor: Option<NetMonitor>,
     update_state: UpdateState,
     notif_watcher: Option<NotificationWatcher>,
     notif_feed: NotificationFeed,
@@ -403,6 +406,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             ocr: OcrWorker::start(hwnd)?,
             preview_decoder: AsyncBitmapDecoder::start(hwnd)?,
             updater: UpdateWorker::start(hwnd)?,
+            net_monitor: NetMonitor::start(hwnd, config.resolve_data_dir()).ok(),
             update_state: UpdateState::Idle,
             notif_watcher,
             notif_feed,
@@ -486,6 +490,11 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
 
         desktop_widgets::init(hwnd, &config);
         desktop_zones::init(hwnd, &config);
+        APP.with(|slot| {
+            if let Some(rt) = slot.borrow_mut().as_mut() {
+                configure_net_monitor(rt);
+            }
+        });
         // Zero idle polling timers: fullscreen/RDP is driven by WinEventHook and animations by DwmFlush VSync!
         let _ = SetTimer(hwnd, TIMER_BACKUP, 300_000, None);
         if config.auto_check_updates {
@@ -1458,56 +1467,141 @@ fn perform_hot_swap(rt: &mut AppRuntime, version: String, staged_exe: PathBuf) {
     }
 }
 
-fn open_desktop_settings_from_runtime(rt: &AppRuntime) {
-    let (ws, handles) = query_process_metrics();
-    let perf = rt.engine.perf_snapshot(ws, handles);
-    open_desktop_widgets_settings(
-        rt.hwnd,
-        rt.engine.config().clone(),
-        perf,
-        rt.hotkey_status,
-        rt.update_state.clone(),
-        None,
-    );
+fn open_desktop_settings_from_runtime(_rt: &AppRuntime) {
+    launch_desktop_settings(WidgetLaunch::List);
+}
+
+/// Saves a desktop-card detail edit back to its rightful target (fixed network card or user card).
+pub(super) fn open_new_widget_detail_by_kind(kind: WidgetKind) {
+    if kind == WidgetKind::Text {
+        launch_desktop_settings(WidgetLaunch::NewText);
+    }
 }
 
 pub(super) fn open_desktop_settings_from_anywhere() {
-    APP.with(|slot| {
-        if let Some(ref rt) = *slot.borrow() {
-            open_desktop_settings_from_runtime(rt);
-        }
-    });
+    launch_desktop_settings(WidgetLaunch::List);
 }
 
-/// Opens the settings window on the desktop-tabs page and optionally the widget editor
-/// (`id == ""` creates a new widget).
-pub(super) fn open_widget_editor_by_id(id: &str) {
-    let launch = APP.with(|slot| {
+fn launch_desktop_settings(launch: WidgetLaunch) {
+    let args = APP.with(|slot| {
         slot.borrow().as_ref().map(|rt| {
             let (ws, handles) = query_process_metrics();
             let perf = rt.engine.perf_snapshot(ws, handles);
-            let widgets = &rt.engine.config().desktop_widgets.widgets;
-            let start_editor = if id.is_empty() {
-                Some(None)
-            } else {
-                widgets
-                    .iter()
-                    .position(|w| w.id == id)
-                    .map(|idx| Some(idx))
-            };
             (
                 rt.hwnd,
                 rt.engine.config().clone(),
                 perf,
                 rt.hotkey_status,
                 rt.update_state.clone(),
-                start_editor,
             )
         })
     });
-    if let Some((hwnd, config, perf, hotkey_status, update_state, start_editor)) = launch {
-        open_desktop_widgets_settings(hwnd, config, perf, hotkey_status, update_state, start_editor);
+    if let Some((hwnd, config, perf, hotkey_status, update_state)) = args {
+        open_desktop_widgets_settings(hwnd, config, perf, hotkey_status, update_state, launch);
     }
+}
+
+/// Opens the settings window's embedded detail view for an existing card id (fixed or user card).
+pub(super) fn open_widget_detail_by_id(id: &str) {
+    if id == clipisland_core::widgets::NETWORK_CARD_ID {
+        launch_desktop_settings(WidgetLaunch::EditNetwork);
+        return;
+    }
+    let idx = APP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|rt| rt.engine.config().desktop_widgets.widgets.iter().position(|w| w.id == id))
+    });
+    if let Some(i) = idx {
+        launch_desktop_settings(WidgetLaunch::EditCard(i));
+    }
+}
+
+thread_local! {
+    static PREVIEW_NET_IF: std::cell::RefCell<Option<i32>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While the settings detail view previews a network module, keeps the sampler running for it.
+pub(super) fn set_widget_preview_net_demand(scope: Option<i32>) {
+    PREVIEW_NET_IF.with(|s| *s.borrow_mut() = scope);
+    // `try_borrow` guards against re-entrant calls made while a main-window handler already
+    // holds `APP` mutably (next WM_WIDGET_NET_SAMPLE tick converges via configure_net_monitor).
+    APP.with(|slot| {
+        if let Ok(slot_ref) = slot.try_borrow() {
+            if let Some(ref rt) = *slot_ref {
+                configure_net_monitor(rt);
+            }
+        }
+    });
+}
+
+/// Computes sampling demand from the fixed network card + active settings preview.
+fn configure_net_monitor(rt: &AppRuntime) {
+    let Some(ref mon) = rt.net_monitor else {
+        return;
+    };
+    let cfg = rt.engine.config();
+    let dw = &cfg.desktop_widgets;
+    let nc = &dw.network_card;
+    let mut scopes: Vec<i32> = Vec::new();
+    let mut min_interval_ms: u32 = 60_000;
+    if dw.enabled && nc.visible {
+        scopes.push(nc.net_if_index);
+        min_interval_ms = nc.refresh_interval_ms;
+    }
+    if let Some(preview_scope) = PREVIEW_NET_IF.with(|s| *s.borrow()) {
+        if !scopes.contains(&preview_scope) {
+            scopes.push(preview_scope);
+        }
+        min_interval_ms = min_interval_ms.min(1_000);
+    }
+    let interval_ms = if scopes.is_empty() { 1_000 } else { min_interval_ms.clamp(500, 60_000) };
+    let traffic = net_monitor::TrafficRule {
+        mode: nc.traffic_mode,
+        cycle_hours: nc.cycle_hours,
+        reset_at: nc.traffic_reset_at,
+    };
+    // Latency / adapter-info probing only runs when visible or previewed.
+    let mut probe_scopes: Vec<i32> = Vec::new();
+    if dw.enabled && nc.visible && (nc.show_info() || nc.show_probe()) {
+        probe_scopes.push(nc.net_if_index);
+    }
+    if let Some(preview_scope) = PREVIEW_NET_IF.with(|s| *s.borrow()) {
+        if !probe_scopes.contains(&preview_scope) {
+            probe_scopes.push(preview_scope);
+        }
+    }
+    mon.configure(scopes, probe_scopes, interval_ms, cfg.resolve_data_dir(), traffic);
+}
+
+/// Immediate "重新小计" action triggered from the card button or context menu.
+pub(super) fn trigger_traffic_subtotal_reset(_id: &str) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let _ = apply_app_config_change(move |cfg| {
+        cfg.desktop_widgets.network_card.traffic_reset_at = now_secs;
+    });
+    APP.with(|slot| {
+        if let Ok(slot_ref) = slot.try_borrow() {
+            if let Some(ref rt) = *slot_ref {
+                if let Some(ref mon) = rt.net_monitor {
+                    mon.reset_traffic_now();
+                    configure_net_monitor(rt);
+                }
+            }
+        }
+    });
+}
+
+/// Persists dragged sticker positions on a text card.
+pub(super) fn persist_widget_elements(id: &str, elements: Vec<WidgetElement>) -> bool {
+    apply_app_config_change(move |cfg| {
+        if let Some(w) = cfg.desktop_widgets.widgets.iter_mut().find(|w| w.id == id) {
+            w.elements = elements;
+        }
+    })
 }
 
 /// Persists a desktop-widget change through `engine.update_config` (atomic config save),
@@ -1538,6 +1632,11 @@ fn apply_app_config_change(change: impl FnOnce(&mut AppConfig)) -> bool {
     if let Some(cfg) = updated {
         desktop_widgets::sync(&cfg);
         desktop_zones::sync(&cfg);
+        APP.with(|slot| {
+            if let Some(ref rt) = *slot.borrow() {
+                configure_net_monitor(rt);
+            }
+        });
         true
     } else {
         false
@@ -1545,8 +1644,14 @@ fn apply_app_config_change(change: impl FnOnce(&mut AppConfig)) -> bool {
 }
 
 pub(super) fn persist_widget_geometry(id: &str, x: i32, y: i32, width: i32, height: i32) -> bool {
-    apply_app_config_change(|cfg| {
-        if let Some(w) = cfg.desktop_widgets.widgets.iter_mut().find(|w| w.id == id) {
+    apply_app_config_change(move |cfg| {
+        if id == clipisland_core::widgets::NETWORK_CARD_ID {
+            let w = &mut cfg.desktop_widgets.network_card;
+            w.x = x;
+            w.y = y;
+            w.width = width;
+            w.height = height;
+        } else if let Some(w) = cfg.desktop_widgets.widgets.iter_mut().find(|w| w.id == id) {
             w.x = x;
             w.y = y;
             w.width = width;
@@ -1559,8 +1664,10 @@ pub(super) fn update_desktop_widget(
     id: &str,
     change: impl FnOnce(&mut DesktopWidgetConfig),
 ) -> bool {
-    apply_app_config_change(|cfg| {
-        if let Some(w) = cfg.desktop_widgets.widgets.iter_mut().find(|w| w.id == id) {
+    apply_app_config_change(move |cfg| {
+        if id == clipisland_core::widgets::NETWORK_CARD_ID {
+            change(&mut cfg.desktop_widgets.network_card);
+        } else if let Some(w) = cfg.desktop_widgets.widgets.iter_mut().find(|w| w.id == id) {
             change(w);
         }
     })
@@ -2032,6 +2139,7 @@ unsafe extern "system" fn wnd_proc(
                             refresh_settings_config(rt.engine.config());
                             desktop_widgets::sync(rt.engine.config());
                             desktop_zones::sync(rt.engine.config());
+                            configure_net_monitor(rt);
                             rt.ui.scroll_offset = 0;
                             rt.ui.anim.sel_y_initialized = false;
                             if rt.ui.visibility == IslandVisibility::Expanded {
@@ -2226,6 +2334,24 @@ unsafe extern "system" fn wnd_proc(
                     sync_window_visibility_and_passthrough(rt);
                 }
             });
+            LRESULT(0)
+        }
+        WM_WIDGET_NET_SAMPLE => {
+            APP.with(|slot| {
+                if let Some(rt) = slot.borrow_mut().as_mut() {
+                    if let Some(ref mon) = rt.net_monitor {
+                        for ev in mon.drain_events() {
+                            net_monitor::record_event(&ev);
+                        }
+                        for ev in mon.drain_probe_events() {
+                            net_monitor::record_probe_event(&ev);
+                        }
+                    }
+                    configure_net_monitor(rt);
+                }
+            });
+            desktop_widgets::refresh_network_cards();
+            widget_detail_view::invalidate_preview();
             LRESULT(0)
         }
         WM_UPDATE_EVENT => {
@@ -2507,6 +2633,7 @@ unsafe extern "system" fn wnd_proc(
                             tray.show_context_menu(
                                 rt.engine.is_paused(),
                                 &rt.engine.config().hotkey.open,
+                                rt.engine.config().desktop_widgets.hidden_count(),
                             );
                         }
                     }
@@ -2522,6 +2649,42 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_COMMAND => {
             let cmd = wparam.0 & 0xFFFF;
+            // Handle commands that open/close child windows or re-borrow APP BEFORE taking a
+            // mutable `APP` borrow (prevents RefCell double-borrow re-entrancy).
+            match cmd {
+                MENU_ID_SETTINGS => {
+                    APP.with(|slot| {
+                        if let Ok(slot_ref) = slot.try_borrow() {
+                            if let Some(ref rt) = *slot_ref {
+                                open_settings_from_runtime(rt);
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                MENU_ID_DESKTOP_WIDGETS => {
+                    APP.with(|slot| {
+                        if let Ok(slot_ref) = slot.try_borrow() {
+                            if let Some(ref rt) = *slot_ref {
+                                open_desktop_settings_from_runtime(rt);
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                MENU_ID_SHOW_HIDDEN_WIDGETS => {
+                    apply_app_config_change(|cfg| {
+                        cfg.desktop_widgets.show_all();
+                    });
+                    APP.with(|slot| {
+                        if let Some(ref mut rt) = *slot.borrow_mut() {
+                            trigger_pill_toast(rt, "已显示全部桌面卡");
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     match cmd {
@@ -2535,8 +2698,6 @@ unsafe extern "system" fn wnd_proc(
                             render_and_present(rt);
                         }
                         MENU_ID_TRIGGER_OVERLAY => open_trigger_overlay_from_runtime(rt),
-                        MENU_ID_SETTINGS => open_settings_from_runtime(rt),
-                        MENU_ID_DESKTOP_WIDGETS => open_desktop_settings_from_runtime(rt),
                         MENU_ID_DESKTOP_ZONES => open_desktop_zones_settings_from_runtime(rt),
                         MENU_ID_RESTORE_DESKTOP_ICONS => {
                             desktop_zones::force_restore_native_desktop_icons();

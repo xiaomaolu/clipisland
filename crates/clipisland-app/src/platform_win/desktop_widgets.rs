@@ -14,9 +14,11 @@
 use crate::platform_win::island_window;
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
 use crate::platform_win::typography::TypographyContext;
+use crate::platform_win::widget_card_view::{draw_card_content, live_data_for};
+use clipisland_core::widgets::element_hit_index;
 use clipisland_core::config::AppConfig;
 use clipisland_core::widgets::{
-    hex_to_rgba, DesktopWidgetConfig, WidgetLayer, WIDGET_MAX_HEIGHT, WIDGET_MAX_WIDTH,
+    DesktopWidgetConfig, WidgetKind, WidgetLayer, WIDGET_MAX_HEIGHT, WIDGET_MAX_WIDTH,
     WIDGET_MIN_HEIGHT, WIDGET_MIN_WIDTH,
 };
 use std::cell::RefCell;
@@ -24,15 +26,8 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_ROUNDED_RECT,
-};
-use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{
     ScreenToClient,
@@ -67,6 +62,7 @@ const MENU_TOGGLE_LAYER: usize = 0x103;
 const MENU_ADD: usize = 0x104;
 const MENU_REMOVE: usize = 0x105;
 const MENU_SETTINGS: usize = 0x106;
+const MENU_HIDE: usize = 0x107;
 
 struct WidgetSurface {
     _factory: ID2D1Factory,
@@ -78,12 +74,14 @@ struct WidgetSurface {
 enum DragKind {
     Move,
     Resize { left: bool, right: bool, top: bool, bottom: bool },
+    MoveSticker(usize),
 }
 
 struct DragState {
     kind: DragKind,
     start_cursor: POINT,
     start_cfg: DesktopWidgetConfig,
+    sticker_grab_offset: (f32, f32),
 }
 
 struct WidgetCtx {
@@ -124,16 +122,7 @@ pub fn sync(app: &AppConfig) {
             return;
         };
         let cfg = &app.desktop_widgets;
-        if !cfg.enabled {
-            let stale: Vec<HWND> = mgr.windows.drain(..).map(|e| e.hwnd).collect();
-            for hwnd in stale {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-            }
-            return;
-        }
-        let keep: Vec<&str> = cfg.widgets.iter().map(|w| w.id.as_str()).collect();
+        let keep: Vec<&str> = cfg.all_cards().map(|w| w.id.as_str()).collect();
         let mut removed: Vec<HWND> = Vec::new();
         mgr.windows.retain(|entry| {
             if keep.iter().any(|id| *id == entry.id) {
@@ -148,20 +137,39 @@ pub fn sync(app: &AppConfig) {
                 let _ = DestroyWindow(hwnd);
             }
         }
-        for widget in &cfg.widgets {
+        for widget in cfg.all_cards() {
+            let visible = cfg.enabled && widget.visible;
             if let Some(entry) = mgr.windows.iter().find(|e| e.id == widget.id) {
                 unsafe {
                     if let Some(ctx) = ctx_mut(entry.hwnd) {
-                        ctx.apply(widget, app.performance.low_power);
+                        ctx.apply(widget, app.performance.low_power, visible);
                     }
                 }
             } else {
-                let created = unsafe { create_widget(widget, app.performance.low_power) };
+                let created = unsafe { create_widget(widget, app.performance.low_power, visible) };
                 if let Some(hwnd) = created {
                     mgr.windows.push(WidgetEntry {
                         id: widget.id.clone(),
                         hwnd,
                     });
+                }
+            }
+        }
+    });
+}
+
+/// Re-renders visible network/traffic cards from the latest shared sample cache.
+pub fn refresh_network_cards() {
+    let _ = MANAGER.try_with(|cell| {
+        let Ok(mgr) = cell.try_borrow() else {
+            return;
+        };
+        for entry in &mgr.windows {
+            unsafe {
+                if let Some(ctx) = ctx_mut(entry.hwnd) {
+                    if ctx.shown && ctx.cfg.kind.is_network() {
+                        ctx.render();
+                    }
                 }
             }
         }
@@ -247,7 +255,7 @@ impl WidgetCtx {
         self.surface = created.ok();
     }
 
-    fn apply(&mut self, cfg: &DesktopWidgetConfig, low_power: bool) {
+    fn apply(&mut self, cfg: &DesktopWidgetConfig, low_power: bool, want_visible: bool) {
         let old_low = self.low_power;
         let old_layer = self.cfg.layer;
         let old_through = self.cfg.click_through;
@@ -261,6 +269,19 @@ impl WidgetCtx {
         unsafe {
             let style = widget_ex_style(&self.cfg);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (style.0 as isize) as isize);
+        }
+
+        if !want_visible {
+            if self.shown {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        self.hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    );
+                }
+                self.shown = false;
+            }
+            return;
         }
 
         if changed || dpi_changed || old_low != low_power || !self.rendered {
@@ -359,113 +380,15 @@ impl WidgetCtx {
             (self.cfg.x - off_x, self.cfg.y - off_y)
         };
 
-        let card_w = self.cfg.width as f32;
-        let card_h = self.cfg.height as f32;
-        let radius = (self.cfg.corner_radius as f32)
-            .min(card_w * 0.5)
-            .min(card_h * 0.5)
-            .max(0.0);
-        let panel = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: SHADOW_PAD_X,
-                top: SHADOW_PAD_TOP,
-                right: SHADOW_PAD_X + card_w,
-                bottom: SHADOW_PAD_TOP + card_h,
-            },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        let pad_x = 26.0f32.min(card_w * 0.12);
-        let content_left = SHADOW_PAD_X + pad_x;
-        let content_right = SHADOW_PAD_X + card_w - pad_x;
-        let title = self.cfg.title.trim();
-        let title_color = hex_to_rgba(&self.cfg.title_color, [0.76, 0.78, 0.82], opacity);
-        let text_color = hex_to_rgba(&self.cfg.text_color, [0.96, 0.96, 0.97], opacity);
-        let accent_color = hex_to_rgba(&self.cfg.accent_color, [0.37, 0.89, 0.63], opacity);
-        let bg_color = hex_to_rgba(&self.cfg.bg_color, [0.17, 0.18, 0.19], opacity);
-        let border_color = [1.0f32, 1.0, 1.0, 0.08 * opacity];
-        let bg_luma = 0.2126 * bg_color[0] + 0.7152 * bg_color[1] + 0.0722 * bg_color[2];
-        widget_surface.typo.apply_render_target_tuning(&rt, bg_luma < 0.5);
-
+        let live = live_data_for(&self.cfg);
         unsafe {
             rt.BeginDraw();
-            if let Ok(b_bg) = rt.CreateSolidColorBrush(&solid(bg_color), None) {
-                rt.FillRoundedRectangle(&panel, &b_bg);
-            }
-            if let Ok(b_border) = rt.CreateSolidColorBrush(&solid(border_color), None) {
-                rt.DrawRoundedRectangle(&panel, &b_border, 1.0, None);
-            }
-
-            let mut text_top = SHADOW_PAD_TOP + 22.0;
-            if !title.is_empty() {
-                if let Ok(b_accent) = rt.CreateSolidColorBrush(&solid(accent_color), None) {
-                    let bar = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: content_left,
-                            top: SHADOW_PAD_TOP + 22.0,
-                            right: content_left + 18.0,
-                            bottom: SHADOW_PAD_TOP + 25.0,
-                        },
-                        radiusX: 1.5,
-                        radiusY: 1.5,
-                    };
-                    rt.FillRoundedRectangle(&bar, &b_accent);
-                }
-                let title_top = SHADOW_PAD_TOP + 30.0;
-                if let Ok(fmt) = widget_surface
-                    .typo
-                    .create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, self.cfg.title_size)
-                {
-                    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                    if let Ok(b_title) = rt.CreateSolidColorBrush(&solid(title_color), None) {
-                        let rect = D2D_RECT_F {
-                            left: content_left,
-                            top: title_top,
-                            right: content_right,
-                            bottom: title_top + self.cfg.title_size * 1.5,
-                        };
-                        draw_text(&rt, &fmt, title, rect, &b_title);
-                    }
-                }
-                text_top = title_top + self.cfg.title_size * 1.55 + 8.0;
-            }
-
-            let body_bottom = SHADOW_PAD_TOP + card_h - 20.0;
-            if body_bottom > text_top + 6.0 && !self.cfg.body.is_empty() {
-                if let Ok(fmt) = widget_surface
-                    .typo
-                    .create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, self.cfg.body_size)
-                {
-                    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                    if let Ok(b_text) = rt.CreateSolidColorBrush(&solid(text_color), None) {
-                        let rect = D2D_RECT_F {
-                            left: content_left,
-                            top: text_top,
-                            right: content_right,
-                            bottom: body_bottom,
-                        };
-                        draw_text(&rt, &fmt, &self.cfg.body, rect, &b_text);
-                    }
-                }
-            }
+            draw_card_content(&rt, &widget_surface.typo, &self.cfg, &live, SHADOW_PAD_X, SHADOW_PAD_TOP);
             let _ = rt.EndDraw(None, None);
         }
 
         widget_surface.surface.present(self.hwnd, dst_x, dst_y);
         self.rendered = true;
-    }
-}
-
-fn solid(rgba: [f32; 4]) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: rgba[0],
-        g: rgba[1],
-        b: rgba[2],
-        a: rgba[3],
     }
 }
 
@@ -504,7 +427,7 @@ unsafe fn desktop_anchor() -> HWND {
     HWND_BOTTOM
 }
 
-unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool) -> Option<HWND> {
+unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool, visible: bool) -> Option<HWND> {
     let hinst = GetModuleHandleW(None).ok()?;
     let app_icon = LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default();
     let wc = WNDCLASSW {
@@ -520,7 +443,7 @@ unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool) -> Option<HW
     let hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         WIDGET_CLASS,
-        w!("布吉岛桌面页签"),
+        w!("布吉岛桌面卡"),
         WS_POPUP,
         0,
         0,
@@ -549,7 +472,7 @@ unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool) -> Option<HW
     let raw = Box::into_raw(ctx);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
     if let Some(ctx) = ctx_mut(hwnd) {
-        ctx.apply(cfg, low_power);
+        ctx.apply(cfg, low_power, visible);
     }
     Some(hwnd)
 }
@@ -609,12 +532,18 @@ fn apply_cursor(ctx: &WidgetCtx) {
 fn begin_drag(ctx: &mut WidgetCtx, lparam: LPARAM) {
     let (lx, ly) = card_local_dip(ctx, lparam);
     let (left, right, top, bottom) = edge_flags(&ctx.cfg, lx, ly);
+    let mut grab_offset = (0.0f32, 0.0f32);
     let kind = if left || right || top || bottom {
-        DragKind::Resize {
-            left,
-            right,
-            top,
-            bottom,
+        DragKind::Resize { left, right, top, bottom }
+    } else if ctx.cfg.kind == WidgetKind::Text {
+        if let Some(idx) = element_hit_index(&ctx.cfg, lx, ly) {
+            let el = &ctx.cfg.elements[idx];
+            grab_offset = (el.x_ratio - lx / (ctx.cfg.width as f32), el.y_ratio - ly / (ctx.cfg.height as f32));
+            DragKind::MoveSticker(idx)
+        } else if lx >= 0.0 && ly >= 0.0 && lx <= ctx.cfg.width as f32 && ly <= ctx.cfg.height as f32 {
+            DragKind::Move
+        } else {
+            return;
         }
     } else if lx >= 0.0 && ly >= 0.0 && lx <= ctx.cfg.width as f32 && ly <= ctx.cfg.height as f32 {
         DragKind::Move
@@ -627,6 +556,7 @@ fn begin_drag(ctx: &mut WidgetCtx, lparam: LPARAM) {
         kind,
         start_cursor: pt,
         start_cfg: ctx.cfg.clone(),
+        sticker_grab_offset: grab_offset,
     });
     unsafe {
         SetCapture(ctx.hwnd);
@@ -706,22 +636,38 @@ fn update_drag(ctx: &mut WidgetCtx) {
             ctx.cfg.height = new_h_dip;
             ctx.render();
         }
+        DragKind::MoveSticker(idx) => {
+            // Convert current cursor screen position into card-local ratio and keep grab offset.
+            let mut client_pt = pt;
+            unsafe {
+                let _ = ScreenToClient(ctx.hwnd, &mut client_pt);
+            }
+            let lx_dip = client_pt.x as f32 / dpi - SHADOW_PAD_X;
+            let ly_dip = client_pt.y as f32 / dpi - SHADOW_PAD_TOP;
+            let xr = lx_dip / (ctx.cfg.width.max(1) as f32) + drag.sticker_grab_offset.0;
+            let yr = ly_dip / (ctx.cfg.height.max(1) as f32) + drag.sticker_grab_offset.1;
+            if let Some(el) = ctx.cfg.elements.get_mut(idx) {
+                el.x_ratio = xr.clamp(0.04, 0.96);
+                el.y_ratio = yr.clamp(0.05, 0.95);
+                ctx.render();
+            }
+        }
     }
 }
 
-fn end_drag(ctx: &mut WidgetCtx) -> Option<(String, i32, i32, i32, i32)> {
+/// Returns (id, optional geometry tuple, optional elements list) after ending a drag.
+fn end_drag(ctx: &mut WidgetCtx) -> Option<(String, Option<(i32, i32, i32, i32)>, Option<Vec<clipisland_core::widgets::WidgetElement>>)> {
     let drag = ctx.drag.take();
     unsafe {
         let _ = ReleaseCapture();
     }
-    drag.map(|_| {
-        (
+    drag.map(|d| match d.kind {
+        DragKind::MoveSticker(_) => (ctx.id.clone(), None, Some(ctx.cfg.elements.clone())),
+        _ => (
             ctx.id.clone(),
-            ctx.cfg.x,
-            ctx.cfg.y,
-            ctx.cfg.width,
-            ctx.cfg.height,
-        )
+            Some((ctx.cfg.x, ctx.cfg.y, ctx.cfg.width, ctx.cfg.height)),
+            None,
+        ),
     })
 }
 
@@ -741,7 +687,8 @@ fn show_context_menu(hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        append_menu(menu, MENU_EDIT, "编辑文字内容…");
+        append_menu(menu, MENU_EDIT, "编辑此桌面卡…");
+        append_menu(menu, MENU_HIDE, "隐藏此桌面卡");
         append_menu(
             menu,
             MENU_TOGGLE_THROUGH,
@@ -761,9 +708,11 @@ fn show_context_menu(hwnd: HWND) {
             },
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_menu(menu, MENU_ADD, "新增文本页签…");
-        append_menu(menu, MENU_REMOVE, "删除此页签");
-        append_menu(menu, MENU_SETTINGS, "打开桌面页签设置…");
+        append_menu(menu, MENU_ADD, "新建一张文字卡…");
+        if !ctx.cfg.kind.is_network() {
+            append_menu(menu, MENU_REMOVE, "删除此文字卡");
+        }
+        append_menu(menu, MENU_SETTINGS, "打开桌面卡设置…");
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -788,7 +737,12 @@ fn show_context_menu(hwnd: HWND) {
 fn handle_menu_command(id: &str, cmd: usize) {
     match cmd {
         MENU_EDIT => {
-            island_window::open_widget_editor_by_id(id);
+            island_window::open_widget_detail_by_id(id);
+        }
+        MENU_HIDE => {
+            let _ = island_window::update_desktop_widget(id, |w| {
+                w.visible = false;
+            });
         }
         MENU_TOGGLE_THROUGH => {
             let _ = island_window::update_desktop_widget(id, |w| {
@@ -804,7 +758,7 @@ fn handle_menu_command(id: &str, cmd: usize) {
             });
         }
         MENU_ADD => {
-            island_window::open_widget_editor_by_id("");
+            island_window::open_new_widget_detail_by_kind(WidgetKind::Text);
         }
         MENU_REMOVE => {
             let _ = island_window::remove_desktop_widget(id);
@@ -813,26 +767,6 @@ fn handle_menu_command(id: &str, cmd: usize) {
             island_window::open_desktop_settings_from_anywhere();
         }
         _ => {}
-    }
-}
-
-fn draw_text(
-    rt: &ID2D1RenderTarget,
-    fmt: &IDWriteTextFormat,
-    text: &str,
-    rect: D2D_RECT_F,
-    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
-) {
-    let wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
-    unsafe {
-        rt.DrawText(
-            &wide,
-            fmt,
-            &rect,
-            brush,
-            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
     }
 }
 
@@ -875,9 +809,15 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_LBUTTONUP => {
             let persisted = ctx_mut(hwnd).and_then(end_drag);
-            if let Some((id, x, y, w, h)) = persisted {
-                if !island_window::persist_widget_geometry(&id, x, y, w, h) {
-                    island_window::resync_desktop_widgets();
+            if let Some((id, geom, elems)) = persisted {
+                if let Some(els) = elems {
+                    if !island_window::persist_widget_elements(&id, els) {
+                        island_window::resync_desktop_widgets();
+                    }
+                } else if let Some((x, y, w, h)) = geom {
+                    if !island_window::persist_widget_geometry(&id, x, y, w, h) {
+                        island_window::resync_desktop_widgets();
+                    }
                 }
             }
             LRESULT(0)
