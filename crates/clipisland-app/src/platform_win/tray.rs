@@ -26,8 +26,9 @@ pub const MENU_ID_QUIT: usize = 1008;
 pub const MENU_ID_CHECK_UPDATE: usize = 1009;
 pub const MENU_ID_DESKTOP_WIDGETS: usize = 1010;
 pub const MENU_ID_TRIGGER_OVERLAY: usize = 1011;
-pub const MENU_ID_DESKTOP_ZONES: usize = 1012;
-pub const MENU_ID_RESTORE_DESKTOP_ICONS: usize = 1013;
+    pub const MENU_ID_DESKTOP_ZONES: usize = 1012;
+    pub const MENU_ID_RESTORE_DESKTOP_ICONS: usize = 1013;
+    pub const MENU_ID_SHOW_HIDDEN_WIDGETS: usize = 1014;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -49,7 +50,7 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self, paused: bool, open_hotkey: &str) {
+    pub fn show_context_menu(&self, paused: bool, open_hotkey: &str, hidden_widgets: usize) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
@@ -67,9 +68,12 @@ impl TrayIcon {
             );
             append_item(menu, MENU_ID_TRIGGER_OVERLAY, "调整顶部触发区...");
             append_item(menu, MENU_ID_SETTINGS, "设置与性能诊断...");
-            append_item(menu, MENU_ID_DESKTOP_ZONES, "桌面整理与中转站...");
-            append_item(menu, MENU_ID_RESTORE_DESKTOP_ICONS, "恢复系统原生桌面图标");
-            append_item(menu, MENU_ID_DESKTOP_WIDGETS, "桌面页签设置...");
+                append_item(menu, MENU_ID_DESKTOP_ZONES, "桌面整理与中转站...");
+                append_item(menu, MENU_ID_RESTORE_DESKTOP_ICONS, "恢复系统原生桌面图标");
+                append_item(menu, MENU_ID_DESKTOP_WIDGETS, "桌面卡设置...");
+                if hidden_widgets > 0 {
+                    append_item(menu, MENU_ID_SHOW_HIDDEN_WIDGETS, &format!("显示已隐藏的桌面卡（{hidden_widgets}）"));
+                }
             append_item(menu, MENU_ID_CHECK_UPDATE, &format!("检查更新 (v{CURRENT_VERSION})..."));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append_item(menu, MENU_ID_EXPORT_JSON, "导出历史 (JSON)");
@@ -143,4 +147,22 @@ fn build_nid(hwnd: HWND, paused: bool) -> NOTIFYICONDATAW {
 unsafe fn append_item(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, id: usize, label: &str) {
     let w: Vec<u16> = OsStr::new(label).encode_wide().chain(Some(0)).collect();
     let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_tray_menu_ids_are_unique() {
+        let ids = [
+            MENU_ID_OPEN, MENU_ID_PAUSE, MENU_ID_SETTINGS, MENU_ID_EXPORT_JSON, MENU_ID_EXPORT_CSV,
+            MENU_ID_EXPORT_IMAGES, MENU_ID_CLEAR, MENU_ID_QUIT, MENU_ID_CHECK_UPDATE,
+            MENU_ID_DESKTOP_WIDGETS, MENU_ID_TRIGGER_OVERLAY, MENU_ID_SHOW_HIDDEN_WIDGETS,
+        ];
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "duplicate tray menu command ID");
+    }
 }

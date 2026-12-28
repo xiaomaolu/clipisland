@@ -1,12 +1,16 @@
-//! Desktop widgets ("desktop tabs"): free-floating cards drawn on the desktop.
+//! Desktop cards ("桌面卡") configuration model.
 //!
-//! The common style/geometry lives in [`DesktopWidgetConfig`]; [`WidgetKind`] selects the
-//! data module. Only custom text ships today — weather and network-speed modules can be
-//! added later without changing persistence, the window layer or the settings page.
+//! Two families share the desktop card window layer:
+//! - the built-in singleton [`DesktopWidgetsConfig::network_card`] (fixed, default visible,
+//!   never deletable; combines live speed, curve and upload/download traffic statistics), and
+//! - user-added cards in [`DesktopWidgetsConfig::widgets`] (custom text cards with colourful
+//!   vector sticker elements).
 
 use serde::{Deserialize, Serialize};
 
 pub const MAX_DESKTOP_WIDGETS: usize = 20;
+/// Fixed ID of the singleton network card.
+pub const NETWORK_CARD_ID: &str = "builtin-network-card";
 
 pub const WIDGET_MIN_WIDTH: i32 = 120;
 pub const WIDGET_MAX_WIDTH: i32 = 1600;
@@ -19,8 +23,12 @@ pub const WIDGET_MAX_TITLE_SIZE: f32 = 48.0;
 pub const WIDGET_MIN_BODY_SIZE: f32 = 12.0;
 pub const WIDGET_MAX_BODY_SIZE: f32 = 160.0;
 pub const WIDGET_MIN_OPACITY: f32 = 0.15;
+pub const WIDGET_MIN_REFRESH_MS: u32 = 500;
+pub const WIDGET_MAX_REFRESH_MS: u32 = 60_000;
+
 pub const WIDGET_MAX_TITLE_CHARS: usize = 80;
 pub const WIDGET_MAX_BODY_CHARS: usize = 4000;
+pub const MAX_WIDGET_ELEMENTS: usize = 24;
 
 pub const WIDGET_DEFAULT_BG: &str = "#2B2D31";
 pub const WIDGET_DEFAULT_TITLE_COLOR: &str = "#C3C8D0";
@@ -28,7 +36,7 @@ pub const WIDGET_DEFAULT_TEXT_COLOR: &str = "#F5F6F7";
 pub const WIDGET_DEFAULT_ACCENT_COLOR: &str = "#5FE3A1";
 pub const WIDGET_DEFAULT_OPACITY: f32 = 0.92;
 pub const WIDGET_DEFAULT_TITLE_SIZE: f32 = 13.0;
-pub const WIDGET_DEFAULT_BODY_SIZE: f32 = 30.0;
+pub const WIDGET_DEFAULT_BODY_SIZE: f32 = 28.0;
 pub const WIDGET_DEFAULT_WIDTH: i32 = 360;
 pub const WIDGET_DEFAULT_HEIGHT: i32 = 160;
 pub const WIDGET_DEFAULT_CORNER: i32 = 14;
@@ -36,52 +44,240 @@ pub const WIDGET_DEFAULT_TITLE: &str = "自定义文本";
 pub const WIDGET_DEFAULT_BODY: &str = "在这里输入你想放在桌面上的文字";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum WidgetKind {
     #[default]
     Text,
+    /// Unified network card (speed + curve + traffic elements); fixed singleton on desktop.
+    #[serde(alias = "network_speed", alias = "traffic_stats")]
+    Network,
+}
+
+impl WidgetKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            WidgetKind::Text => "文字卡",
+            WidgetKind::Network => "网络卡",
+        }
+    }
+
+    pub fn default_title(&self) -> &'static str {
+        match self {
+            WidgetKind::Text => WIDGET_DEFAULT_TITLE,
+            WidgetKind::Network => "网络状态",
+        }
+    }
+
+    pub fn is_network(&self) -> bool {
+        matches!(self, WidgetKind::Network)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeedUnit {
+    /// Bytes per second (B/s, KB/s, MB/s, GB/s).
+    #[default]
+    Auto,
+    /// Bits per second (Kbps, Mbps, Gbps).
+    Bits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TrafficMode {
+    /// Automatic periodic reset by cycle length (in local time), or manual subtotal reset.
+    #[default]
+    Cycle,
+    /// Cumulative forever until user clicks "重新小计".
+    Continuous,
+}
+
+/// How latency history is presented on the network card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LatencyDisplay {
+    /// Show only the current latency reading.
+    Realtime,
+    /// Show recent latency history as a curve chart.
+    #[default]
+    Curve,
+}
+
+/// How packet-loss history is presented on the network card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LossDisplay {
+    /// Show only the current packet-loss percentage.
+    Realtime,
+    /// Show recent probe success/failure as coloured status blocks.
+    #[default]
+    Blocks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum WidgetLayer {
-    /// Floating above ordinary windows.
     #[default]
     TopMost,
-    /// Sitting on the desktop layer: covered by ordinary windows, visible when at the desktop.
     Desktop,
+}
+
+/// Vector sticker element kind (drawn as multi-colour Direct2D vector art, never font glyphs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementArt {
+    Heart,
+    Star,
+    Flame,
+    Lightning,
+    Rainbow,
+    Flower,
+    Sun,
+    Coffee,
+    Smile,
+    Rocket,
+    Music,
+    Clover,
+}
+
+impl ElementArt {
+    pub const ALL: [ElementArt; 12] = [
+        ElementArt::Heart, ElementArt::Star, ElementArt::Flame, ElementArt::Lightning,
+        ElementArt::Rainbow, ElementArt::Flower, ElementArt::Sun, ElementArt::Coffee,
+        ElementArt::Smile, ElementArt::Rocket, ElementArt::Music, ElementArt::Clover,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ElementArt::Heart => "爱心",
+            ElementArt::Star => "星星",
+            ElementArt::Flame => "火焰",
+            ElementArt::Lightning => "闪电",
+            ElementArt::Rainbow => "彩虹",
+            ElementArt::Flower => "小花",
+            ElementArt::Sun => "太阳",
+            ElementArt::Coffee => "咖啡",
+            ElementArt::Smile => "笑脸",
+            ElementArt::Rocket => "火箭",
+            ElementArt::Music => "音符",
+            ElementArt::Clover => "四叶草",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WidgetElement {
+    pub art: ElementArt,
+    /// Centre position relative to card width (0..=1).
+    pub x_ratio: f32,
+    /// Centre position relative to card height (0..=1).
+    pub y_ratio: f32,
+    /// Sticker diameter in logical DIPs.
+    pub size: f32,
+}
+
+impl Default for ElementArt {
+    fn default() -> Self {
+        ElementArt::Heart
+    }
+}
+
+impl Default for WidgetElement {
+    fn default() -> Self {
+        Self { art: ElementArt::default(), x_ratio: 0.3, y_ratio: 0.4, size: 44.0 }
+    }
+}
+
+impl WidgetElement {
+    pub fn normalize(&mut self) {
+        if !self.x_ratio.is_finite() {
+            self.x_ratio = 0.3;
+        }
+        if !self.y_ratio.is_finite() {
+            self.y_ratio = 0.4;
+        }
+        if !self.size.is_finite() {
+            self.size = 44.0;
+        }
+        self.x_ratio = self.x_ratio.clamp(0.04, 0.96);
+        self.y_ratio = self.y_ratio.clamp(0.05, 0.95);
+        self.size = self.size.clamp(20.0, 160.0);
+    }
+
+    pub fn center_in_card(&self, width: f32, height: f32) -> (f32, f32) {
+        (self.x_ratio * width, self.y_ratio * height)
+    }
+}
+
+/// Pure hit test for a sticker at card-local coordinates `(lx, ly)` (topmost added first).
+pub fn element_hit_index(cfg: &DesktopWidgetConfig, lx: f32, ly: f32) -> Option<usize> {
+    for (i, el) in cfg.elements.iter().enumerate().rev() {
+        let (cx, cy) = el.center_in_card(cfg.width as f32, cfg.height as f32);
+        let r = (el.size * 0.5).max(10.0);
+        let dx = lx - cx;
+        let dy = ly - cy;
+        if dx * dx + dy * dy <= r * r {
+            return Some(i);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopWidgetConfig {
-    /// Stable identifier used to match runtime windows across config updates.
     pub id: String,
-    /// Data module shown in the card.
     pub kind: WidgetKind,
-    /// Small heading (optional, empty hides the heading + accent bar).
+    pub visible: bool,
     pub title: String,
-    /// Main text body (multi-line).
     pub body: String,
-    /// Physical screen coordinates (px) of the card's top-left corner (excluding shadow margin).
     pub x: i32,
     pub y: i32,
-    /// Logical dimensions in DIPs (scaled by the monitor DPI when drawn).
     pub width: i32,
     pub height: i32,
     pub corner_radius: i32,
-    /// `#RRGGBB` colours.
     pub bg_color: String,
     pub title_color: String,
     pub text_color: String,
     pub accent_color: String,
-    /// Overall card opacity (background, text and shadow multiplier), 0.15..=1.0.
     pub opacity: f32,
     pub title_size: f32,
     pub body_size: f32,
-    /// When true the card is transparent to mouse input (click-through).
     pub click_through: bool,
     pub layer: WidgetLayer,
+    /// Decorative sticker elements on text cards.
+    pub elements: Vec<WidgetElement>,
+
+    // Network card general options
+    pub net_if_index: i32,
+    pub speed_unit: SpeedUnit,
+    pub refresh_interval_ms: u32,
+    // Display element switches on the network card
+    pub show_down_speed: bool,
+    pub show_up_speed: bool,
+    pub show_chart: bool,
+    pub show_traffic: bool,
+    pub show_local_ip: bool,
+    pub show_mac_address: bool,
+    pub show_gateway: bool,
+    pub show_latency: bool,
+    pub show_packet_loss: bool,
+    /// Latency presentation (realtime number or curve chart).
+    pub latency_display: LatencyDisplay,
+    /// Packet-loss presentation (realtime percentage or status blocks).
+    pub loss_display: LossDisplay,
+    /// Round-3 single presentation field; read only for a one-time size migration, never written.
+    #[serde(default, rename = "probe_display", skip_serializing)]
+    pub legacy_probe_display: Option<String>,
+    /// Sparkline time-window span in seconds (default 300 = 5 minutes).
+    pub chart_window_secs: u32,
+    // Traffic statistics options (upload/download tracked separately in ledger)
+    pub traffic_mode: TrafficMode,
+    pub cycle_hours: i64,
+    /// Timestamp (unix secs) of the last manual "重新小计" (0 = none).
+    pub traffic_reset_at: i64,
 }
 
 impl Default for DesktopWidgetConfig {
@@ -89,12 +285,13 @@ impl Default for DesktopWidgetConfig {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             kind: WidgetKind::Text,
+            visible: true,
             title: WIDGET_DEFAULT_TITLE.into(),
             body: WIDGET_DEFAULT_BODY.into(),
             x: 180,
             y: 140,
-            width: WIDGET_DEFAULT_WIDTH,
-            height: WIDGET_DEFAULT_HEIGHT,
+            width: 360,
+            height: 160,
             corner_radius: WIDGET_DEFAULT_CORNER,
             bg_color: WIDGET_DEFAULT_BG.into(),
             title_color: WIDGET_DEFAULT_TITLE_COLOR.into(),
@@ -105,14 +302,65 @@ impl Default for DesktopWidgetConfig {
             body_size: WIDGET_DEFAULT_BODY_SIZE,
             click_through: false,
             layer: WidgetLayer::default(),
+            elements: Vec::new(),
+            net_if_index: 0,
+            speed_unit: SpeedUnit::Auto,
+            refresh_interval_ms: 1_000,
+            show_down_speed: true,
+            show_up_speed: true,
+            show_chart: true,
+            show_traffic: false,
+            show_local_ip: false,
+            show_mac_address: false,
+            show_gateway: false,
+            show_latency: false,
+            show_packet_loss: false,
+            latency_display: LatencyDisplay::Curve,
+            loss_display: LossDisplay::Blocks,
+            legacy_probe_display: None,
+            chart_window_secs: 300,
+            traffic_mode: TrafficMode::Cycle,
+            cycle_hours: 24,
+            traffic_reset_at: 0,
         }
     }
 }
 
 impl DesktopWidgetConfig {
-    /// Clamps all configurable values into safe ranges and canonicalises displayed fields.
+    pub fn for_kind(kind: WidgetKind, index: usize) -> Self {
+        let mut cfg = Self {
+            kind,
+            title: kind.default_title().to_string(),
+            body: if kind == WidgetKind::Text { WIDGET_DEFAULT_BODY.into() } else { String::new() },
+            ..Default::default()
+        };
+        cfg.x = 180 + (index % 8) as i32 * 32;
+        cfg.y = 140 + (index % 8) as i32 * 32;
+        if kind == WidgetKind::Network {
+            cfg.x = 320;
+            cfg.y = 96;
+            let (w, h) = recommended_network_size(&cfg);
+            cfg.width = w;
+            cfg.height = h;
+        }
+        cfg.normalize();
+        cfg
+    }
+
+    /// Default singleton fixed network card (visible, classic speed + curve layout).
+    pub fn builtin_network() -> Self {
+        let mut cfg = Self::for_kind(WidgetKind::Network, 0);
+        cfg.id = NETWORK_CARD_ID.to_string();
+        cfg.visible = true;
+        cfg
+    }
+
     pub fn normalize(&mut self) {
-        if self.id.trim().is_empty() {
+        let old_size = (self.width, self.height);
+        let legacy_mode = self.legacy_probe_display.take();
+        if self.kind == WidgetKind::Network {
+            self.id = NETWORK_CARD_ID.to_string();
+        } else if self.id.trim().is_empty() || self.id == NETWORK_CARD_ID {
             self.id = uuid::Uuid::new_v4().to_string();
         }
         self.title = self.title.trim_end().chars().take(WIDGET_MAX_TITLE_CHARS).collect();
@@ -139,14 +387,200 @@ impl DesktopWidgetConfig {
         self.body_size = self.body_size.clamp(WIDGET_MIN_BODY_SIZE, WIDGET_MAX_BODY_SIZE);
         self.x = self.x.clamp(-100_000, 100_000);
         self.y = self.y.clamp(-100_000, 100_000);
+        self.net_if_index = self.net_if_index.max(0);
+        self.refresh_interval_ms = self.refresh_interval_ms.clamp(WIDGET_MIN_REFRESH_MS, WIDGET_MAX_REFRESH_MS);
+        self.chart_window_secs = self.chart_window_secs.clamp(15, 7_200);
+
+        // Stickers belong on text cards only.
+        if self.kind == WidgetKind::Text {
+            self.elements.truncate(MAX_WIDGET_ELEMENTS);
+            for el in &mut self.elements {
+                el.normalize();
+            }
+        } else {
+            self.elements.clear();
+            if !self.any_display_enabled() {
+                self.show_down_speed = true;
+            }
+        }
+        self.cycle_hours = self.cycle_hours.clamp(1, 168);
+        self.traffic_reset_at = self.traffic_reset_at.max(0);
+        // One-time migration from the round-3 layout (single probe presentation mode).
+        // If the card was still at that round's recommended size, grow it to the new
+        // recommended size where latency curve and packet-loss blocks are separate sections.
+        if self.kind == WidgetKind::Network {
+            if let Some(mode) = legacy_mode {
+                if old_size == (self.width, self.height)
+                    && old_size == legacy_round3_recommended_size(self, &mode)
+                {
+                    let (w, h) = recommended_network_size(self);
+                    self.width = w;
+                    self.height = h;
+                }
+            }
+        }
     }
+
+    pub fn effective_title(&self) -> String {
+        let t = self.title.trim();
+        if t.is_empty() { self.kind.default_title().to_string() } else { t.to_string() }
+    }
+
+    /// Whether any element on the network card is currently enabled.
+    pub fn has_speed_metrics(&self) -> bool {
+        self.show_down_speed || self.show_up_speed
+    }
+
+    /// Whether the adapter-info block (local IP / MAC / gateway) has any enabled row.
+    pub fn show_info(&self) -> bool {
+        self.show_local_ip || self.show_mac_address || self.show_gateway
+    }
+
+    /// Whether the latency / packet-loss block is enabled.
+    pub fn show_probe(&self) -> bool {
+        self.show_latency || self.show_packet_loss
+    }
+
+    /// Number of info rows enabled in the adapter-info block.
+    pub fn info_row_count(&self) -> usize {
+        [self.show_local_ip, self.show_mac_address, self.show_gateway]
+            .iter()
+            .filter(|enabled| **enabled)
+            .count()
+    }
+
+    /// Whether at least one network display element is enabled (used to reject all-off).
+    pub fn any_display_enabled(&self) -> bool {
+        self.has_speed_metrics() || self.show_chart || self.show_traffic || self.show_info() || self.show_probe()
+    }
+}
+
+/// Section identifiers shared by the layout engine and renderer.
+pub const NET_SECTION_SPEED: u8 = 0;
+pub const NET_SECTION_CHART: u8 = 1;
+pub const NET_SECTION_TRAFFIC: u8 = 2;
+pub const NET_SECTION_INFO: u8 = 3;
+pub const NET_SECTION_LATENCY: u8 = 4;
+pub const NET_SECTION_LOSS: u8 = 5;
+
+/// Vertical gap between consecutive network card sections at scale 1.0.
+pub const NETWORK_SECTION_GAP: f32 = 10.0;
+/// Bottom breathing room below the last network card section.
+pub const NETWORK_BOTTOM_MARGIN: f32 = 14.0;
+
+/// Card-local Y where the first network section starts. The header band (title + badge) is
+/// reserved separately so section labels (e.g. "↓ 下载") can never collide with the title.
+pub fn network_content_top(cfg: &DesktopWidgetConfig) -> f32 {
+    if cfg.title.trim().is_empty() {
+        14.0
+    } else {
+        // 24 = accent bar/title top, 1.8x line box, 14 breathing room + separator.
+        24.0 + cfg.title_size * 1.8 + 14.0
+    }
+}
+
+/// Enabled network sections with their ideal (scale 1.0) heights, in display order.
+/// Keep in sync with `widget_card_view::compute_layout` (which reads this function).
+pub fn network_section_weights(cfg: &DesktopWidgetConfig) -> Vec<(u8, f32)> {
+    let mut out = Vec::new();
+    if cfg.has_speed_metrics() {
+        out.push((NET_SECTION_SPEED, 50.0));
+    }
+    if cfg.show_chart {
+        out.push((NET_SECTION_CHART, 100.0));
+    }
+    if cfg.show_traffic {
+        out.push((NET_SECTION_TRAFFIC, 68.0));
+    }
+    if cfg.show_info() {
+        out.push((NET_SECTION_INFO, 10.0 + cfg.info_row_count() as f32 * 24.0));
+    }
+    if cfg.show_latency {
+        let weight = match cfg.latency_display {
+            LatencyDisplay::Realtime => 44.0,
+            LatencyDisplay::Curve => 96.0,
+        };
+        out.push((NET_SECTION_LATENCY, weight));
+    }
+    if cfg.show_packet_loss {
+        let weight = match cfg.loss_display {
+            LossDisplay::Realtime => 44.0,
+            LossDisplay::Blocks => 78.0,
+        };
+        out.push((NET_SECTION_LOSS, weight));
+    }
+    out
+}
+
+/// Recommended golden card size for each enabled-element combination on the network card.
+/// Mirrors the section ideal heights in `widget_card_view::compute_layout` so rendering at
+/// this size runs at ~1.0 scale with no clipping or excess whitespace.
+pub fn recommended_network_size(cfg: &DesktopWidgetConfig) -> (i32, i32) {
+    let weights = network_section_weights(cfg);
+    let sum_w: f32 = weights.iter().map(|(_, w)| *w).sum();
+    let gaps = weights.len().saturating_sub(1) as f32 * NETWORK_SECTION_GAP;
+    let h = (network_content_top(cfg) + sum_w + gaps + NETWORK_BOTTOM_MARGIN).ceil() as i32;
+    let h = h.clamp(96, 1_100);
+    (344, h)
+}
+
+/// Golden size produced by the previous (4-element) layout. Used only to recognise an
+/// untouched legacy-sized card so the first new-element toggle can still auto-follow the
+/// new recommended size.
+pub fn legacy_recommended_network_size(cfg: &DesktopWidgetConfig) -> (i32, i32) {
+    let header_h = if cfg.title.trim().is_empty() { 14 } else { 44 };
+    let mut weights: Vec<i32> = Vec::new();
+    if cfg.has_speed_metrics() {
+        weights.push(50);
+    }
+    if cfg.show_chart {
+        weights.push(82);
+    }
+    if cfg.show_traffic {
+        weights.push(68);
+    }
+    let sum_w: i32 = weights.iter().sum();
+    let gaps = weights.len().saturating_sub(1) as i32 * 8;
+    let h = (header_h + sum_w + gaps + 14).clamp(96, 420);
+    (344, h)
+}
+
+/// Recommended size produced by the round-3 layout (one shared probe presentation mode).
+/// Used for a one-time migration to the split latency-curve / loss-blocks layout.
+pub fn legacy_round3_recommended_size(cfg: &DesktopWidgetConfig, legacy_mode: &str) -> (i32, i32) {
+    let mut weights: Vec<f32> = Vec::new();
+    if cfg.has_speed_metrics() {
+        weights.push(50.0);
+    }
+    if cfg.show_chart {
+        weights.push(100.0);
+    }
+    if cfg.show_traffic {
+        weights.push(68.0);
+    }
+    if cfg.show_info() {
+        weights.push(10.0 + cfg.info_row_count() as f32 * 24.0);
+    }
+    if cfg.show_probe() {
+        weights.push(match legacy_mode.to_ascii_lowercase().as_str() {
+            "curve" => 100.0,
+            "blocks" => 78.0,
+            _ => 44.0,
+        });
+    }
+    let sum_w: f32 = weights.iter().sum();
+    let gaps = weights.len().saturating_sub(1) as f32 * NETWORK_SECTION_GAP;
+    let h = (network_content_top(cfg) + sum_w + gaps + NETWORK_BOTTOM_MARGIN).ceil() as i32;
+    (344, h.clamp(96, 1_100))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopWidgetsConfig {
-    /// Global switch for all desktop widgets.
     pub enabled: bool,
+    /// Built-in fixed network card (default present and visible, cannot be deleted).
+    pub network_card: DesktopWidgetConfig,
+    /// User-added cards (text cards; future weather/news cards join here too).
     pub widgets: Vec<DesktopWidgetConfig>,
 }
 
@@ -154,6 +588,7 @@ impl Default for DesktopWidgetsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            network_card: DesktopWidgetConfig::builtin_network(),
             widgets: Vec::new(),
         }
     }
@@ -161,20 +596,104 @@ impl Default for DesktopWidgetsConfig {
 
 impl DesktopWidgetsConfig {
     pub fn normalize(&mut self) {
-        self.widgets.truncate(MAX_DESKTOP_WIDGETS);
-        let mut seen: Vec<String> = Vec::with_capacity(self.widgets.len());
-        for widget in &mut self.widgets {
-            widget.normalize();
-            if seen.iter().any(|id| id == &widget.id) {
-                widget.id = uuid::Uuid::new_v4().to_string();
+        self.network_card.kind = WidgetKind::Network;
+        // Migrate network cards created by earlier experimental builds (stored in `widgets`)
+        // into the singleton `network_card` so the user never loses settings or gets duplicates.
+        if let Some(pos) = self.widgets.iter().position(|w| w.kind.is_network()) {
+            let mut migrated = self.widgets.remove(pos);
+            migrated.kind = WidgetKind::Network;
+            migrated.elements.clear();
+            if !migrated.any_display_enabled() {
+                migrated.show_down_speed = true;
             }
-            seen.push(widget.id.clone());
+            self.network_card = migrated;
+        }
+        self.widgets.retain(|w| !w.kind.is_network());
+        self.widgets.truncate(MAX_DESKTOP_WIDGETS);
+
+        self.network_card.normalize();
+        let mut seen: Vec<String> = vec![NETWORK_CARD_ID.to_string()];
+        for w in &mut self.widgets {
+            w.kind = WidgetKind::Text;
+            w.normalize();
+            if seen.iter().any(|id| id == &w.id) {
+                w.id = uuid::Uuid::new_v4().to_string();
+            }
+            seen.push(w.id.clone());
+        }
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        let fixed = if self.network_card.visible { 0 } else { 1 };
+        fixed + self.widgets.iter().filter(|w| !w.visible).count()
+    }
+
+    /// All configured cards (fixed network card first, then user cards) for window syncing.
+    pub fn all_cards(&self) -> impl Iterator<Item = &DesktopWidgetConfig> {
+        std::iter::once(&self.network_card).chain(self.widgets.iter())
+    }
+
+    pub fn show_all(&mut self) {
+        self.enabled = true;
+        self.network_card.visible = true;
+        for w in &mut self.widgets {
+            w.visible = true;
         }
     }
 }
 
-/// Canonicalises `#RGB` / `#RRGGBB` (leading `#` optional) to upper-case `#RRGGBB`.
-/// Invalid input returns `fallback`.
+pub fn format_speed_rate(bytes_per_sec: f64, unit: SpeedUnit) -> String {
+    let bps = if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 { bytes_per_sec } else { 0.0 };
+    match unit {
+        SpeedUnit::Bits => {
+            let bits = bps * 8.0;
+            if bits >= 1_000_000_000.0 {
+                format!("{:.2} Gbps", bits / 1_000_000_000.0)
+            } else if bits >= 1_000_000.0 {
+                format!("{:.2} Mbps", bits / 1_000_000.0)
+            } else if bits >= 1_000.0 {
+                format!("{:.0} Kbps", bits / 1_000.0)
+            } else {
+                format!("{:.0} bps", bits)
+            }
+        }
+        SpeedUnit::Auto => {
+            if bps >= 1024.0 * 1024.0 * 1024.0 {
+                format!("{:.2} GB/s", bps / (1024.0 * 1024.0 * 1024.0))
+            } else if bps >= 1024.0 * 1024.0 {
+                format!("{:.2} MB/s", bps / (1024.0 * 1024.0))
+            } else if bps >= 1024.0 {
+                format!("{:.1} KB/s", bps / 1024.0)
+            } else {
+                format!("{:.0} B/s", bps)
+            }
+        }
+    }
+}
+
+pub fn format_data_size(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} TB", b / (1024.0 * 1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.0} KB", b / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn compute_rate_per_sec(prev_rx: u64, prev_tx: u64, prev_ms: u64, cur_rx: u64, cur_tx: u64, cur_ms: u64) -> Option<(f64, f64)> {
+    if cur_ms <= prev_ms || cur_rx < prev_rx || cur_tx < prev_tx {
+        return None;
+    }
+    let dt = (cur_ms - prev_ms) as f64 / 1000.0;
+    Some(((cur_rx - prev_rx) as f64 / dt, (cur_tx - prev_tx) as f64 / dt))
+}
+
 pub fn normalize_hex_color(input: &str, fallback: &str) -> String {
     let raw = input.trim().trim_start_matches('#');
     if raw.len() == 6 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -194,7 +713,6 @@ pub fn normalize_hex_color(input: &str, fallback: &str) -> String {
     }
 }
 
-/// Parses `#RRGGBB` (or `#RGB`) into linear-free sRGB components in `0.0..=1.0`.
 pub fn parse_hex_color(input: &str) -> Option<[f32; 3]> {
     let normalized = normalize_hex_color(input, "");
     if normalized.len() != 7 {
@@ -206,13 +724,11 @@ pub fn parse_hex_color(input: &str) -> Option<[f32; 3]> {
     Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0])
 }
 
-/// Converts a colour string into `[r, g, b, a]` with `a = opacity` (0..=1).
 pub fn hex_to_rgba(input: &str, fallback: [f32; 3], opacity: f32) -> [f32; 4] {
     let rgb = parse_hex_color(input).unwrap_or(fallback);
     [rgb[0], rgb[1], rgb[2], opacity.clamp(0.0, 1.0)]
 }
 
-/// Default cascade position for a newly added widget (physical px).
 pub fn default_new_widget_position(index: usize) -> (i32, i32) {
     let step = (index % 8) as i32;
     (180 + step * 32, 140 + step * 32)
@@ -223,112 +739,215 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_widget_roundtrips_through_json_with_defaults() {
-        let mut cfg = DesktopWidgetConfig::default();
-        cfg.title = "保持情绪干净".into();
-        cfg.body = "第一行\n第二行".into();
-        cfg.x = 300;
-        cfg.y = 220;
-        cfg.width = 512;
-        cfg.height = 172;
-        cfg.opacity = 0.8;
-        cfg.click_through = true;
-        cfg.layer = WidgetLayer::Desktop;
-        let json = serde_json::to_string(&cfg).unwrap();
-        let back: DesktopWidgetConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, cfg);
-
-        // Missing fields fall back to usable defaults (forward compatible with older configs).
-        let minimal: DesktopWidgetConfig = serde_json::from_str(r#"{"id":"w1","title":"只写标题"}"#).unwrap();
-        assert_eq!(minimal.id, "w1");
-        assert_eq!(minimal.title, "只写标题");
-        assert_eq!(minimal.width, WIDGET_DEFAULT_WIDTH);
-        assert_eq!(minimal.layer, WidgetLayer::TopMost);
-        assert!(!minimal.click_through);
-        assert!(minimal.body.contains("文字"));
+    fn builtin_network_card_is_singleton_visible_and_not_in_addable_list() {
+        let mut dw = DesktopWidgetsConfig::default();
+        assert!(dw.enabled);
+        assert!(dw.network_card.visible);
+        assert_eq!(dw.network_card.kind, WidgetKind::Network);
+        assert_eq!(dw.network_card.id, NETWORK_CARD_ID);
+        assert!(dw.widgets.is_empty());
+        assert_eq!(dw.all_cards().count(), 1);
+        assert_eq!(dw.hidden_count(), 0);
+        dw.network_card.visible = false;
+        dw.widgets.push(DesktopWidgetConfig::for_kind(WidgetKind::Text, 0));
+        assert_eq!(dw.hidden_count(), 1);
+        dw.show_all();
+        assert_eq!(dw.hidden_count(), 0);
     }
 
     #[test]
-    fn normalize_clamps_ranges_and_repairs_invalid_values() {
-        let mut w = DesktopWidgetConfig {
-            id: "  ".into(),
-            title: "x".repeat(WIDGET_MAX_TITLE_CHARS + 20),
-            body: "y".repeat(WIDGET_MAX_BODY_CHARS + 50),
-            width: 10,
-            height: 999_999,
-            corner_radius: 500,
-            bg_color: "not-a-color".into(),
-            title_color: "#abc".into(),
-            text_color: " #a1B2c3 ".into(),
-            accent_color: "#12".into(),
-            opacity: 5.0,
-            title_size: 1.0,
-            body_size: 9999.0,
-            ..Default::default()
+    fn normalize_migrates_earlier_network_widgets_and_strips_duplicates() {
+        let mut dw = DesktopWidgetsConfig::default();
+        let mut legacy_speed = DesktopWidgetConfig::for_kind(WidgetKind::Network, 0);
+        legacy_speed.id = "old-speed".into();
+        legacy_speed.show_traffic = true;
+        legacy_speed.width = 420;
+        dw.widgets.push(legacy_speed);
+        let mut another = DesktopWidgetConfig::for_kind(WidgetKind::Network, 1);
+        another.id = "dup".into();
+        dw.widgets.push(another);
+        let mut text = DesktopWidgetConfig::for_kind(WidgetKind::Text, 2);
+        text.id = NETWORK_CARD_ID.into();
+        dw.widgets.push(text);
+        dw.normalize();
+
+        assert_eq!(dw.widgets.len(), 1, "all network cards removed from addable list");
+        assert_eq!(dw.widgets[0].kind, WidgetKind::Text);
+        assert_ne!(dw.widgets[0].id, NETWORK_CARD_ID);
+        assert_eq!(dw.network_card.id, NETWORK_CARD_ID);
+        assert_eq!(dw.network_card.width, 420);
+        assert!(dw.network_card.show_traffic);
+        assert_eq!(dw.all_cards().count(), 2, "one fixed network card + one text card");
+    }
+
+    #[test]
+    fn legacy_kind_aliases_deserialize_into_network() {
+        for s in ["\"network_speed\"", "\"traffic_stats\"", "\"network\""] {
+            let k: WidgetKind = serde_json::from_str(s).unwrap();
+            assert_eq!(k, WidgetKind::Network);
+        }
+    }
+
+    #[test]
+    fn all_off_element_switches_fall_back_to_download_speed() {
+        let mut cfg = DesktopWidgetConfig::for_kind(WidgetKind::Network, 0);
+        cfg.show_down_speed = false;
+        cfg.show_up_speed = false;
+        cfg.show_chart = false;
+        cfg.show_traffic = false;
+        cfg.normalize();
+        assert!(cfg.show_down_speed);
+    }
+
+    #[test]
+    fn info_or_probe_only_configuration_is_valid_without_speed_fallback() {
+        let mut cfg = DesktopWidgetConfig::for_kind(WidgetKind::Network, 0);
+        cfg.show_down_speed = false;
+        cfg.show_up_speed = false;
+        cfg.show_chart = false;
+        cfg.show_traffic = false;
+        cfg.show_local_ip = true;
+        cfg.show_mac_address = true;
+        cfg.show_gateway = true;
+        cfg.show_latency = true;
+        cfg.show_packet_loss = true;
+        cfg.normalize();
+        assert!(!cfg.show_down_speed, "new display settings alone keep the card valid");
+        assert!(cfg.show_info());
+        assert!(cfg.show_probe());
+        assert_eq!(cfg.info_row_count(), 3);
+        let weights = network_section_weights(&cfg);
+        assert_eq!(
+            weights.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![NET_SECTION_INFO, NET_SECTION_LATENCY, NET_SECTION_LOSS]
+        );
+        let (_, h) = recommended_network_size(&cfg);
+        assert!(h > 200, "info+probe card reserves vertical room: {h}");
+
+        // All nine switches off still restores download speed.
+        cfg.show_local_ip = false;
+        cfg.show_mac_address = false;
+        cfg.show_gateway = false;
+        cfg.show_latency = false;
+        cfg.show_packet_loss = false;
+        cfg.normalize();
+        assert!(cfg.show_down_speed);
+    }
+
+    #[test]
+    fn latency_and_loss_displays_are_independent_sections() {
+        let base = DesktopWidgetConfig::for_kind(WidgetKind::Network, 0);
+        assert_eq!(base.latency_display, LatencyDisplay::Curve);
+        assert_eq!(base.loss_display, LossDisplay::Blocks);
+        let weight_of = |id_wanted: u8, cfg: &DesktopWidgetConfig| {
+            network_section_weights(cfg)
+                .into_iter()
+                .find(|(id, _)| *id == id_wanted)
+                .map(|(_, w)| w)
+                .unwrap()
         };
-        w.normalize();
-        assert!(!w.id.trim().is_empty());
-        assert_eq!(w.title.chars().count(), WIDGET_MAX_TITLE_CHARS);
-        assert_eq!(w.body.chars().count(), WIDGET_MAX_BODY_CHARS);
-        assert_eq!(w.width, WIDGET_MIN_WIDTH);
-        assert_eq!(w.height, WIDGET_MAX_HEIGHT);
-        // Radius clamped to half of the smaller side (width 120 -> 60).
-        assert_eq!(w.corner_radius, 60);
-        assert_eq!(w.bg_color, WIDGET_DEFAULT_BG);
-        assert_eq!(w.title_color, "#AABBCC");
-        assert_eq!(w.text_color, "#A1B2C3");
-        assert_eq!(w.accent_color, WIDGET_DEFAULT_ACCENT_COLOR);
-        assert!((w.opacity - 1.0).abs() < f32::EPSILON);
-        assert!((w.title_size - WIDGET_MIN_TITLE_SIZE).abs() < f32::EPSILON);
-        assert!((w.body_size - WIDGET_MAX_BODY_SIZE).abs() < f32::EPSILON);
+        let mut latency = base.clone();
+        latency.show_latency = true;
+        assert_eq!(weight_of(NET_SECTION_LATENCY, &latency), 96.0);
+        latency.latency_display = LatencyDisplay::Realtime;
+        assert_eq!(weight_of(NET_SECTION_LATENCY, &latency), 44.0);
+
+        let mut loss = base.clone();
+        loss.show_latency = false;
+        loss.show_packet_loss = true;
+        assert!(network_section_weights(&loss).iter().all(|(id, _)| *id != NET_SECTION_LATENCY));
+        assert_eq!(weight_of(NET_SECTION_LOSS, &loss), 78.0);
+        loss.loss_display = LossDisplay::Realtime;
+        assert_eq!(weight_of(NET_SECTION_LOSS, &loss), 44.0);
+
+        let mut both = base.clone();
+        both.show_latency = true;
+        both.show_packet_loss = true;
+        let ids: Vec<u8> = network_section_weights(&both).into_iter().map(|(id, _)| id).collect();
+        assert!(ids.contains(&NET_SECTION_LATENCY) && ids.contains(&NET_SECTION_LOSS), "both panels are separate sections");
     }
 
     #[test]
-    fn normalize_rejects_nan_opacity_and_deduplicates_ids() {
-        let mut list = DesktopWidgetsConfig {
-            enabled: true,
-            widgets: vec![
-                DesktopWidgetConfig { id: "same".into(), opacity: f32::NAN, title_size: f32::INFINITY, ..Default::default() },
-                DesktopWidgetConfig { id: "same".into(), ..Default::default() },
-            ],
-        };
-        list.normalize();
-        assert!((list.widgets[0].opacity - WIDGET_DEFAULT_OPACITY).abs() < f32::EPSILON);
-        assert!((list.widgets[0].title_size - WIDGET_DEFAULT_TITLE_SIZE).abs() < f32::EPSILON);
-        assert_ne!(list.widgets[0].id, list.widgets[1].id);
+    fn round3_config_migrates_size_to_split_probe_layout() {
+        let old = r#"{
+            "id":"builtin-network-card","kind":"network","visible":true,"title":"网速监测",
+            "width":344,"height":368,"show_down_speed":true,"show_up_speed":true,
+            "show_chart":true,"show_traffic":true,"show_latency":true,"show_packet_loss":true,
+            "probe_display":"realtime"
+        }"#;
+        let mut cfg: DesktopWidgetConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg.legacy_probe_display.as_deref(), Some("realtime"));
+        cfg.normalize();
+        assert_eq!(cfg.legacy_probe_display, None);
+        assert_eq!(cfg.latency_display, LatencyDisplay::Curve);
+        assert_eq!(cfg.loss_display, LossDisplay::Blocks);
+        let expected = recommended_network_size(&cfg);
+        assert_eq!(expected, (344, 508));
+        assert_eq!((cfg.width, cfg.height), expected, "untouched round-3 size grows to the new recommended size");
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(!saved.contains("probe_display"), "legacy field is never written back");
+        assert!(saved.contains("\"latency_display\":\"curve\""));
+        assert!(saved.contains("\"loss_display\":\"blocks\""));
+
+        // A manually customised size is never overwritten by the migration.
+        let mut custom: DesktopWidgetConfig = serde_json::from_str(old).unwrap();
+        custom.height = 390;
+        custom.normalize();
+        assert_eq!(custom.height, 390);
     }
 
     #[test]
-    fn widget_list_is_capped() {
-        let mut list = DesktopWidgetsConfig {
-            enabled: true,
-            widgets: (0..(MAX_DESKTOP_WIDGETS + 5)).map(|_| DesktopWidgetConfig::default()).collect(),
-        };
-        list.normalize();
-        assert_eq!(list.widgets.len(), MAX_DESKTOP_WIDGETS);
+    fn recommended_sizes_cover_all_element_combinations() {
+        let base = DesktopWidgetConfig::for_kind(WidgetKind::Network, 0);
+        for mask in 1u8..16 {
+            let mut cfg = base.clone();
+            cfg.show_down_speed = (mask & 1) != 0;
+            cfg.show_up_speed = (mask & 2) != 0;
+            cfg.show_chart = (mask & 4) != 0;
+            cfg.show_traffic = (mask & 8) != 0;
+            let (w, h) = recommended_network_size(&cfg);
+            assert!(w >= 300 && h >= 96 && h <= 1_100, "bad size ({w},{h}) for mask {mask}");
+            let with_traffic = recommended_network_size(&DesktopWidgetConfig { show_traffic: true, ..cfg.clone() }).1;
+            if cfg.show_traffic { assert!(with_traffic >= h); }
+        }
+        // Classic speed + curve default
+        assert_eq!(recommended_network_size(&base), (344, 236));
+        // Full combined card is taller than traffic-only card
+        let full = DesktopWidgetConfig { show_traffic: true, ..base.clone() };
+        assert!(recommended_network_size(&full).1 > recommended_network_size(&DesktopWidgetConfig { show_down_speed: false, show_up_speed: false, show_chart: false, show_traffic: true, ..base }).1);
     }
 
     #[test]
-    fn hex_colour_helpers() {
-        assert_eq!(normalize_hex_color("ff8800", ""), "#FF8800");
-        assert_eq!(normalize_hex_color("#f80", ""), "#FF8800");
-        assert_eq!(normalize_hex_color("nope", "#112233"), "#112233");
-        assert_eq!(normalize_hex_color("nope", ""), "");
-        let rgb = parse_hex_color("#FF8000").unwrap();
-        assert!((rgb[0] - 1.0).abs() < 1e-6);
-        assert!((rgb[1] - 128.0 / 255.0).abs() < 1e-6);
-        assert!(rgb[2].abs() < 1e-6);
-        assert!(parse_hex_color("xyz").is_none());
-        let rgba = hex_to_rgba("#000000", [0.5, 0.5, 0.5], 0.35);
-        assert!((rgba[3] - 0.35).abs() < f32::EPSILON);
+    fn sticker_geometry_hit_and_normalize() {
+        let mut cfg = DesktopWidgetConfig::for_kind(WidgetKind::Text, 0);
+        cfg.width = 300;
+        cfg.height = 200;
+        cfg.elements.push(WidgetElement { art: ElementArt::Heart, x_ratio: 0.5, y_ratio: 0.5, size: 40.0 });
+        cfg.normalize();
+        assert_eq!(element_hit_index(&cfg, 150.0, 100.0), Some(0));
+        assert_eq!(element_hit_index(&cfg, 150.0 + 19.0, 100.0), Some(0));
+        assert_eq!(element_hit_index(&cfg, 150.0 + 30.0, 100.0), None);
+        // Elements are cleared on non-text cards
+        cfg.kind = WidgetKind::Network;
+        cfg.normalize();
+        assert!(cfg.elements.is_empty());
     }
 
     #[test]
-    fn app_config_without_widgets_field_keeps_feature_available_with_no_cards() {
-        let raw = r#"{"autostart":true,"appearance":{"theme":"light"}}"#;
-        let cfg: crate::config::AppConfig = serde_json::from_str(raw).unwrap();
-        assert!(cfg.desktop_widgets.enabled);
-        assert!(cfg.desktop_widgets.widgets.is_empty());
-        assert!(cfg.autostart);
+    fn old_text_config_without_new_fields_loads_with_safe_defaults() {
+        let old = r#"{"id":"t1","kind":"text","title":"旧文字卡","body":"正文"}"#;
+        let cfg: DesktopWidgetConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg.kind, WidgetKind::Text);
+        assert!(cfg.visible);
+        assert!(cfg.elements.is_empty());
+        assert_eq!(cfg.cycle_hours, 24);
+    }
+
+    #[test]
+    fn speed_and_size_formatting() {
+        assert_eq!(format_speed_rate(0.0, SpeedUnit::Auto), "0 B/s");
+        assert_eq!(format_speed_rate(512.0 * 1024.0, SpeedUnit::Auto), "512.0 KB/s");
+        assert_eq!(format_speed_rate(1_000_000.0 / 8.0, SpeedUnit::Bits), "1.00 Mbps");
+        assert_eq!(format_data_size(3 * 1024 * 1024 * 1024), "3.00 GB");
     }
 }

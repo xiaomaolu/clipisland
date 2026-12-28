@@ -11,8 +11,9 @@ pub mod shelf;
 pub mod smart;
 pub mod storage;
 pub mod trigger;
+pub mod traffic;
 pub mod updater;
-pub mod widgets;
+pub mod widgets; // desktop cards model
 
 use crate::config::{AppConfig, HistoryConfig};
 use crate::diagnostics::DiagnosticLogger;

@@ -1,9 +1,6 @@
 use crate::kubai_icons::KubaiIcon;
 use crate::platform_win::dwm::{apply_window_material, is_system_dark_mode};
-use crate::platform_win::desktop_widget_editor::{
-    open_editor as open_widget_editor, take_result as take_widget_editor_result,
-    WM_WIDGET_EDITOR_DONE,
-};
+use crate::platform_win::widget_detail_view::{self, WM_WIDGET_DETAIL_ACTION};
 use crate::platform_win::hotkey::{format_hotkey_from_vk, HotkeyRegistrationStatus};
 use crate::platform_win::icons;
 use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
@@ -13,7 +10,7 @@ use clipisland_core::model::PerfSnapshot;
 use clipisland_core::notifications::NotificationListenerStatus;
 use clipisland_core::updater::{UpdateState, CURRENT_VERSION};
 use clipisland_core::widgets::{
-    default_new_widget_position, DesktopWidgetConfig, WidgetLayer, MAX_DESKTOP_WIDGETS,
+    DesktopWidgetConfig, WidgetKind, WidgetLayer, MAX_DESKTOP_WIDGETS,
 };
 use std::cell::RefCell;
 use windows::core::{w, PCWSTR};
@@ -47,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
     WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_THICKFRAME,
+    WS_THICKFRAME, WS_CLIPCHILDREN,
 };
 
 pub const WM_SETTINGS_APPLIED: u32 = WM_APP + 30;
@@ -63,11 +60,11 @@ pub const WM_SETTINGS_ACTION_TEST_NOTIFICATION: u32 = WM_APP + 39;
 pub const WM_SETTINGS_ACTION_RESET_ZONES: u32 = WM_APP + 41;
 pub const WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS: u32 = WM_APP + 42;
 
-/// Logical DIP client dimensions (automatically scaled by Per-Monitor V2 DPI and user-resizable).
+/// Logical DIP client dimensions (scaled by Per-Monitor V2 DPI and user-resizable).
 const CLIENT_W_DIP: i32 = 760;
-const CLIENT_H_DIP: i32 = 520;
-const MIN_CLIENT_W_DIP: i32 = 660;
-const MIN_CLIENT_H_DIP: i32 = 460;
+const CLIENT_H_DIP: i32 = 640;
+const MIN_CLIENT_W_DIP: i32 = 700;
+const MIN_CLIENT_H_DIP: i32 = 620;
 const SIDEBAR_W: f32 = 166.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,7 +101,7 @@ impl SettingsTab {
             SettingsTab::Shortcuts => "快捷键与粘贴",
             SettingsTab::Appearance => "外观与启动",
             SettingsTab::DesktopZones => "桌面整理",
-            SettingsTab::DesktopWidgets => "桌面页签",
+            SettingsTab::DesktopWidgets => "桌面卡",
             SettingsTab::Notifications => "消息通知",
             SettingsTab::Storage => "存储与限额",
             SettingsTab::Privacy => "隐私与安全",
@@ -139,10 +136,102 @@ const NOTIF_DURATION_OPTIONS: [(&str, u64); 4] = [
 
 const CHOICES_WIDTH: f32 = 312.0;
 /// Desktop-widget list layout inside the settings page (logical DIPs).
-const WIDGET_LIST_Y: f32 = 204.0;
-const WIDGET_ROW_H: f32 = 46.0;
-const WIDGET_BTN_W: f32 = 58.0;
-const WIDGET_BTN_GAP: f32 = 8.0;
+const FIXED_ROW_Y: f32 = 198.0;
+const CUSTOM_LIST_Y: f32 = 276.0;
+const CUSTOM_ROW_H: f32 = 42.0;
+const WIDGET_BTN_W: f32 = 54.0;
+const WIDGET_BTN_GAP: f32 = 6.0;
+const WIDGET_VIS_ZONE_W: f32 = 42.0;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WidgetLaunch {
+    /// Keep the tab chosen by the caller (used by non-widget settings entry points).
+    KeepTab,
+    List,
+    NewText,
+    EditNetwork,
+    EditCard(usize),
+}
+
+/// Hit-zone geometry shared by fixed-card row and text-card rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WidgetRowZones {
+    vis_l: f32,
+    edit_l: f32,
+    del_l: f32,
+    right: f32,
+}
+
+fn widget_row_zones(cr: f32) -> WidgetRowZones {
+    let del_l = cr - WIDGET_BTN_W;
+    let edit_l = del_l - WIDGET_BTN_GAP - WIDGET_BTN_W;
+    let vis_l = edit_l - WIDGET_BTN_GAP - WIDGET_VIS_ZONE_W;
+    WidgetRowZones { vis_l, edit_l, del_l, right: cr }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WidgetListClick {
+    ToggleGlobal,
+    AddTextCard,
+    ToggleFixedVisible,
+    OpenFixedDetail,
+    ToggleCardVisible(usize),
+    OpenCardDetail(usize),
+    DeleteCard(usize),
+    NextPage,
+    None,
+}
+
+fn classify_widget_list_click(cr: f32, win_h: f32, y: f32, x: f32, cards_len: usize, page: usize) -> WidgetListClick {
+    let rpp = card_rows_per_page(win_h);
+    if (62.0..118.0).contains(&y) {
+        return WidgetListClick::ToggleGlobal;
+    }
+    if (118.0..174.0).contains(&y) {
+        let left = cr - 168.0;
+        if x >= left && x <= cr {
+            return WidgetListClick::AddTextCard;
+        }
+        return WidgetListClick::None;
+    }
+    let z = widget_row_zones(cr);
+    if y >= FIXED_ROW_Y && y < FIXED_ROW_Y + 42.0 {
+        if x >= z.vis_l && x < z.edit_l {
+            return WidgetListClick::ToggleFixedVisible;
+        }
+        if x >= SIDEBAR_W + 24.0 && x < z.vis_l || (x >= z.edit_l && x < z.del_l) {
+            return WidgetListClick::OpenFixedDetail;
+        }
+        // Clicks on delete slot of fixed card do nothing (fixed card cannot be deleted).
+        return WidgetListClick::None;
+    }
+    if y >= CUSTOM_LIST_Y && y < CUSTOM_LIST_Y + CUSTOM_ROW_H * rpp as f32 {
+        let row = ((y - CUSTOM_LIST_Y) / CUSTOM_ROW_H).floor() as usize;
+        let pages = cards_len.div_ceil(rpp).max(1);
+        let idx = page.min(pages - 1) * rpp + row;
+        if idx < cards_len {
+            if x >= z.del_l && x <= z.right {
+                return WidgetListClick::DeleteCard(idx);
+            }
+            if x >= z.edit_l && x < z.del_l {
+                return WidgetListClick::OpenCardDetail(idx);
+            }
+            if x >= z.vis_l && x < z.edit_l {
+                return WidgetListClick::ToggleCardVisible(idx);
+            }
+            if x >= SIDEBAR_W + 24.0 && x < z.vis_l {
+                return WidgetListClick::OpenCardDetail(idx);
+            }
+        }
+        return WidgetListClick::None;
+    }
+    if y >= win_h - 32.0 && y <= win_h - 4.0 {
+        let pages = cards_len.div_ceil(rpp).max(1);
+        if pages > 1 && x >= cr - 210.0 && x <= cr {
+            return WidgetListClick::NextPage;
+        }
+    }
+    WidgetListClick::None
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HotkeyField {
@@ -277,8 +366,8 @@ fn opacity_percent_from_x(cr: f32, x: f32) -> u8 {
     (val.round() as u8).clamp(OPACITY_MIN, OPACITY_MAX)
 }
 
-fn widget_rows_per_page(win_h: f32) -> usize {
-    (((win_h - WIDGET_LIST_Y - 34.0) / WIDGET_ROW_H).floor() as isize).clamp(3, 12) as usize
+fn card_rows_per_page(win_h: f32) -> usize {
+    (((win_h - 36.0 - CUSTOM_LIST_Y) / CUSTOM_ROW_H).floor() as isize).clamp(1, 12) as usize
 }
 
 fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -578,18 +667,18 @@ pub fn open_settings_window(
         hotkey_status,
         update_state,
         if open_about { SettingsTab::About } else { SettingsTab::Trigger },
-        None,
+        WidgetLaunch::KeepTab,
     );
 }
 
-/// Opens settings on the "桌面页签" tab, optionally launching the editor for one widget.
+/// Opens settings on the "桌面卡" tab (list view or directly editing a specific card).
 pub fn open_desktop_widgets_settings(
     owner_hwnd: HWND,
     config: AppConfig,
     perf: PerfSnapshot,
     hotkey_status: HotkeyRegistrationStatus,
     update_state: UpdateState,
-    start_editor: Option<Option<usize>>,
+    launch: WidgetLaunch,
 ) {
     open_settings_internal(
         owner_hwnd,
@@ -598,7 +687,7 @@ pub fn open_desktop_widgets_settings(
         hotkey_status,
         update_state,
         SettingsTab::DesktopWidgets,
-        start_editor,
+        launch,
     );
 }
 
@@ -617,7 +706,7 @@ pub fn open_desktop_zones_settings(
         hotkey_status,
         update_state,
         SettingsTab::DesktopZones,
-        None,
+        WidgetLaunch::KeepTab,
     );
 }
 
@@ -628,10 +717,11 @@ fn open_settings_internal(
     hotkey_status: HotkeyRegistrationStatus,
     update_state: UpdateState,
     initial_tab: SettingsTab,
-    start_editor: Option<Option<usize>>,
+    launch: WidgetLaunch,
 ) {
     let existing = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
     if let Some(hwnd) = existing {
+        widget_detail_view::close(hwnd);
         SETTINGS_WIN.with(|slot| {
             if let Some(ref mut st) = *slot.borrow_mut() {
                 st.tab = initial_tab;
@@ -647,11 +737,7 @@ fn open_settings_internal(
             let _ = SetForegroundWindow(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
         }
-        match start_editor {
-            Some(None) => open_new_widget_editor_for(hwnd),
-            Some(Some(idx)) => open_widget_editor_for(hwnd, idx),
-            None => {}
-        }
+        apply_widget_launch(hwnd, launch);
         return;
     }
 
@@ -672,12 +758,8 @@ fn open_settings_internal(
         };
         RegisterClassW(&wc);
 
-        let style = WS_OVERLAPPED
-            | WS_CAPTION
-            | WS_SYSMENU
-            | WS_THICKFRAME
-            | WS_MINIMIZEBOX
-            | WS_MAXIMIZEBOX;
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+            | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
         let ex_style = WINDOW_EX_STYLE::default();
 
         // Create hidden first so we can query exact Per-Monitor V2 DPI and size client rect cleanly!
@@ -764,11 +846,7 @@ fn open_settings_internal(
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
-        match start_editor {
-            Some(None) => open_new_widget_editor_for(hwnd),
-            Some(Some(idx)) => open_widget_editor_for(hwnd, idx),
-            None => {}
-        }
+        apply_widget_launch(hwnd, launch);
     }
 }
 
@@ -786,38 +864,60 @@ pub fn refresh_settings_config(config: &AppConfig) {
     });
 }
 
-/// Opens the native widget editor owned by the settings window.
-pub fn open_widget_editor_for(settings_hwnd: HWND, index: usize) {
-    let target = SETTINGS_WIN.with(|slot| {
-        slot.borrow().as_ref().and_then(|st| {
-            st.config
-                .desktop_widgets
-                .widgets
-                .get(index)
-                .map(|w| (index, w.clone()))
-        })
-    });
-    if let Some((idx, cfg)) = target {
-        open_widget_editor(settings_hwnd, Some(idx), cfg);
+/// Switches the "桌面卡" page between its list view and embedded detail editor.
+pub fn apply_widget_launch(settings_hwnd: HWND, launch: WidgetLaunch) {
+    if launch == WidgetLaunch::KeepTab {
+        return;
     }
-}
-
-/// Opens the editor for a brand-new text widget owned by the settings window.
-pub fn open_new_widget_editor_for(settings_hwnd: HWND) {
-    let count = SETTINGS_WIN.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|st| st.config.desktop_widgets.widgets.len())
-            .unwrap_or(0)
+    widget_detail_view::close(settings_hwnd);
+    let target: Option<(widget_detail_view::DetailTarget, DesktopWidgetConfig, bool)> = SETTINGS_WIN.with(|slot| {
+        let mut slot_ref = slot.borrow_mut();
+        let st = slot_ref.as_mut()?;
+        st.tab = SettingsTab::DesktopWidgets;
+        let count = st.config.desktop_widgets.widgets.len();
+        let dark = resolve_dark(&st.config);
+        match launch {
+            WidgetLaunch::KeepTab => None,
+            WidgetLaunch::List => None,
+            WidgetLaunch::NewText => {
+                if count < MAX_DESKTOP_WIDGETS {
+                    Some((
+                        widget_detail_view::DetailTarget::NewText,
+                        DesktopWidgetConfig::for_kind(WidgetKind::Text, count),
+                        dark,
+                    ))
+                } else {
+                    None
+                }
+            }
+            WidgetLaunch::EditNetwork => {
+                Some((
+                    widget_detail_view::DetailTarget::FixedNetwork,
+                    st.config.desktop_widgets.network_card.clone(),
+                    dark,
+                ))
+            }
+            WidgetLaunch::EditCard(idx) => {
+                st.config.desktop_widgets.widgets.get(idx).map(|w| {
+                    let win_h = st.d2d.as_ref().map(|d| unsafe { d.rt.GetSize().height }).unwrap_or(CLIENT_H_DIP as f32);
+                    st.widget_page = idx / card_rows_per_page(win_h);
+                    (widget_detail_view::DetailTarget::UserCard(idx), w.clone(), dark)
+                })
+            }
+        }
     });
-    if count < MAX_DESKTOP_WIDGETS {
-        open_widget_editor(settings_hwnd, None, DesktopWidgetConfig::default());
+    if let Some((detail_target, draft, dark)) = target {
+        widget_detail_view::open(settings_hwnd, detail_target, draft, dark, SIDEBAR_W);
+    }
+    unsafe {
+        let _ = InvalidateRect(settings_hwnd, None, false);
     }
 }
 
 pub fn close_settings_window() {
     let existing = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
     if let Some(hwnd) = existing {
+        widget_detail_view::close(hwnd);
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -975,6 +1075,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 });
                 let _ = InvalidateRect(hwnd, None, false);
+                widget_detail_view::sync_bounds(hwnd);
             }
             LRESULT(0)
         }
@@ -1008,6 +1109,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
             });
+            widget_detail_view::sync_bounds(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -1132,7 +1234,8 @@ unsafe extern "system" fn settings_wnd_proc(
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            let mut pending_editor: Option<Option<(usize, DesktopWidgetConfig)>> = None;
+            let mut pending_launch: Option<WidgetLaunch> = None;
+            let mut pending_close_detail = false;
 
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
@@ -1178,12 +1281,18 @@ unsafe extern "system" fn settings_wnd_proc(
                     if x < SIDEBAR_W {
                         set_hotkey_recording(st, None);
                         if y >= win_h - 42.0 {
+                            if widget_detail_view::is_open() {
+                                pending_close_detail = true;
+                            }
                             st.tab = SettingsTab::About;
                             let _ = InvalidateRect(hwnd, None, false);
                             return;
                         }
                         let idx = ((y - 46.0) / 34.0).floor() as isize;
                         if idx >= 0 && (idx as usize) < SettingsTab::ALL.len() {
+                            if widget_detail_view::is_open() {
+                                pending_close_detail = true;
+                            }
                             st.tab = SettingsTab::ALL[idx as usize];
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -1334,43 +1443,49 @@ unsafe extern "system" fn settings_wnd_proc(
                             _ => {}
                         },
                         SettingsTab::DesktopWidgets => {
-                            let rows_per_page = widget_rows_per_page(win_h);
-                            if (62.0..118.0).contains(&y) {
-                                st.config.desktop_widgets.enabled =
-                                    !st.config.desktop_widgets.enabled;
-                                changed = true;
-                            } else if (118.0..174.0).contains(&y) {
-                                pending_editor = Some(None);
-                            } else if y >= WIDGET_LIST_Y
-                                && y < WIDGET_LIST_Y + WIDGET_ROW_H * rows_per_page as f32
-                            {
-                                let row = ((y - WIDGET_LIST_Y) / WIDGET_ROW_H).floor() as usize;
-                                let widgets_len = st.config.desktop_widgets.widgets.len();
-                                let pages = widgets_len.div_ceil(rows_per_page).max(1);
-                                let page = st.widget_page.min(pages - 1);
-                                let idx = page * rows_per_page + row;
-                                if idx < widgets_len {
-                                    let del_left = cr - WIDGET_BTN_W;
-                                    let edit_left = del_left - WIDGET_BTN_GAP - WIDGET_BTN_W;
-                                    if x >= del_left && x <= cr {
+                            let win_h_dip = st.d2d.as_ref().map(|d| d.rt.GetSize().height).unwrap_or(CLIENT_H_DIP as f32);
+                            if !widget_detail_view::is_open() {
+                                let cards_len = st.config.desktop_widgets.widgets.len();
+                                let rpp = card_rows_per_page(win_h_dip);
+                                match classify_widget_list_click(cr, win_h_dip, y, x, cards_len, st.widget_page) {
+                                    WidgetListClick::ToggleGlobal => {
+                                        st.config.desktop_widgets.enabled = !st.config.desktop_widgets.enabled;
+                                        changed = true;
+                                    }
+                                    WidgetListClick::AddTextCard => {
+                                        if cards_len < MAX_DESKTOP_WIDGETS {
+                                            pending_launch = Some(WidgetLaunch::NewText);
+                                        }
+                                    }
+                                    WidgetListClick::ToggleFixedVisible => {
+                                        st.config.desktop_widgets.network_card.visible =
+                                            !st.config.desktop_widgets.network_card.visible;
+                                        changed = true;
+                                    }
+                                    WidgetListClick::OpenFixedDetail => {
+                                        pending_launch = Some(WidgetLaunch::EditNetwork);
+                                    }
+                                    WidgetListClick::ToggleCardVisible(idx) => {
+                                        if let Some(w) = st.config.desktop_widgets.widgets.get_mut(idx) {
+                                            w.visible = !w.visible;
+                                            changed = true;
+                                        }
+                                    }
+                                    WidgetListClick::OpenCardDetail(idx) => {
+                                        pending_launch = Some(WidgetLaunch::EditCard(idx));
+                                    }
+                                    WidgetListClick::DeleteCard(idx) => {
                                         st.config.desktop_widgets.widgets.remove(idx);
-                                        let new_len = st.config.desktop_widgets.widgets.len();
-                                        let new_pages = new_len.div_ceil(rows_per_page).max(1);
+                                        let new_pages = st.config.desktop_widgets.widgets.len().div_ceil(rpp).max(1);
                                         st.widget_page = st.widget_page.min(new_pages - 1);
                                         changed = true;
-                                    } else if x >= SIDEBAR_W + 24.0 && x < edit_left + WIDGET_BTN_W {
-                                        pending_editor = Some(Some((
-                                            idx,
-                                            st.config.desktop_widgets.widgets[idx].clone(),
-                                        )));
                                     }
-                                }
-                            } else if y >= win_h - 32.0 && y <= win_h - 4.0 {
-                                let len = st.config.desktop_widgets.widgets.len();
-                                let pages = len.div_ceil(rows_per_page).max(1);
-                                if pages > 1 && x >= cr - 210.0 && x <= cr {
-                                    st.widget_page = (st.widget_page + 1) % pages;
-                                    let _ = InvalidateRect(hwnd, None, false);
+                                    WidgetListClick::NextPage => {
+                                        let pages = cards_len.div_ceil(rpp).max(1);
+                                        st.widget_page = (st.widget_page + 1) % pages;
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    WidgetListClick::None => {}
                                 }
                             }
                         }
@@ -1591,64 +1706,48 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
             });
-            if let Some(target) = pending_editor {
-                match target {
-                    Some((idx, cfg)) => open_widget_editor(hwnd, Some(idx), cfg),
-                    None => {
-                        let count = SETTINGS_WIN.with(|slot| {
-                            slot.borrow()
-                                .as_ref()
-                                .map(|st| st.config.desktop_widgets.widgets.len())
-                                .unwrap_or(0)
-                        });
-                        if count < MAX_DESKTOP_WIDGETS {
-                            open_widget_editor(hwnd, None, DesktopWidgetConfig::default());
-                        }
-                    }
-                }
+            if pending_close_detail {
+                widget_detail_view::close(hwnd);
+            }
+            if let Some(launch) = pending_launch {
+                apply_widget_launch(hwnd, launch);
             }
             LRESULT(0)
         }
-        WM_WIDGET_EDITOR_DONE => {
-            if let Some((index, mut cfg)) = take_widget_editor_result() {
-                SETTINGS_WIN.with(|slot| {
-                    if let Some(st) = slot.borrow_mut().as_mut() {
-                        let win_h = st
-                            .d2d
-                            .as_ref()
-                            .map(|d| d.rt.GetSize().height)
-                            .unwrap_or(CLIENT_H_DIP as f32);
-                        let rows_per_page = widget_rows_per_page(win_h);
-                        let n = st.config.desktop_widgets.widgets.len();
-                        match index {
-                            Some(i) if i < n => {
-                                st.config.desktop_widgets.widgets[i] = cfg;
-                            }
-                            _ => {
-                                if n < MAX_DESKTOP_WIDGETS {
-                                    let (dx, dy) = default_new_widget_position(n);
-                                    cfg.x = dx;
-                                    cfg.y = dy;
-                                    st.config.desktop_widgets.widgets.push(cfg);
-                                    st.config.desktop_widgets.enabled = true;
-                                    let pages = st
-                                        .config
-                                        .desktop_widgets
-                                        .widgets
-                                        .len()
-                                        .div_ceil(rows_per_page)
-                                        .max(1);
-                                    st.widget_page = pages - 1;
+        WM_WIDGET_DETAIL_ACTION => {
+            if wparam.0 == 1 {
+                if let Some((target, cfg)) = widget_detail_view::take_save_request() {
+                    SETTINGS_WIN.with(|slot| {
+                        if let Some(st) = slot.borrow_mut().as_mut() {
+                            let win_h = st.d2d.as_ref().map(|d| unsafe { d.rt.GetSize().height }).unwrap_or(CLIENT_H_DIP as f32);
+                            match target {
+                                widget_detail_view::DetailTarget::FixedNetwork => {
+                                    st.config.desktop_widgets.network_card = cfg;
+                                }
+                                widget_detail_view::DetailTarget::UserCard(i) => {
+                                    let n = st.config.desktop_widgets.widgets.len();
+                                    if i < n {
+                                        st.config.desktop_widgets.widgets[i] = cfg;
+                                        st.widget_page = i / card_rows_per_page(win_h);
+                                    }
+                                }
+                                widget_detail_view::DetailTarget::NewText => {
+                                    let n = st.config.desktop_widgets.widgets.len();
+                                    if n < MAX_DESKTOP_WIDGETS {
+                                        st.config.desktop_widgets.widgets.push(cfg);
+                                        st.config.desktop_widgets.enabled = true;
+                                        let pages = st.config.desktop_widgets.widgets.len().div_ceil(card_rows_per_page(win_h)).max(1);
+                                        st.widget_page = pages - 1;
+                                    }
                                 }
                             }
+                            push_config_update(st);
                         }
-                        push_config_update(st);
-                        unsafe {
-                            let _ = InvalidateRect(st.hwnd, None, false);
-                        }
-                    }
-                });
+                    });
+                }
             }
+            widget_detail_view::close(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_PAINT => {
@@ -1663,10 +1762,12 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            widget_detail_view::close(hwnd);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
+            widget_detail_view::close(hwnd);
             SETTINGS_WIN.with(|slot| {
                 if let Some(mut st) = slot.borrow_mut().take() {
                     set_hotkey_recording(&mut st, None);
@@ -2310,135 +2411,65 @@ fn paint_settings(st: &SettingsState) {
                 );
             }
             SettingsTab::DesktopWidgets => {
-                let widgets = &st.config.desktop_widgets.widgets;
-                let rows_per_page = widget_rows_per_page(win_h);
-                draw_switch_row(
-                    rt, d2d, cx, cr, 62.0,
-                    "启用桌面页签",
-                    "在桌面显示自定义文本卡片；每张可独立配置位置、颜色、透明度与层级",
-                    st.config.desktop_widgets.enabled,
-                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
-                );
-                draw_value_row(
-                    rt, d2d, cx, cr, 118.0,
-                    "新增自定义文本页签",
-                    "创建一张新的文本卡片并打开编辑窗口",
-                    "＋ 添加",
-                    &b_ink1, &b_ink3, &b_hair, &b_accent,
-                );
-                draw_str(
-                    rt,
-                    &d2d.font_small,
-                    &format!("已添加的页签（{} / {}）", widgets.len(), MAX_DESKTOP_WIDGETS),
-                    D2D_RECT_F { left: cx, top: 180.0, right: cr, bottom: 200.0 },
-                    &b_ink3,
-                );
-                if widgets.is_empty() {
-                    draw_str(
-                        rt,
-                        &d2d.font_small,
-                        "还没有页签。点击上方「＋ 添加」创建第一张自定义文本卡片。",
-                        D2D_RECT_F { left: cx, top: 220.0, right: cr, bottom: 244.0 },
-                        &b_ink3,
-                    );
+                if widget_detail_view::is_open() {
+                    // Embedded detail child HWND paints this content area.
                 } else {
-                    let pages = widgets.len().div_ceil(rows_per_page).max(1);
-                    let page = st.widget_page.min(pages - 1);
-                    let b_row = mk_brush(
-                        rt,
-                        if resolve_dark(&st.config) {
-                            [1.0, 1.0, 1.0, 0.055]
-                        } else {
-                            [0.0, 0.0, 0.0, 0.045]
-                        },
+                    draw_switch_row(
+                        rt, d2d, cx, cr, 62.0,
+                        "启用桌面卡",
+                        "控制所有桌面卡显示；每张卡还可通过右侧小开关单独控制显隐",
+                        st.config.desktop_widgets.enabled,
+                        &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                     );
-                    let b_danger = mk_brush(rt, pal.status_danger);
-                    for i in 0..rows_per_page {
-                        let idx = page * rows_per_page + i;
-                        let Some(w) = widgets.get(idx) else {
-                            break;
-                        };
-                        let y = WIDGET_LIST_Y + i as f32 * WIDGET_ROW_H;
-                        let row_rect = D2D_RECT_F { left: cx, top: y, right: cr, bottom: y + 42.0 };
-                        if let Some(ref b) = b_row {
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: row_rect,
-                                    radiusX: UiRadius::ITEM,
-                                    radiusY: UiRadius::ITEM,
-                                },
-                                b,
-                            );
-                        }
-                        let del_left = cr - WIDGET_BTN_W;
-                        let edit_left = del_left - WIDGET_BTN_GAP - WIDGET_BTN_W;
-                        let title_text = if w.title.trim().is_empty() {
-                            "（无标题）".to_string()
-                        } else {
-                            w.title.trim().to_string()
-                        };
-                        draw_str(
-                            rt,
-                            &d2d.font_bold,
-                            &format!("#{}  {}", idx + 1, title_text),
-                            D2D_RECT_F { left: cx + 12.0, top: y + 5.0, right: edit_left - 8.0, bottom: y + 25.0 },
-                            &b_ink1,
-                        );
-                        let flat_body: String = w
-                            .body
-                            .chars()
-                            .map(|ch| if ch == '\n' || ch == '\r' || ch == '\t' { ' ' } else { ch })
-                            .collect::<String>()
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let preview: String = flat_body.chars().take(20).collect();
-                        let suffix = if flat_body.chars().count() > 20 { "…" } else { "" };
-                        let meta = format!(
-                            "{}{} · {}×{} · {} · {}",
-                            preview,
-                            suffix,
-                            w.width,
-                            w.height,
-                            if w.layer == WidgetLayer::TopMost { "置顶" } else { "桌面层" },
-                            if w.click_through { "穿透" } else { "可交互" }
-                        );
-                        draw_str(
-                            rt,
-                            &d2d.font_small,
-                            &meta,
-                            D2D_RECT_F { left: cx + 12.0, top: y + 24.0, right: edit_left - 8.0, bottom: y + 40.0 },
-                            &b_ink3,
-                        );
-                        let edit_rect = D2D_RECT_F { left: edit_left, top: y + 8.0, right: edit_left + WIDGET_BTN_W, bottom: y + 34.0 };
-                        let del_rect = D2D_RECT_F { left: del_left, top: y + 8.0, right: cr, bottom: y + 34.0 };
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: edit_rect,
-                                radiusX: UiRadius::CONTROL,
-                                radiusY: UiRadius::CONTROL,
-                            },
-                            &b_sel,
-                        );
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: del_rect,
-                                radiusX: UiRadius::CONTROL,
-                                radiusY: UiRadius::CONTROL,
-                            },
-                            &b_sel,
-                        );
-                        draw_str(rt, &d2d.font_seg_center, "编辑", edit_rect, &b_ink1);
-                        draw_str(rt, &d2d.font_seg_center, "删除", del_rect, b_danger.as_ref().unwrap_or(&b_ink2));
+                    // Row 1: add text card button
+                    draw_str(rt, &d2d.font_bold, "新增文字卡", D2D_RECT_F { left: cx, top: 124.0, right: cr - 176.0, bottom: 144.0 }, &b_ink1);
+                    draw_str(rt, &d2d.font_small, "文字卡支持添加彩色元素贴纸并自由摆放", D2D_RECT_F { left: cx, top: 146.0, right: cr - 176.0, bottom: 166.0 }, &b_ink3);
+                    let q_left = cr - 168.0;
+                    let q_rect = D2D_RECT_F { left: q_left, top: 129.0, right: cr, bottom: 163.0 };
+                    if let Some(b_q) = mk_brush(rt, pal.accent) {
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q_rect, radiusX: 8.0, radiusY: 8.0 }, &b_q);
                     }
-                    if pages > 1 {
-                        draw_str(
-                            rt,
-                            &d2d.font_small,
-                            &format!("第 {}/{} 页 · 点击翻页", page + 1, pages),
-                            D2D_RECT_F { left: cr - 210.0, top: win_h - 28.0, right: cr, bottom: win_h - 8.0 },
-                            &b_ink3,
-                        );
+                    draw_str(rt, &d2d.font_seg_center, "＋ 新增文字卡", q_rect, &b_white);
+
+                    let dw = &st.config.desktop_widgets;
+                    // Fixed built-in network card section
+                    draw_str(rt, &d2d.font_small, "固定卡片（内置网络卡，不可删除）", D2D_RECT_F { left: cx, top: 178.0, right: cr, bottom: 196.0 }, &b_ink3);
+                    let z = widget_row_zones(cr);
+                    draw_card_row_chrome(rt, cx, FIXED_ROW_Y, cr, z, true, dw.network_card.visible, &pal, &b_sel);
+                    draw_str(rt, &d2d.font_seg_center, "固定", D2D_RECT_F { left: cx + 8.0, top: FIXED_ROW_Y + 7.0, right: cx + 52.0, bottom: FIXED_ROW_Y + 25.0 }, &b_accent);
+                    let fixed_title = if dw.network_card.title.trim().is_empty() { "网络卡".to_string() } else { format!("网络卡 · {}", dw.network_card.title.trim()) };
+                    draw_str(rt, &d2d.font_bold, &fixed_title, D2D_RECT_F { left: cx + 62.0, top: FIXED_ROW_Y + 3.0, right: z.vis_l - 8.0, bottom: FIXED_ROW_Y + 21.0 }, if dw.network_card.visible { &b_ink1 } else { &b_ink3 });
+                    let fmeta = widget_list_meta(&dw.network_card);
+                    draw_str(rt, &d2d.font_small, &fmeta, D2D_RECT_F { left: cx + 12.0, top: FIXED_ROW_Y + 21.0, right: z.vis_l - 8.0, bottom: FIXED_ROW_Y + 37.0 }, &b_ink3);
+                    draw_mini_switch(rt, z, FIXED_ROW_Y, dw.network_card.visible, &pal, &b_sel);
+                    draw_row_buttons(rt, d2d, z, FIXED_ROW_Y, true, false, &b_sel, &b_ink1, &b_ink2, &pal);
+
+                    // User text cards section
+                    let cards = &dw.widgets;
+                    let shown_cnt = cards.iter().filter(|w| w.visible).count() + if dw.network_card.visible { 1 } else { 0 };
+                    draw_str(rt, &d2d.font_small, &format!("我的文字卡（{} 张） · 当前共 {} 张卡显示中", cards.len(), shown_cnt), D2D_RECT_F { left: cx, top: 252.0, right: cr, bottom: 270.0 }, &b_ink3);
+                    if cards.is_empty() {
+                        draw_str(rt, &d2d.font_small, "还没有文字卡。点击上方「＋ 新增文字卡」创建一张，可添加彩色元素贴纸。", D2D_RECT_F { left: cx, top: 286.0, right: cr, bottom: 310.0 }, &b_ink3);
+                    } else {
+                        let rpp = card_rows_per_page(win_h);
+                        let pages = cards.len().div_ceil(rpp).max(1);
+                        let page = st.widget_page.min(pages - 1);
+                        for i in 0..rpp {
+                            let idx = page * rpp + i;
+                            let Some(w) = cards.get(idx) else { break };
+                            let y = CUSTOM_LIST_Y + i as f32 * CUSTOM_ROW_H;
+                            draw_card_row_chrome(rt, cx, y, cr, z, false, w.visible, &pal, &b_sel);
+                            let title = if w.title.trim().is_empty() { "（无标题）".to_string() } else { w.title.trim().to_string() };
+                            let short_title: String = title.chars().take(14).collect();
+                            draw_str(rt, &d2d.font_bold, &format!("#{} {}", idx + 1, short_title), D2D_RECT_F { left: cx + 12.0, top: y + 3.0, right: z.vis_l - 8.0, bottom: y + 21.0 }, if w.visible { &b_ink1 } else { &b_ink3 });
+                            let meta = widget_list_meta(w);
+                            draw_str(rt, &d2d.font_small, &meta, D2D_RECT_F { left: cx + 12.0, top: y + 21.0, right: z.vis_l - 8.0, bottom: y + 37.0 }, &b_ink3);
+                            draw_mini_switch(rt, z, y, w.visible, &pal, &b_sel);
+                            draw_row_buttons(rt, d2d, z, y, true, true, &b_sel, &b_ink1, &b_ink2, &pal);
+                        }
+                        if pages > 1 {
+                            draw_str(rt, &d2d.font_small, &format!("第 {}/{} 页 · 点击翻页", page + 1, pages), D2D_RECT_F { left: cr - 210.0, top: win_h - 30.0, right: cr, bottom: win_h - 10.0 }, &b_ink3);
+                        }
                     }
                 }
             }
@@ -3741,6 +3772,87 @@ unsafe fn draw_str(
     });
 }
 
+unsafe fn draw_card_row_chrome(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    y: f32,
+    cr: f32,
+    _z: WidgetRowZones,
+    _is_fixed: bool,
+    _visible: bool,
+    _pal: &ThemePalette,
+    b_sel: &ID2D1SolidColorBrush,
+) {
+    let row_rect = D2D_RECT_F { left: cx, top: y + 1.0, right: cr, bottom: y + 39.0 };
+    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_rect, radiusX: 8.0, radiusY: 8.0 }, b_sel);
+}
+
+unsafe fn draw_mini_switch(
+    rt: &ID2D1HwndRenderTarget,
+    z: WidgetRowZones,
+    y: f32,
+    visible: bool,
+    pal: &ThemePalette,
+    _b_sel: &ID2D1SolidColorBrush,
+) {
+    let sx = z.vis_l + (WIDGET_VIS_ZONE_W - 36.0) * 0.5;
+    let sy = y + 10.0;
+    if let Some(b_sw) = mk_brush(rt, if visible { pal.accent } else { pal.row_selected }) {
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: sx, top: sy, right: sx + 36.0, bottom: sy + 20.0 }, radiusX: 10.0, radiusY: 10.0 }, &b_sw);
+    }
+    if let Some(b_k) = mk_brush(rt, [1.0, 1.0, 1.0, 1.0]) {
+        let kx = if visible { sx + 25.0 } else { sx + 11.0 };
+        rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: sy + 10.0 }, radiusX: 7.0, radiusY: 7.0 }, &b_k);
+    }
+}
+
+unsafe fn draw_row_buttons(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    z: WidgetRowZones,
+    y: f32,
+    show_edit: bool,
+    show_del: bool,
+    b_sel: &ID2D1SolidColorBrush,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_ink2: &ID2D1SolidColorBrush,
+    pal: &ThemePalette,
+) {
+    if show_edit {
+        let edit_rect = D2D_RECT_F { left: z.edit_l, top: y + 7.0, right: z.edit_l + WIDGET_BTN_W, bottom: y + 32.0 };
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: edit_rect, radiusX: 6.0, radiusY: 6.0 }, b_sel);
+        draw_str(rt, &d2d.font_seg_center, "编辑", edit_rect, b_ink1);
+    }
+    if show_del {
+        let del_rect = D2D_RECT_F { left: z.del_l, top: y + 7.0, right: z.right, bottom: y + 32.0 };
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: del_rect, radiusX: 6.0, radiusY: 6.0 }, b_sel);
+        if let Some(bd) = mk_brush(rt, pal.status_danger) {
+            draw_str(rt, &d2d.font_seg_center, "删除", del_rect, &bd);
+        }
+    } else {
+        draw_str(rt, &d2d.font_seg_center, "内置", D2D_RECT_F { left: z.del_l, top: y + 7.0, right: z.right, bottom: y + 32.0 }, b_ink2);
+    }
+}
+
+fn widget_list_meta(w: &DesktopWidgetConfig) -> String {
+    let layer = if w.layer == WidgetLayer::TopMost { "置顶" } else { "桌面层" };
+    let through = if w.click_through { " · 穿透" } else { "" };
+    match w.kind {
+        WidgetKind::Text => {
+            let n = w.body.chars().count();
+            let el = if w.elements.is_empty() { String::new() } else { format!(" · {}个贴纸", w.elements.len()) };
+            format!("正文 {n} 字{el} · {layer}{through}")
+        }
+        WidgetKind::Network => {
+            let mut parts: Vec<String> = Vec::new();
+            if w.has_speed_metrics() { parts.push("实时网速".into()); }
+            if w.show_chart { parts.push(format!("曲线 {}", crate::platform_win::widget_card_view::chart_window_label(w.chart_window_secs))); }
+            if w.show_traffic { parts.push(format!("流量 {}", crate::platform_win::widget_card_view::traffic_mode_badge(w))); }
+            format!("{} · {layer}{through}", parts.join(" + "))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3811,9 +3923,40 @@ mod tests {
     }
 
     #[test]
-    fn widget_rows_per_page_scales_with_window_height() {
-        assert_eq!(widget_rows_per_page(MIN_CLIENT_H_DIP as f32), 4);
-        assert!(widget_rows_per_page(760.0) > widget_rows_per_page(520.0));
-        assert!(widget_rows_per_page(1400.0) <= 12);
+    fn card_rows_per_page_scales_with_window_height() {
+        assert!(card_rows_per_page(600.0) >= 5);
+        assert!(card_rows_per_page(900.0) > card_rows_per_page(520.0));
+        assert!(card_rows_per_page(1400.0) <= 12);
+    }
+
+    #[test]
+    fn fixed_card_row_has_no_delete_action_and_switches_work() {
+        let cr = CLIENT_W_DIP as f32 - 28.0;
+        let fy = FIXED_ROW_Y + 20.0;
+        let z = widget_row_zones(cr);
+        assert_eq!(classify_widget_list_click(cr, 600.0, fy, (z.vis_l + z.edit_l) * 0.5, 3, 0), WidgetListClick::ToggleFixedVisible);
+        assert_eq!(classify_widget_list_click(cr, 600.0, fy, (z.edit_l + z.del_l) * 0.5, 3, 0), WidgetListClick::OpenFixedDetail);
+        assert_eq!(classify_widget_list_click(cr, 600.0, fy, (z.del_l + z.right) * 0.5, 3, 0), WidgetListClick::None);
+    }
+
+    #[test]
+    fn text_card_rows_and_add_button_dispatch_correctly() {
+        let cr = CLIENT_W_DIP as f32 - 28.0;
+        let z = widget_row_zones(cr);
+        let cy = CUSTOM_LIST_Y + 20.0;
+        assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.del_l + z.right) * 0.5, 3, 0), WidgetListClick::DeleteCard(0));
+        assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.edit_l + z.del_l) * 0.5, 3, 0), WidgetListClick::OpenCardDetail(0));
+        assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.vis_l + z.edit_l) * 0.5, 3, 0), WidgetListClick::ToggleCardVisible(0));
+        assert_eq!(classify_widget_list_click(cr, 600.0, 145.0, cr - 30.0, 0, 0), WidgetListClick::AddTextCard);
+        assert_eq!(classify_widget_list_click(cr, 600.0, 90.0, 300.0, 0, 0), WidgetListClick::ToggleGlobal);
+    }
+
+    #[test]
+    fn widget_list_meta_summarizes_cards() {
+        let net = DesktopWidgetConfig::for_kind(WidgetKind::Network, 0);
+        assert!(widget_list_meta(&net).contains("实时网速"));
+        let mut text = DesktopWidgetConfig::for_kind(WidgetKind::Text, 0);
+        text.elements.push(Default::default());
+        assert!(widget_list_meta(&text).contains("贴纸"));
     }
 }
