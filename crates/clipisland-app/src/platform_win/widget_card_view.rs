@@ -5,7 +5,7 @@
 //! guaranteeing pixel-consistent WYSIWYG. Typography uses `ThemePalette` / `TypographyContext`.
 
 use crate::platform_win::element_art::draw_element_art;
-use crate::platform_win::net_monitor;
+use crate::platform_win::{net_monitor, sys_monitor, weather_monitor};
 use crate::platform_win::typography::TypographyContext;
 use clipisland_core::widgets::{
     format_data_size, format_speed_rate, hex_to_rgba, network_content_top, network_section_weights,
@@ -13,13 +13,15 @@ use clipisland_core::widgets::{
     NET_SECTION_INFO, NET_SECTION_LATENCY, NET_SECTION_LOSS, NET_SECTION_SPEED,
     NET_SECTION_TRAFFIC, NETWORK_BOTTOM_MARGIN, NETWORK_SECTION_GAP,
 };
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ELLIPSE, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_EXTEND_MODE_CLAMP,
-    D2D1_GAMMA_2_2, D2D1_ROUNDED_RECT,
+    ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_DOT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -42,23 +44,38 @@ pub struct CardLiveData {
     pub window_points: Vec<(f64, f32, f32)>,
     /// Adapter identity + latency / packet-loss history for the selected scope.
     pub probe: net_monitor::ProbeLive,
+    /// Live CPU / RAM / disk / uptime telemetry snapshot (for SystemMonitor cards).
+    pub sys: sys_monitor::SystemSnapshot,
+    /// Live weather snapshot (for Weather cards).
+    pub weather: weather_monitor::WeatherSnapshot,
 }
 
-/// Builds live data for a card from the shared network sample cache.
+/// Builds live data for a card from the shared network/system/weather caches.
 pub fn live_data_for(cfg: &DesktopWidgetConfig) -> CardLiveData {
-    if !cfg.kind.is_network() {
-        return CardLiveData::default();
-    }
-    let st = net_monitor::scope_stats(cfg.net_if_index);
-    CardLiveData {
-        down_bps: st.rx_bps,
-        up_bps: st.tx_bps,
-        traffic_rx: st.traffic_rx,
-        traffic_tx: st.traffic_tx,
-        has_sample: st.has_sample,
-        sampled_at_ms: st.sampled_at_ms,
-        window_points: net_monitor::sparkline_window(cfg.net_if_index, cfg.chart_window_secs),
-        probe: net_monitor::probe_live(cfg.net_if_index, cfg.chart_window_secs),
+    match cfg.kind {
+        WidgetKind::Network => {
+            let st = net_monitor::scope_stats(cfg.net_if_index);
+            CardLiveData {
+                down_bps: st.rx_bps,
+                up_bps: st.tx_bps,
+                traffic_rx: st.traffic_rx,
+                traffic_tx: st.traffic_tx,
+                has_sample: st.has_sample,
+                sampled_at_ms: st.sampled_at_ms,
+                window_points: net_monitor::sparkline_window(cfg.net_if_index, cfg.chart_window_secs),
+                probe: net_monitor::probe_live(cfg.net_if_index, cfg.chart_window_secs),
+                ..Default::default()
+            }
+        }
+        WidgetKind::SystemMonitor => CardLiveData {
+            sys: sys_monitor::snapshot(),
+            ..Default::default()
+        },
+        WidgetKind::Weather => CardLiveData {
+            weather: weather_monitor::snapshot(&cfg.weather_city, HWND::default()),
+            ..Default::default()
+        },
+        WidgetKind::Text | WidgetKind::StickyNote => CardLiveData::default(),
     }
 }
 
@@ -180,27 +197,72 @@ pub fn compute_layout(cfg: &DesktopWidgetConfig) -> CardLayoutPlan {
     }
 }
 
-/// Pure Catmull-Rom curve resampling: passes through every input point and never produces NaN.
+/// Monotone Cubic Hermite Spline (Fritsch-Carlson PCHIP): passes through every input anchor
+/// point, stays strictly bounded between adjacent samples (zero overshoot / flat-clip ringing),
+/// and never produces NaN.
 pub fn catmull_rom_smooth(points: &[(f32, f32)], subdivisions: usize) -> Vec<(f32, f32)> {
-    if points.len() < 2 {
+    let n = points.len();
+    if n < 2 {
         return points.to_vec();
     }
     let sub = subdivisions.max(1);
-    let n = points.len();
-    let mut out = Vec::with_capacity(n * sub + 1);
+    let mut dx = vec![0.0f32; n - 1];
+    let mut slope = vec![0.0f32; n - 1];
+    for i in 0..(n - 1) {
+        let h = (points[i + 1].0 - points[i].0).max(1e-4);
+        dx[i] = h;
+        slope[i] = (points[i + 1].1 - points[i].1) / h;
+    }
+
+    let mut tangents = vec![0.0f32; n];
+    tangents[0] = slope[0];
+    tangents[n - 1] = slope[n - 2];
+    for i in 1..(n - 1) {
+        if slope[i - 1] * slope[i] <= 0.0 {
+            // Local extremum: zero slope guarantees zero overshoot!
+            tangents[i] = 0.0;
+        } else {
+            let w1 = 2.0 * dx[i] + dx[i - 1];
+            let w2 = dx[i] + 2.0 * dx[i - 1];
+            tangents[i] = (w1 + w2) / (w1 / slope[i - 1] + w2 / slope[i]);
+        }
+    }
+    // Fritsch-Carlson monotonicity clamp on tangent magnitudes
+    for i in 0..(n - 1) {
+        if slope[i].abs() < 1e-6 {
+            tangents[i] = 0.0;
+            tangents[i + 1] = 0.0;
+        } else {
+            let alpha = tangents[i] / slope[i];
+            let beta = tangents[i + 1] / slope[i];
+            let mag = alpha * alpha + beta * beta;
+            if mag > 9.0 {
+                let tau = 3.0 / mag.sqrt();
+                tangents[i] = tau * alpha * slope[i];
+                tangents[i + 1] = tau * beta * slope[i];
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity((n - 1) * sub + 1);
     out.push(points[0]);
     for i in 0..(n - 1) {
-        let p0 = if i == 0 { points[0] } else { points[i - 1] };
-        let p1 = points[i];
-        let p2 = points[i + 1];
-        let p3 = if i + 2 < n { points[i + 2] } else { points[i + 1] };
+        let (x0, y0) = points[i];
+        let (x1, y1) = points[i + 1];
+        let h = x1 - x0;
+        let m0 = tangents[i];
+        let m1 = tangents[i + 1];
         for s in 1..=sub {
             let t = s as f32 / sub as f32;
             let t2 = t * t;
             let t3 = t2 * t;
-            let x = 0.5 * ((2.0 * p1.0) + (-p0.0 + p2.0) * t + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2 + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
-            let yv = 0.5 * ((2.0 * p1.1) + (-p0.1 + p2.1) * t + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2 + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
-            out.push((x, yv));
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            let h10 = t3 - 2.0 * t2 + t;
+            let h01 = -2.0 * t3 + 3.0 * t2;
+            let h11 = t3 - t2;
+            let x = x0 + h * t;
+            let y = h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1;
+            out.push((x, if y.is_finite() { y } else { y0 }));
         }
     }
     out
@@ -344,14 +406,51 @@ unsafe fn draw_curve_stroke(
     sink.AddLines(&poly);
     sink.EndFigure(D2D1_FIGURE_END_OPEN);
     if sink.Close().is_ok() {
+        let round_stroke = factory
+            .CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )
+            .ok();
         if let Some(b_line) = mk_brush(rt, color) {
-            let _ = rt.DrawGeometry(&line_geom, &b_line, width, None);
+            let _ = rt.DrawGeometry(&line_geom, &b_line, width, round_stroke.as_ref());
         }
     }
 }
 
+fn nice_speed_ceiling(raw_peak: f64) -> f64 {
+    let min_floor = 64.0 * 1024.0;
+    let v = (raw_peak * 1.18).max(min_floor);
+    let steps = [
+        64.0 * 1024.0,
+        128.0 * 1024.0,
+        256.0 * 1024.0,
+        512.0 * 1024.0,
+        1024.0 * 1024.0,
+        2.0 * 1024.0 * 1024.0,
+        5.0 * 1024.0 * 1024.0,
+        10.0 * 1024.0 * 1024.0,
+        20.0 * 1024.0 * 1024.0,
+        50.0 * 1024.0 * 1024.0,
+        100.0 * 1024.0 * 1024.0,
+        250.0 * 1024.0 * 1024.0,
+    ];
+    for s in steps {
+        if v <= s {
+            return s;
+        }
+    }
+    v
+}
+
 /// Draws the speed history chart: coloured peak header (also a legend), download + upload
-/// smooth curves in clearly distinct colours, gradient fills, glowing endpoints and time axis.
+/// overshoot-free monotone smooth curves, perceptual vertical scaling, subtle dashed reference
+/// lines, soft vertical gradient fill, refined endpoint dots, and clean time axis.
 unsafe fn draw_curve_panel(
     rt: &ID2D1RenderTarget,
     typo: &TypographyContext,
@@ -373,7 +472,7 @@ unsafe fn draw_curve_panel(
     let max_down = pts_raw.iter().map(|(_, d, _)| (*d as f64).max(0.0)).fold(0.0f64, f64::max);
     let max_up = pts_raw.iter().map(|(_, _, u)| (*u as f64).max(0.0)).fold(0.0f64, f64::max);
 
-    // Peak header row: colour-coded per direction, doubles as the curve legend.
+    // Peak header row with crisp color legend dots
     let header_fs = 10.0f32;
     if let Ok(hf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, header_fs) {
         let _ = hf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -382,7 +481,8 @@ unsafe fn draw_curve_panel(
         let peak_down = if pts_raw.is_empty() { "—".to_string() } else { format_speed_rate(max_down, cfg.speed_unit) };
         let peak_up = if pts_raw.is_empty() { "—".to_string() } else { format_speed_rate(max_up, cfg.speed_unit) };
         if let Some(b_d) = mk_brush(rt, accent) {
-            draw_text(rt, &hf, &format!("↓ 峰值 {peak_down}"), rect(l, t, mid - 4.0, t + header_fs * 1.6), &b_d, 0);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(l + 3.0, t + 6.5), radiusX: 2.5, radiusY: 2.5 }, &b_d);
+            draw_text(rt, &hf, &format!("↓ 峰值 {peak_down}"), rect(l + 9.0, t, mid - 4.0, t + header_fs * 1.6), &b_d, 0);
         }
         if let Some(b_u) = mk_brush(rt, up_col) {
             draw_text(rt, &hf, &format!("↑ 峰值 {peak_up}"), rect(mid + 4.0, t, r, t + header_fs * 1.6), &b_u, 1);
@@ -390,44 +490,62 @@ unsafe fn draw_curve_panel(
     }
 
     let panel_t = t + CURVE_PEAK_ROW_H;
-    let panel_b = (b - 6.0).max(panel_t + 24.0);
-    let axis_h = CURVE_AXIS_H.min((panel_b - panel_t) * 0.34).max(11.0);
-    let plot_t = panel_t + 6.0;
-    // Reserve the time-axis row fully inside the panel background below the plot.
-    let plot_b = (panel_b - axis_h - 1.0).max(plot_t + 6.0);
-    let plot_l = l + 5.0;
-    let plot_r = r - 5.0;
+    let panel_b = (b - 2.0).max(panel_t + 26.0);
+    let axis_h = CURVE_AXIS_H.min((panel_b - panel_t) * 0.30).max(11.0);
+    let plot_t = panel_t + 7.0;
+    let plot_b = (panel_b - axis_h - 1.0).max(plot_t + 8.0);
+    let plot_l = l + 6.0;
+    let plot_r = r - 6.0;
     let plot_w = (plot_r - plot_l).max(8.0);
-    let plot_h = (plot_b - plot_t).max(6.0);
+    let plot_h = (plot_b - plot_t).max(8.0);
 
-    if let Some(b_bg) = mk_brush(rt, [1.0, 1.0, 1.0, 0.045 * opacity]) {
-        fill_rr(rt, rect(l, panel_t, r, panel_b), 6.0, &b_bg);
+    if let Some(b_bg) = mk_brush(rt, [1.0, 1.0, 1.0, 0.042 * opacity]) {
+        fill_rr(rt, rect(l, panel_t, r, panel_b), 7.0, &b_bg);
     }
-    if let Some(b_grid) = mk_brush(rt, [1.0, 1.0, 1.0, 0.065 * opacity]) {
-        for frac in [0.25f32, 0.5, 0.75] {
-            let gx = plot_l + plot_w * frac;
-            rt.DrawLine(pt(gx, plot_t + 2.0), pt(gx, plot_b - 2.0), &b_grid, 1.0, None);
+    if let Some(b_bd) = mk_brush(rt, [1.0, 1.0, 1.0, 0.055 * opacity]) {
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT { rect: rect(l, panel_t, r, panel_b), radiusX: 7.0, radiusY: 7.0 },
+            &b_bd,
+            0.8,
+            None,
+        );
+    }
+    if let Ok(factory) = rt.GetFactory() {
+        let dash = factory
+            .CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    dashStyle: D2D1_DASH_STYLE_DOT,
+                    ..Default::default()
+                },
+                None,
+            )
+            .ok();
+        if let Some(b_grid) = mk_brush(rt, [1.0, 1.0, 1.0, 0.09 * opacity]) {
+            for frac in [0.33f32, 0.67] {
+                let gy = plot_t + plot_h * frac;
+                rt.DrawLine(pt(plot_l, gy), pt(plot_r, gy), &b_grid, 0.9, dash.as_ref());
+            }
         }
-        let gy = plot_t + plot_h * 0.5;
-        rt.DrawLine(pt(plot_l, gy), pt(plot_r, gy), &b_grid, 1.0, None);
     }
 
-    let max_v = max_down.max(max_up).max(1024.0) * 1.15;
+    let max_v = nice_speed_ceiling(max_down.max(max_up));
     let win = cfg.chart_window_secs.max(1) as f64;
+    // Perceptual gamma compression (0.76) keeps moderate speeds legible even after big spikes.
+    let map_y = |bps: f32| -> f32 {
+        let norm = ((bps.max(0.0) as f64) / max_v).clamp(0.0, 1.0) as f32;
+        let curved = norm.powf(0.76);
+        plot_b - curved * (plot_h - 2.0) - 1.0
+    };
+
     let mut samples: Vec<(f32, f32, f32)> = Vec::new();
     for &(rel, d, u) in pts_raw {
         let x = plot_l + ((rel / win).clamp(0.0, 1.0) as f32) * plot_w;
-        let yd = plot_b - ((((d.max(0.0) as f64) / max_v).min(1.0)) as f32) * plot_h;
-        let yu = plot_b - ((((u.max(0.0) as f64) / max_v).min(1.0)) as f32) * plot_h;
+        let yd = map_y(d);
+        let yu = map_y(u);
         if let Some(last) = samples.last_mut() {
-            if x - last.0 < 0.9 {
-                // Coalesce dense samples horizontally: keep the highest point for peak fidelity.
-                if yd < last.1 {
-                    last.1 = yd;
-                }
-                if yu < last.2 {
-                    last.2 = yu;
-                }
+            if x - last.0 < 2.2 {
+                last.1 = last.1.min(yd);
+                last.2 = last.2.min(yu);
                 continue;
             }
         }
@@ -436,57 +554,38 @@ unsafe fn draw_curve_panel(
     let down_pts: Vec<(f32, f32)> = samples.iter().map(|&(x, yd, _)| (x, yd)).collect();
     let up_pts: Vec<(f32, f32)> = samples.iter().map(|&(x, _, yu)| (x, yu)).collect();
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let age = (now_ms - live.sampled_at_ms).max(0) as f32;
-    let pulse = 1.0 + 0.55 * (-age / 320.0).exp();
-
     if let Ok(factory) = rt.GetFactory() {
-        if down_pts.len() >= 2 {
-            let smooth_d = catmull_rom_smooth(&down_pts, 5);
-            draw_curve_fill(rt, &factory, &smooth_d, plot_l, plot_t, plot_r, plot_b, accent, 0.32 * opacity);
-        }
         if up_pts.len() >= 2 {
-            let smooth_u = catmull_rom_smooth(&up_pts, 5);
+            let smooth_u = catmull_rom_smooth(&up_pts, 6);
             draw_curve_fill(rt, &factory, &smooth_u, plot_l, plot_t, plot_r, plot_b, up_col, 0.14 * opacity);
+            draw_curve_stroke(rt, &factory, &smooth_u, plot_l, plot_t, plot_r, plot_b, up_col, 1.75);
         }
         if down_pts.len() >= 2 {
-            let smooth_d = catmull_rom_smooth(&down_pts, 5);
-            draw_curve_stroke(rt, &factory, &smooth_d, plot_l, plot_t, plot_r, plot_b, accent, 2.2);
-        }
-        if up_pts.len() >= 2 {
-            let smooth_u = catmull_rom_smooth(&up_pts, 5);
-            draw_curve_stroke(rt, &factory, &smooth_u, plot_l, plot_t, plot_r, plot_b, up_col, 2.2);
+            let smooth_d = catmull_rom_smooth(&down_pts, 6);
+            draw_curve_fill(rt, &factory, &smooth_d, plot_l, plot_t, plot_r, plot_b, accent, 0.28 * opacity);
+            draw_curve_stroke(rt, &factory, &smooth_d, plot_l, plot_t, plot_r, plot_b, accent, 2.1);
         }
     }
-    // Endpoint glow dots: download accent + upload blue, both breathing on fresh samples.
+    // Refined crisp endpoint markers (no oversized blurry halo)
     if let Some(&(gx, gy)) = down_pts.last() {
         let (gx, gy) = (gx.clamp(plot_l + 2.0, plot_r - 2.0), gy.clamp(plot_t + 2.0, plot_b - 2.0));
-        if let Some(b_h1) = mk_brush(rt, [accent[0], accent[1], accent[2], 0.12 * opacity]) {
-            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(gx, gy), radiusX: 10.0 * pulse, radiusY: 10.0 * pulse }, &b_h1);
-        }
-        if let Some(b_h2) = mk_brush(rt, [accent[0], accent[1], accent[2], 0.26 * opacity]) {
-            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(gx, gy), radiusX: 6.0 * pulse.min(1.25), radiusY: 6.0 * pulse.min(1.25) }, &b_h2);
+        if let Some(b_ring) = mk_brush(rt, [accent[0], accent[1], accent[2], 0.24 * opacity]) {
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(gx, gy), radiusX: 5.5, radiusY: 5.5 }, &b_ring);
         }
         if let Some(b_core) = mk_brush(rt, accent) {
-            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(gx, gy), radiusX: 4.2, radiusY: 4.2 }, &b_core);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(gx, gy), radiusX: 3.1, radiusY: 3.1 }, &b_core);
         }
         if let Some(b_hi) = mk_brush(rt, [1.0, 1.0, 1.0, 0.92]) {
-            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(gx - 0.6, gy - 0.6), radiusX: 1.8, radiusY: 1.8 }, &b_hi);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(gx, gy), radiusX: 1.3, radiusY: 1.3 }, &b_hi);
         }
     }
     if let Some(&(ux, uy)) = up_pts.last() {
         let (ux, uy) = (ux.clamp(plot_l + 2.0, plot_r - 2.0), uy.clamp(plot_t + 2.0, plot_b - 2.0));
-        if let Some(b_h) = mk_brush(rt, [up_col[0], up_col[1], up_col[2], 0.20 * opacity]) {
-            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(ux, uy), radiusX: 7.0 * pulse.min(1.3), radiusY: 7.0 * pulse.min(1.3) }, &b_h);
+        if let Some(b_ring) = mk_brush(rt, [up_col[0], up_col[1], up_col[2], 0.20 * opacity]) {
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(ux, uy), radiusX: 4.5, radiusY: 4.5 }, &b_ring);
         }
         if let Some(b_core) = mk_brush(rt, up_col) {
-            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(ux, uy), radiusX: 3.6, radiusY: 3.6 }, &b_core);
-        }
-        if let Some(b_hi) = mk_brush(rt, [1.0, 1.0, 1.0, 0.9]) {
-            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(ux - 0.5, uy - 0.5), radiusX: 1.4, radiusY: 1.4 }, &b_hi);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(ux, uy), radiusX: 2.5, radiusY: 2.5 }, &b_core);
         }
     }
 
@@ -988,45 +1087,92 @@ pub unsafe fn draw_card_ex(
             }
         }
         WidgetKind::Network => {
-            let label_size = 11.5f32;
+            let label_size = 11.0f32;
 
-            if let Some((sl, st, sr, sb)) = plan.speed_rect {
+            if let Some((sl, st_local, sr, sb_local)) = plan.speed_rect {
                 let sl_x = ox + sl;
                 let sr_x = ox + sr;
+                let st = oy + st_local;
+                let sb = oy + sb_local;
                 let both = cfg.show_down_speed && cfg.show_up_speed;
-                let sec_h = (sb - st).max(24.0);
-                let col_w = (sr_x - sl_x) / if both { 2.0 } else { 1.0 };
-                let label_row = (label_size * 1.5).min(sec_h * 0.40);
-                let value_top = st + label_row + 1.0;
-                let avail_h = (sb + 2.0 - value_top).max(12.0);
-                let num_size = (cfg.body_size * 0.82 * (sec_h / 50.0).clamp(0.55, 1.15))
-                    .min(avail_h / 1.14)
-                    .clamp(11.0, 34.0);
-                let unit_size = (num_size * 0.48).clamp(9.0, 14.0);
-                if let Ok(lf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, label_size) {
+                let sec_h = (sb - st).max(26.0);
+                let tile_gap = if both { 8.0 } else { 0.0 };
+                let col_w = ((sr_x - sl_x - tile_gap) / if both { 2.0 } else { 1.0 }).max(48.0);
+                let pad_x = 9.0;
+                let pad_t = (sec_h * 0.10).clamp(3.0, 6.0);
+                let label_row = (label_size * 1.35).min(sec_h * 0.36);
+                let value_top = st + pad_t + label_row;
+                let avail_h = (sb - pad_t - value_top).max(12.0);
+                let num_size = (cfg.body_size * 0.78 * (sec_h / 50.0).clamp(0.55, 1.12))
+                    .min(avail_h / 1.12)
+                    .clamp(12.0, 28.0);
+                let unit_size = (num_size * 0.48).clamp(9.0, 13.0);
+
+                // Subtle frosted sub-tile containers for clean visual separation
+                if let Some(b_tile) = mk_brush(rt, [1.0, 1.0, 1.0, 0.045 * opacity]) {
+                    if cfg.show_down_speed {
+                        fill_rr(rt, rect(sl_x, st, sl_x + col_w, sb), 7.0, &b_tile);
+                    }
+                    if cfg.show_up_speed {
+                        let ux = sl_x + if both { col_w + tile_gap } else { 0.0 };
+                        fill_rr(rt, rect(ux, st, ux + col_w, sb), 7.0, &b_tile);
+                    }
+                }
+                if let Ok(lf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, label_size) {
                     let _ = lf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     let _ = lf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                     if cfg.show_down_speed {
                         if let Some(b_m) = mk_brush(rt, accent) {
-                            draw_text(rt, &lf, "↓ 下载", rect(sl_x, st, sl_x + col_w - 4.0, st + label_row + 1.0), &b_m, 0);
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: pt(sl_x + pad_x + 3.0, st + pad_t + label_row * 0.5),
+                                    radiusX: 2.8,
+                                    radiusY: 2.8,
+                                },
+                                &b_m,
+                            );
+                            draw_text(
+                                rt,
+                                &lf,
+                                "↓ 下载",
+                                rect(sl_x + pad_x + 9.0, st + pad_t, sl_x + col_w - 6.0, st + pad_t + label_row + 2.0),
+                                &b_m,
+                                0,
+                            );
                         }
                     }
                     if cfg.show_up_speed {
-                        let x = sl_x + if cfg.show_down_speed && both { col_w } else { 0.0 };
-                        if let Some(b_m) = mk_brush(rt, upload_curve_color(opacity)) {
-                            draw_text(rt, &lf, "↑ 上传", rect(x, st, x + col_w - 4.0, st + label_row + 1.0), &b_m, 0);
+                        let x = sl_x + if both { col_w + tile_gap } else { 0.0 };
+                        let up_c = upload_curve_color(opacity);
+                        if let Some(b_m) = mk_brush(rt, up_c) {
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: pt(x + pad_x + 3.0, st + pad_t + label_row * 0.5),
+                                    radiusX: 2.8,
+                                    radiusY: 2.8,
+                                },
+                                &b_m,
+                            );
+                            draw_text(
+                                rt,
+                                &lf,
+                                "↑ 上传",
+                                rect(x + pad_x + 9.0, st + pad_t, x + col_w - 6.0, st + pad_t + label_row + 2.0),
+                                &b_m,
+                                0,
+                            );
                         }
                     }
                 }
                 if let (Some(b_num), Some(b_unit)) = (mk_brush(rt, text_col), mk_brush(rt, title_col)) {
                     if cfg.show_down_speed {
                         let (dn, du) = split_number_unit(&format_speed_rate(live.down_bps, cfg.speed_unit));
-                        draw_value_unit(rt, typo, &dn, &du, num_size, unit_size, sl_x, value_top, sb + 2.0, &b_num, &b_unit);
+                        draw_value_unit(rt, typo, &dn, &du, num_size, unit_size, sl_x + pad_x, value_top, sb, &b_num, &b_unit);
                     }
                     if cfg.show_up_speed {
                         let (un, uu) = split_number_unit(&format_speed_rate(live.up_bps, cfg.speed_unit));
-                        let x = sl_x + if cfg.show_down_speed && both { col_w } else { 0.0 };
-                        draw_value_unit(rt, typo, &un, &uu, num_size, unit_size, x, value_top, sb + 2.0, &b_num, &b_unit);
+                        let x = sl_x + if both { col_w + tile_gap } else { 0.0 };
+                        draw_value_unit(rt, typo, &un, &uu, num_size, unit_size, x + pad_x, value_top, sb, &b_num, &b_unit);
                     }
                 }
             }
@@ -1035,37 +1181,35 @@ pub unsafe fn draw_card_ex(
                 draw_curve_panel(rt, typo, cfg, live, ox + tl, oy + tt, ox + tr, oy + tb, accent, text_col, title_col);
             }
 
-            if let Some((fl, ft, fr, fb)) = plan.traffic_rect {
+            if let Some((fl, ft_local, fr, fb_local)) = plan.traffic_rect {
                 let fx = ox + fl;
                 let fxr = ox + fr;
+                let ft = oy + ft_local;
+                let fb = oy + fb_local;
                 let sec_h = (fb - ft).max(34.0);
                 // Hairline divider above traffic section when another section precedes it.
                 if plan.speed_rect.is_some() || plan.chart_rect.is_some() {
                     if let Some(b_hair) = mk_brush(rt, [1.0, 1.0, 1.0, 0.08 * opacity]) {
-                        let hy = oy + ft - 4.0 * (sec_h / 68.0).clamp(0.4, 1.0);
+                        let hy = ft - 4.0 * (sec_h / 68.0).clamp(0.4, 1.0);
                         rt.DrawLine(pt(fx, hy), pt(fxr, hy), &b_hair, 1.0, None);
                     }
                 }
                 let col_w = (fxr - fx) * 0.5;
-                let num_size = (cfg.body_size * 0.68 * (sec_h / 68.0).clamp(0.6, 1.1)).clamp(13.0, 24.0);
+                let num_size = (cfg.body_size * 0.64 * (sec_h / 68.0).clamp(0.6, 1.05)).clamp(13.0, 22.0);
                 let unit_size = (num_size * 0.5).clamp(9.5, 13.0);
-                let lbl_size = 11.0f32;
-                if let (Ok(lf), Some(b_lbl)) = (
-                    typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, lbl_size),
-                    mk_brush(rt, [title_col[0], title_col[1], title_col[2], title_col[3] * 0.85]),
-                ) {
+                let lbl_size = 10.5f32;
+                if let Ok(lf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, lbl_size) {
                     let _ = lf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     let _ = lf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                    let _ = b_lbl;
                     if let Some(b_d) = mk_brush(rt, accent) {
-                        draw_text(rt, &lf, "↓ 下载量", rect(fx, ft, fx + col_w, ft + lbl_size * 1.4), &b_d, 0);
+                        draw_text(rt, &lf, "↓ 下载量", rect(fx, ft, fx + col_w, ft + lbl_size * 1.45), &b_d, 0);
                     }
                     if let Some(b_u) = mk_brush(rt, upload_curve_color(opacity)) {
-                        draw_text(rt, &lf, "↑ 上传量", rect(fx + col_w, ft, fxr, ft + lbl_size * 1.4), &b_u, 0);
+                        draw_text(rt, &lf, "↑ 上传量", rect(fx + col_w, ft, fxr, ft + lbl_size * 1.45), &b_u, 0);
                     }
                 }
                 let vy = ft + lbl_size * 1.45;
-                let val_bottom = vy + num_size * 1.4;
+                let val_bottom = vy + num_size * 1.38;
                 if let (Some(b_n), Some(b_u)) = (mk_brush(rt, text_col), mk_brush(rt, title_col)) {
                     let (rn, ru) = split_number_unit(&format_data_size(live.traffic_rx));
                     let (tn, tu) = split_number_unit(&format_data_size(live.traffic_tx));
@@ -1073,19 +1217,17 @@ pub unsafe fn draw_card_ex(
                     draw_value_unit(rt, typo, &tn, &tu, num_size, unit_size, fx + col_w, vy, val_bottom, &b_n, &b_u);
                 }
 
-                // Bottom sub-row: total sum only. "重新小计" deliberately lives in the settings
-                // detail view, not on the card surface.
                 let total = live.traffic_rx.saturating_add(live.traffic_tx);
                 let total_str = format!("合计 {}", format_data_size(total));
                 let total_fs = 10.5f32;
-                let total_top = (fb - total_fs * 1.6).max(val_bottom + 1.0);
+                let total_top = (fb - total_fs * 1.55).max(val_bottom + 1.0);
                 if let (Ok(pf), Some(b_tot)) = (
                     typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, total_fs),
                     mk_brush(rt, accent),
                 ) {
                     let _ = pf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     let _ = pf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                    draw_text(rt, &pf, &total_str, rect(fx, total_top, fxr, total_top + total_fs * 1.8), &b_tot, 0);
+                    draw_text(rt, &pf, &total_str, rect(fx, total_top, fxr, total_top + total_fs * 1.7), &b_tot, 0);
                 }
             }
 
@@ -1098,6 +1240,502 @@ pub unsafe fn draw_card_ex(
             }
             if let Some((xl, xt, xr, xb)) = plan.loss_rect {
                 draw_loss_panel(rt, typo, cfg, live, ox + xl, oy + xt, ox + xr, oy + xb, accent, text_col, title_col);
+            }
+        }
+        WidgetKind::Weather => {
+            draw_weather_card(rt, typo, cfg, &live.weather, cl, oy + network_content_top(cfg), cr, oy + card_h - 14.0, accent, text_col, title_col, opacity);
+        }
+        WidgetKind::StickyNote => {
+            draw_sticky_note_card(rt, typo, cfg, cl, oy + network_content_top(cfg), cr, oy + card_h - 14.0, accent, text_col, title_col, opacity);
+        }
+        WidgetKind::SystemMonitor => {
+            draw_system_monitor_card(rt, typo, cfg, &live.sys, cl, oy + network_content_top(cfg), cr, oy + card_h - 14.0, accent, text_col, title_col, opacity);
+        }
+    }
+}
+
+/// Computes which checklist line index (0-based) sits under card-local `(lx, ly)` on a Sticky Note.
+pub fn sticky_note_checkbox_hit(cfg: &DesktopWidgetConfig, lx: f32, ly: f32) -> Option<usize> {
+    if !cfg.kind.is_sticky_note() {
+        return None;
+    }
+    let plan = compute_layout(cfg);
+    let cl = plan.content_left;
+    let body_top = network_content_top(cfg);
+    let line_h = (cfg.body_size * 1.55).clamp(18.0, 32.0);
+    if ly < body_top || lx < cl || lx > cl + 26.0 {
+        return None;
+    }
+    let idx = ((ly - body_top) / line_h).floor() as usize;
+    let line = cfg.body.lines().nth(idx)?;
+    let t = line.trim_start();
+    if t.starts_with("- [ ] ") || t.starts_with("- [x] ") || t.starts_with("- [X] ") {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+unsafe fn draw_sticky_note_card(
+    rt: &ID2D1RenderTarget,
+    typo: &TypographyContext,
+    cfg: &DesktopWidgetConfig,
+    l: f32,
+    t: f32,
+    r: f32,
+    b: f32,
+    accent: [f32; 4],
+    text_col: [f32; 4],
+    title_col: [f32; 4],
+    opacity: f32,
+) {
+    let line_h = (cfg.body_size * 1.55).clamp(18.0, 32.0);
+    let fs = cfg.body_size.clamp(12.0, 22.0);
+    let Ok(font) = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, fs) else {
+        return;
+    };
+    let _ = font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    let _ = font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    let done_col = [text_col[0], text_col[1], text_col[2], text_col[3] * 0.45];
+    let rule_col = [title_col[0], title_col[1], title_col[2], 0.14 * opacity];
+    let (Some(b_txt), Some(b_done), Some(b_acc), Some(b_rule)) = (
+        mk_brush(rt, text_col),
+        mk_brush(rt, done_col),
+        mk_brush(rt, accent),
+        mk_brush(rt, rule_col),
+    ) else {
+        return;
+    };
+    let b_white = mk_brush(rt, [1.0, 1.0, 1.0, 0.96 * opacity]);
+
+    let mut y = t;
+    for line in cfg.body.lines() {
+        if y + line_h > b + 2.0 {
+            break;
+        }
+        // Subtle notebook ruled line
+        rt.DrawLine(pt(l, y + line_h - 0.5), pt(r, y + line_h - 0.5), &b_rule, 0.7, None);
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+            let box_s = 13.0f32;
+            let bx = l + 2.0;
+            let by = y + (line_h - box_s) * 0.5;
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(bx, by, bx + box_s, by + box_s),
+                    radiusX: 3.5,
+                    radiusY: 3.5,
+                },
+                &b_acc,
+                1.4,
+                None,
+            );
+            draw_text(rt, &font, rest, rect(bx + box_s + 8.0, y, r, y + line_h), &b_txt, 0);
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- [x] ")
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+        {
+            let box_s = 13.0f32;
+            let bx = l + 2.0;
+            let by = y + (line_h - box_s) * 0.5;
+            fill_rr(rt, rect(bx, by, bx + box_s, by + box_s), 3.5, &b_acc);
+            if let Some(ref bw) = b_white {
+                rt.DrawLine(pt(bx + 3.0, by + 6.8), pt(bx + 5.6, by + 9.4), bw, 1.6, None);
+                rt.DrawLine(pt(bx + 5.6, by + 9.4), pt(bx + 10.2, by + 3.8), bw, 1.6, None);
+            }
+            draw_text(rt, &font, rest, rect(bx + box_s + 8.0, y, r, y + line_h), &b_done, 0);
+        } else {
+            draw_text(rt, &font, line, rect(l, y, r, y + line_h), &b_txt, 0);
+        }
+        y += line_h;
+    }
+}
+
+unsafe fn draw_weather_art(
+    rt: &ID2D1RenderTarget,
+    cond: weather_monitor::WeatherCondition,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    opacity: f32,
+) {
+    use weather_monitor::WeatherCondition::*;
+    let r = size * 0.42;
+    let sun_col = [1.0, 0.76, 0.28, opacity];
+    let cloud_col = [0.91, 0.95, 1.0, 0.94 * opacity];
+    let rain_col = [0.36, 0.74, 1.0, opacity];
+
+    let draw_sun = |sx: f32, sy: f32, sr: f32| {
+        if let Some(b_glow) = mk_brush(rt, [1.0, 0.78, 0.30, 0.22 * opacity]) {
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(sx, sy), radiusX: sr * 1.45, radiusY: sr * 1.45 }, &b_glow);
+        }
+        if let Some(b_sun) = mk_brush(rt, sun_col) {
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(sx, sy), radiusX: sr, radiusY: sr }, &b_sun);
+            for k in 0..8 {
+                let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+                let (s, c) = ang.sin_cos();
+                rt.DrawLine(
+                    pt(sx + c * sr * 1.25, sy + s * sr * 1.25),
+                    pt(sx + c * sr * 1.60, sy + s * sr * 1.60),
+                    &b_sun,
+                    1.6,
+                    None,
+                );
+            }
+        }
+    };
+    let draw_cloud = |kx: f32, ky: f32, scale: f32| {
+        if let Some(bc) = mk_brush(rt, cloud_col) {
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(kx - 7.0 * scale, ky + 3.0 * scale), radiusX: 8.5 * scale, radiusY: 7.5 * scale }, &bc);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(kx + 1.0 * scale, ky - 2.0 * scale), radiusX: 10.5 * scale, radiusY: 9.5 * scale }, &bc);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(kx + 10.0 * scale, ky + 3.5 * scale), radiusX: 7.5 * scale, radiusY: 6.5 * scale }, &bc);
+            fill_rr(rt, rect(kx - 14.0 * scale, ky + 1.0 * scale, kx + 16.5 * scale, ky + 10.0 * scale), 4.5 * scale, &bc);
+        }
+    };
+
+    match cond {
+        Sunny => draw_sun(cx, cy, r * 0.62),
+        PartlyCloudy => {
+            draw_sun(cx + r * 0.30, cy - r * 0.30, r * 0.44);
+            draw_cloud(cx - r * 0.12, cy + r * 0.14, size / 44.0);
+        }
+        Cloudy => draw_cloud(cx, cy + 1.0, size / 40.0),
+        Fog => {
+            draw_cloud(cx, cy - 3.0, size / 44.0);
+            if let Some(bf) = mk_brush(rt, [0.85, 0.90, 0.98, 0.65 * opacity]) {
+                for dy in [9.0f32, 13.5] {
+                    rt.DrawLine(pt(cx - 13.0, cy + dy), pt(cx + 13.0, cy + dy), &bf, 1.8, None);
+                }
+            }
+        }
+        Drizzle | Rain => {
+            draw_cloud(cx, cy - 4.0, size / 44.0);
+            if let Some(br) = mk_brush(rt, rain_col) {
+                for dx in [-8.0f32, 0.0, 8.0] {
+                    rt.DrawLine(pt(cx + dx, cy + 8.0), pt(cx + dx - 2.5, cy + 15.0), &br, 1.9, None);
+                }
+            }
+        }
+        Storm => {
+            draw_cloud(cx, cy - 5.0, size / 44.0);
+            if let Some(bs) = mk_brush(rt, sun_col) {
+                rt.DrawLine(pt(cx + 1.0, cy + 6.0), pt(cx - 3.0, cy + 12.0), &bs, 2.2, None);
+                rt.DrawLine(pt(cx - 3.0, cy + 12.0), pt(cx + 2.0, cy + 12.0), &bs, 2.2, None);
+                rt.DrawLine(pt(cx + 2.0, cy + 12.0), pt(cx - 2.0, cy + 18.0), &bs, 2.2, None);
+            }
+        }
+        Snow => {
+            draw_cloud(cx, cy - 4.0, size / 44.0);
+            if let Some(bs) = mk_brush(rt, [0.88, 0.96, 1.0, opacity]) {
+                for dx in [-8.0f32, 0.0, 8.0] {
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx + dx, cy + 12.0), radiusX: 2.1, radiusY: 2.1 }, &bs);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn draw_weather_card(
+    rt: &ID2D1RenderTarget,
+    typo: &TypographyContext,
+    cfg: &DesktopWidgetConfig,
+    snap: &weather_monitor::WeatherSnapshot,
+    l: f32,
+    t: f32,
+    r: f32,
+    b: f32,
+    accent: [f32; 4],
+    text_col: [f32; 4],
+    title_col: [f32; 4],
+    opacity: f32,
+) {
+    let w = (r - l).max(80.0);
+    let h = (b - t).max(60.0);
+    let muted = [title_col[0], title_col[1], title_col[2], title_col[3] * 0.85];
+
+    if !snap.ready {
+        let msg = if let Some(ref err) = snap.error {
+            err.as_str()
+        } else {
+            "正在获取实时天气…"
+        };
+        if let (Ok(f), Some(br)) = (typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 12.0), mk_brush(rt, muted)) {
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            draw_text(rt, &f, msg, rect(l, t, r, b), &br, 2);
+        }
+        return;
+    }
+
+    // Hero row: Weather vector art + giant temperature + city/condition/range
+    let hero_h = (h * 0.46).clamp(54.0, 74.0);
+    draw_weather_art(rt, snap.condition, l + 24.0, t + hero_h * 0.46, 42.0, opacity);
+
+    let temp_str = snap.format_temp(cfg.weather_fahrenheit);
+    let temp_fs = (cfg.body_size * 0.92).clamp(28.0, 42.0);
+    if let (Ok(tf), Some(bt)) = (typo.create_mono_format(temp_fs), mk_brush(rt, text_col)) {
+        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_text(rt, &tf, &temp_str, rect(l + 54.0, t, l + 148.0, t + hero_h), &bt, 0);
+    }
+
+    let info_l = (l + 146.0).min(r - 70.0);
+    if let (Ok(cf), Ok(sf), Some(bc), Some(bm)) = (
+        typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0),
+        typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 11.0),
+        mk_brush(rt, text_col),
+        mk_brush(rt, muted),
+    ) {
+        let _ = cf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = sf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let city_lbl = if snap.city.is_empty() { "本地" } else { snap.city.as_str() };
+        draw_text(rt, &cf, city_lbl, rect(info_l, t + 4.0, r, t + 24.0), &bc, 1);
+        draw_text(rt, &sf, &snap.condition_label, rect(info_l, t + 24.0, r, t + 41.0), &bm, 1);
+        draw_text(
+            rt,
+            &sf,
+            &snap.format_range(cfg.weather_fahrenheit),
+            rect(info_l, t + 41.0, r, t + 58.0),
+            &bm,
+            1,
+        );
+    }
+
+    let mut y = t + hero_h + 6.0;
+    // Metrics pill strip: feels-like, humidity, wind
+    if cfg.show_weather_details && y + 26.0 <= b {
+        let pill_h = 26.0;
+        let gap = 6.0;
+        let pw = (w - gap * 2.0) / 3.0;
+        let feels = if cfg.weather_fahrenheit {
+            format!("体感 {:.0}°", (snap.feels_like_c * 9.0 / 5.0 + 32.0).round())
+        } else {
+            format!("体感 {:.0}°", snap.feels_like_c.round())
+        };
+        let hum = format!("湿度 {}%", snap.humidity_pct);
+        let wind = format!("风 {:.0}km/h", snap.wind_kmh.round());
+        let pills = [feels, hum, wind];
+        if let (Ok(pf), Some(bg), Some(bt)) = (
+            typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 10.5),
+            mk_brush(rt, [1.0, 1.0, 1.0, 0.055 * opacity]),
+            mk_brush(rt, text_col),
+        ) {
+            let _ = pf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = pf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            for (i, txt) in pills.iter().enumerate() {
+                let px = l + i as f32 * (pw + gap);
+                fill_rr(rt, rect(px, y, px + pw, y + pill_h), 6.0, &bg);
+                draw_text(rt, &pf, txt, rect(px + 2.0, y, px + pw - 2.0, y + pill_h), &bt, 2);
+            }
+        }
+        y += pill_h + 8.0;
+    }
+
+    // 3-day mini forecast strip
+    if cfg.show_weather_forecast && !snap.daily.is_empty() && y + 32.0 <= b {
+        let fh = (b - y).clamp(32.0, 56.0);
+        if let Some(bg) = mk_brush(rt, [1.0, 1.0, 1.0, 0.045 * opacity]) {
+            fill_rr(rt, rect(l, y, r, y + fh), 7.0, &bg);
+        }
+        let cols = snap.daily.len().min(3);
+        let cw = w / cols as f32;
+        if let (Ok(df), Ok(rf), Some(bm), Some(bt), Some(ba)) = (
+            typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 10.5),
+            typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5),
+            mk_brush(rt, muted),
+            mk_brush(rt, text_col),
+            mk_brush(rt, accent),
+        ) {
+            let _ = df.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = rf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            for (i, day) in snap.daily.iter().take(3).enumerate() {
+                let cx = l + i as f32 * cw;
+                let range = if cfg.weather_fahrenheit {
+                    format!(
+                        "{:.0}°/{:.0}°",
+                        (day.min_c * 9.0 / 5.0 + 32.0).round(),
+                        (day.max_c * 9.0 / 5.0 + 32.0).round()
+                    )
+                } else {
+                    format!("{:.0}°/{:.0}°", day.min_c.round(), day.max_c.round())
+                };
+                let day_head = format!("{} · {}", day.day_label, day.condition.label_zh());
+                draw_text(rt, &df, &day_head, rect(cx, y + 4.0, cx + cw, y + 19.0), if i == 0 { &ba } else { &bm }, 2);
+                draw_text(rt, &rf, &range, rect(cx, y + fh - 19.0, cx + cw, y + fh - 3.0), &bt, 2);
+            }
+        }
+    }
+}
+
+fn load_tier_color(pct: f32, base: [f32; 4], opacity: f32) -> [f32; 4] {
+    if pct >= 85.0 {
+        [0.97, 0.42, 0.42, opacity]
+    } else if pct >= 65.0 {
+        [0.98, 0.72, 0.28, opacity]
+    } else {
+        base
+    }
+}
+
+unsafe fn draw_system_monitor_card(
+    rt: &ID2D1RenderTarget,
+    typo: &TypographyContext,
+    cfg: &DesktopWidgetConfig,
+    sys: &sys_monitor::SystemSnapshot,
+    l: f32,
+    t: f32,
+    r: f32,
+    b: f32,
+    accent: [f32; 4],
+    text_col: [f32; 4],
+    title_col: [f32; 4],
+    opacity: f32,
+) {
+    let w = (r - l).max(80.0);
+    let mem_col = [0.64, 0.56, 1.0, opacity];
+    let muted = [title_col[0], title_col[1], title_col[2], title_col[3] * 0.85];
+    let mut y = t;
+
+    // 1. Top CPU & Memory frosted hero tiles
+    if cfg.show_cpu || cfg.show_mem {
+        let both = cfg.show_cpu && cfg.show_mem;
+        let gap = if both { 8.0 } else { 0.0 };
+        let cw = (w - gap) / if both { 2.0 } else { 1.0 };
+        let tile_h = 54.0f32.min((b - y) * 0.42).max(40.0);
+
+        let draw_metric_tile = |tx: f32, label: &str, pct: f32, sub: &str, base_col: [f32; 4]| {
+            let col = load_tier_color(pct, base_col, opacity);
+            if let Some(bg) = mk_brush(rt, [1.0, 1.0, 1.0, 0.05 * opacity]) {
+                fill_rr(rt, rect(tx, y, tx + cw, y + tile_h), 7.0, &bg);
+            }
+            if let (Ok(lf), Ok(vf), Ok(sf), Some(bl), Some(bv), Some(bm)) = (
+                typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5),
+                typo.create_mono_format(18.0),
+                typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 9.5),
+                mk_brush(rt, col),
+                mk_brush(rt, text_col),
+                mk_brush(rt, muted),
+            ) {
+                let _ = lf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = vf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = sf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                draw_text(rt, &lf, label, rect(tx + 9.0, y + 5.0, tx + cw - 9.0, y + 19.0), &bl, 0);
+                let val_txt = if sys.has_sample { format!("{:.0}%", pct.round()) } else { "—".to_string() };
+                draw_text(rt, &vf, &val_txt, rect(tx + 9.0, y + 18.0, tx + cw - 9.0, y + 40.0), &bv, 0);
+                if !sub.is_empty() {
+                    draw_text(rt, &sf, sub, rect(tx + 9.0, y + 5.0, tx + cw - 9.0, y + 19.0), &bm, 1);
+                }
+            }
+            // Linear progress bar at tile bottom
+            let bar_l = tx + 9.0;
+            let bar_r = tx + cw - 9.0;
+            let bar_y = y + tile_h - 8.0;
+            if let Some(bt) = mk_brush(rt, [1.0, 1.0, 1.0, 0.08 * opacity]) {
+                fill_rr(rt, rect(bar_l, bar_y, bar_r, bar_y + 3.5), 1.75, &bt);
+            }
+            let fill_w = ((bar_r - bar_l) * (pct / 100.0).clamp(0.0, 1.0)).max(2.0);
+            if let Some(bf) = mk_brush(rt, col) {
+                fill_rr(rt, rect(bar_l, bar_y, bar_l + fill_w, bar_y + 3.5), 1.75, &bf);
+            }
+        };
+
+        if cfg.show_cpu {
+            draw_metric_tile(l, "CPU", sys.cpu_percent, "实时负载", accent);
+        }
+        if cfg.show_mem {
+            let mx = l + if both { cw + gap } else { 0.0 };
+            let sub = if sys.mem_total_bytes > 0 {
+                format!(
+                    "{}/{}",
+                    sys_monitor::format_gb(sys.mem_used_bytes).trim_end_matches(" GB"),
+                    sys_monitor::format_gb(sys.mem_total_bytes)
+                )
+            } else {
+                String::new()
+            };
+            draw_metric_tile(mx, "内存", sys.mem_percent, &sub, mem_col);
+        }
+        y += tile_h + 8.0;
+    }
+
+    // Reserve footer space for Disk + Uptime
+    let footer_h = if cfg.show_disk || cfg.show_uptime { 30.0 } else { 0.0 };
+
+    // 2. Dual smooth monotone curve (CPU + RAM %)
+    if cfg.show_sys_chart && (b - footer_h - y) >= 34.0 {
+        let ch_b = (b - footer_h - if footer_h > 0.0 { 6.0 } else { 0.0 }).max(y + 30.0);
+        if let Some(bg) = mk_brush(rt, [1.0, 1.0, 1.0, 0.045 * opacity]) {
+            fill_rr(rt, rect(l, y, r, ch_b), 7.0, &bg);
+        }
+        let pl = l + 6.0;
+        let pr = r - 6.0;
+        let pt_y = y + 6.0;
+        let pb_y = ch_b - 6.0;
+        let pw = (pr - pl).max(8.0);
+        let ph = (pb_y - pt_y).max(8.0);
+        if let Some(bg) = mk_brush(rt, [1.0, 1.0, 1.0, 0.07 * opacity]) {
+            rt.DrawLine(pt(pl, pt_y + ph * 0.5), pt(pr, pt_y + ph * 0.5), &bg, 1.0, None);
+        }
+        let win = cfg.chart_window_secs.clamp(30, 300);
+        let pts = sys.window_points(win);
+        if pts.len() >= 2 {
+            let win_f = win as f64;
+            let cpu_pts: Vec<(f32, f32)> = pts
+                .iter()
+                .map(|&(rel, cpu, _)| {
+                    let x = pl + ((rel / win_f).clamp(0.0, 1.0) as f32) * pw;
+                    let py = pb_y - (cpu / 100.0).clamp(0.0, 1.0) * ph;
+                    (x, py)
+                })
+                .collect();
+            let mem_pts: Vec<(f32, f32)> = pts
+                .iter()
+                .map(|&(rel, _, mem)| {
+                    let x = pl + ((rel / win_f).clamp(0.0, 1.0) as f32) * pw;
+                    let py = pb_y - (mem / 100.0).clamp(0.0, 1.0) * ph;
+                    (x, py)
+                })
+                .collect();
+            if let Ok(factory) = rt.GetFactory() {
+                let sm_cpu = catmull_rom_smooth(&cpu_pts, 4);
+                let sm_mem = catmull_rom_smooth(&mem_pts, 4);
+                draw_curve_fill(rt, &factory, &sm_cpu, pl, pt_y, pr, pb_y, accent, 0.24 * opacity);
+                draw_curve_stroke(rt, &factory, &sm_mem, pl, pt_y, pr, pb_y, mem_col, 1.6);
+                draw_curve_stroke(rt, &factory, &sm_cpu, pl, pt_y, pr, pb_y, accent, 2.0);
+            }
+        }
+        y = ch_b + 6.0;
+    }
+
+    // 3. Bottom Disk C: + Uptime bar
+    if (cfg.show_disk || cfg.show_uptime) && y + 18.0 <= b + 2.0 {
+        let fh = (b - y).clamp(20.0, 30.0);
+        if let Some(bg) = mk_brush(rt, [1.0, 1.0, 1.0, 0.04 * opacity]) {
+            fill_rr(rt, rect(l, y, r, y + fh), 6.0, &bg);
+        }
+        if let (Ok(sf), Some(bt), Some(bm)) = (
+            typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 10.5),
+            mk_brush(rt, text_col),
+            mk_brush(rt, muted),
+        ) {
+            let _ = sf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = sf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if cfg.show_disk {
+                let d_txt = if sys.disk_total_bytes > 0 {
+                    format!("C盘 {:.0}%", sys.disk_percent.round())
+                } else {
+                    "C盘 —".to_string()
+                };
+                draw_text(rt, &sf, &d_txt, rect(l + 8.0, y, l + w * 0.52, y + fh), &bt, 0);
+            }
+            if cfg.show_uptime {
+                let u_txt = if sys.has_sample {
+                    format!("运行 {}", sys_monitor::format_uptime(sys.uptime_secs))
+                } else {
+                    "运行 —".to_string()
+                };
+                draw_text(rt, &sf, &u_txt, rect(l + w * 0.45, y, r - 8.0, y + fh), &bm, 1);
             }
         }
     }

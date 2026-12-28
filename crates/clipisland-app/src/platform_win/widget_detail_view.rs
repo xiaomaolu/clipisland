@@ -71,6 +71,7 @@ const ID_HEIGHT: i32 = 221;
 const ID_RADIUS: i32 = 222;
 const ID_OPACITY: i32 = 223;
 const ID_BODY_SIZE: i32 = 224;
+const ID_CITY: i32 = 225;
 
 const EN_SETFOCUS: u32 = 0x0100;
 const EN_KILLFOCUS: u32 = 0x0200;
@@ -78,7 +79,7 @@ const EN_CHANGE: u32 = 0x0300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailTarget {
-    NewText,
+    NewCard(WidgetKind),
     FixedNetwork,
     UserCard(usize),
 }
@@ -191,10 +192,21 @@ pub struct DetailLayout {
     pub body_size: BoxD,
     pub layer: BoxD,
 
-    // Text-only
+    // Text & StickyNote
     pub body: Option<BoxD>,
     pub size_preset: Option<BoxD>,
     pub delete_sticker: Option<BoxD>,
+    pub sticky_presets: [Option<BoxD>; 6],
+
+    // Weather
+    pub weather_city: Option<BoxD>,
+    pub weather_unit: Option<BoxD>,
+    pub weather_details: Option<BoxD>,
+    pub weather_forecast: Option<BoxD>,
+    pub weather_refresh: Option<BoxD>,
+
+    // SystemMonitor
+    pub sys_switches: [Option<BoxD>; 5],
 
     // Network-only (element toggles): down, up, chart, traffic, IP, MAC, gateway, latency, loss
     pub elem_switches: [Option<BoxD>; 9],
@@ -244,6 +256,38 @@ pub fn detail_layout(cfg: &DesktopWidgetConfig) -> DetailLayout {
             *slot = Some(b(x, y, x + 90.0, y + 20.0));
         }
     }
+
+    let mut sticky_presets: [Option<BoxD>; 6] = [None; 6];
+    if kind.is_sticky_note() {
+        for (i, slot) in sticky_presets.iter_mut().enumerate() {
+            let col = (i % 3) as f32;
+            let row = (i / 3) as f32;
+            let l = 332.0 + col * 62.0;
+            let t = 288.0 + row * 28.0;
+            *slot = Some(b(l, t, l + 56.0, t + 23.0));
+        }
+    }
+
+    let mut sys_switches: [Option<BoxD>; 5] = [None; 5];
+    if kind.is_system_monitor() {
+        for (i, slot) in sys_switches.iter_mut().enumerate() {
+            let y = 282.0 + i as f32 * 34.0;
+            *slot = Some(b(20.0, y, 316.0, y + 24.0));
+        }
+    }
+
+    let (weather_city, weather_unit, weather_details, weather_forecast, weather_refresh) =
+        if kind.is_weather() {
+            (
+                Some(b(76.0, 282.0, 316.0, 306.0)),
+                Some(b(92.0, 336.0, 316.0, 360.0)),
+                Some(b(20.0, 374.0, 316.0, 398.0)),
+                Some(b(20.0, 410.0, 316.0, 434.0)),
+                Some(b(20.0, 452.0, 152.0, 480.0)),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
 
     let mut cur = 344.0f32;
     let latency_display = if is_net && cfg.show_latency {
@@ -314,9 +358,20 @@ pub fn detail_layout(cfg: &DesktopWidgetConfig) -> DetailLayout {
         opacity: b(74.0, 194.0, 166.0, 214.0),
         body_size: b(226.0, 194.0, 318.0, 214.0),
         layer: b(76.0, 220.0, 318.0, 240.0),
-        body: if kind == WidgetKind::Text { Some(b(20.0, 274.0, 318.0, 546.0)) } else { None },
+        body: if kind == WidgetKind::Text || kind.is_sticky_note() {
+            Some(b(20.0, 274.0, 318.0, 546.0))
+        } else {
+            None
+        },
         size_preset: if kind == WidgetKind::Text { Some(b(332.0, 464.0, 516.0, 486.0)) } else { None },
         delete_sticker: if kind == WidgetKind::Text { Some(b(332.0, 494.0, 516.0, 520.0)) } else { None },
+        sticky_presets,
+        weather_city,
+        weather_unit,
+        weather_details,
+        weather_forecast,
+        weather_refresh,
+        sys_switches,
         elem_switches,
         latency_display,
         loss_display,
@@ -352,6 +407,9 @@ pub fn detail_layout_w(cfg: &DesktopWidgetConfig, content_w: f32, content_h: f32
     l.reset_pos = shift_box(l.reset_pos, dx);
     l.size_preset = l.size_preset.map(|r| shift_box(r, dx));
     l.delete_sticker = l.delete_sticker.map(|r| shift_box(r, dx));
+    for slot in &mut l.sticky_presets {
+        *slot = slot.map(|r| shift_box(r, dx));
+    }
     l.cancel = shift_box_y(shift_box(l.cancel, dx), dy);
     l.save = shift_box_y(shift_box(l.save, dx), dy);
     l
@@ -493,6 +551,12 @@ pub fn open(settings_hwnd: HWND, target: DetailTarget, draft: DesktopWidgetConfi
         if is_net {
             island_window::set_widget_preview_net_demand(Some((*ptr).draft.net_if_index));
         }
+        if (*ptr).draft.kind.is_system_monitor() {
+            island_window::set_widget_preview_sys_demand(true);
+        }
+        if (*ptr).draft.kind.is_weather() {
+            island_window::refresh_weather_city(&(*ptr).draft.weather_city);
+        }
         if let Ok(first) = GetDlgItem(hwnd, ID_TITLE) {
             let _ = SetFocus(first);
         }
@@ -502,6 +566,7 @@ pub fn open(settings_hwnd: HWND, target: DetailTarget, draft: DesktopWidgetConfi
 pub fn close(settings_hwnd: HWND) {
     let hwnd = DETAIL_HWND.with(|s| s.borrow_mut().take());
     island_window::set_widget_preview_net_demand(None);
+    island_window::set_widget_preview_sys_demand(false);
     if let Some(hwnd) = hwnd {
         unsafe {
             let _ = DestroyWindow(hwnd);
@@ -633,6 +698,7 @@ unsafe fn create_native_edits(parent: HWND, cfg: &DesktopWidgetConfig, font: HFO
     add_edit(parent, ID_RADIUS, &cfg.corner_radius.to_string(), false, 8, font);
     add_edit(parent, ID_OPACITY, &format!("{:.0}", cfg.opacity * 100.0), false, 8, font);
     add_edit(parent, ID_BODY_SIZE, &fmt_num(cfg.body_size), false, 8, font);
+    add_edit(parent, ID_CITY, &cfg.weather_city, false, 48, font);
 }
 
 unsafe fn position_native_edits(hwnd: HWND, cfg: &DesktopWidgetConfig) {
@@ -660,6 +726,11 @@ unsafe fn position_native_edits(hwnd: HWND, cfg: &DesktopWidgetConfig) {
     if let Some(br) = l.body {
         place(ID_BODY, br, true, true);
     } else if let Ok(ctl) = GetDlgItem(hwnd, ID_BODY) {
+        let _ = ShowWindow(ctl, SW_HIDE);
+    }
+    if let Some(cr) = l.weather_city {
+        place(ID_CITY, cr, false, true);
+    } else if let Ok(ctl) = GetDlgItem(hwnd, ID_CITY) {
         let _ = ShowWindow(ctl, SW_HIDE);
     }
     for i in 0..4 {
@@ -720,6 +791,7 @@ fn draft_with_inputs(hwnd: HWND, base: &DesktopWidgetConfig) -> DesktopWidgetCon
     let mut cfg = base.clone();
     cfg.title = get_text(hwnd, ID_TITLE);
     cfg.body = get_text(hwnd, ID_BODY);
+    cfg.weather_city = get_text(hwnd, ID_CITY);
     let fields = [cfg.bg_color.clone(), cfg.title_color.clone(), cfg.text_color.clone(), cfg.accent_color.clone()];
     for (i, id) in hex_ids().iter().enumerate() {
         let norm = normalize_hex_color(&get_text(hwnd, *id), &fields[i]);
@@ -1059,19 +1131,26 @@ unsafe fn paint_detail(st: &DetailState) {
     // Header
     draw_button(rt, d2d, l.back, "‹ 列表", false, false, &pal);
     let heading = match st.target {
-        DetailTarget::FixedNetwork => "编辑固定网络卡",
-        DetailTarget::NewText => "新建文字卡",
-        DetailTarget::UserCard(_) => "编辑文字卡",
+        DetailTarget::FixedNetwork => "编辑固定网络卡".to_string(),
+        DetailTarget::NewCard(kind) => format!("新建{}", kind.label()),
+        DetailTarget::UserCard(_) => format!("编辑{}", st.draft.kind.label()),
     };
-    draw_str(rt, &d2d.font_bold, heading, D2D_RECT_F { left: 122.0, top: 10.0, right: 250.0, bottom: 36.0 }, &b_ink1, 0);
-    let badge = if st.target == DetailTarget::FixedNetwork { "内置固定" } else { "桌面卡" };
+    draw_str(rt, &d2d.font_bold, &heading, D2D_RECT_F { left: 122.0, top: 10.0, right: 250.0, bottom: 36.0 }, &b_ink1, 0);
+    let badge = if st.target == DetailTarget::FixedNetwork { "内置固定" } else { st.draft.kind.short_badge() };
     draw_str(rt, &d2d.font_small, badge, D2D_RECT_F { left: 250.0, top: 12.0, right: 318.0, bottom: 36.0 }, &b_ink3, 0);
     if let Some(b_h) = mk_brush(rt, pal.hairline) {
-        rt.DrawLine(D2D_POINT_2F { x: 20.0, y: 44.0 }, D2D_POINT_2F { x: content_w - 20.0, y: 44.0 }, &b_h, 1.0, None);
+        rt.DrawLine(D2D_POINT_2F { x: 14.0, y: 42.0 }, D2D_POINT_2F { x: content_w - 18.0, y: 42.0 }, &b_h, 1.0, None);
+    }
+
+    // Visual section group containers on the left form column for clear visual hierarchy
+    let sec_bg = if st.dark { [1.0, 1.0, 1.0, 0.032] } else { [0.04, 0.07, 0.14, 0.028] };
+    if let Some(b_sec) = mk_brush(rt, sec_bg) {
+        draw_box_brush(rt, b(12.0, 48.0, 324.0, 245.0), 10.0, &b_sec);
+        draw_box_brush(rt, b(12.0, 250.0, 324.0, 556.0), 10.0, &b_sec);
     }
 
     // General appearance section
-    draw_str(rt, &d2d.font_small, "通用外观", D2D_RECT_F { left: 20.0, top: 42.0, right: 160.0, bottom: 58.0 }, &b_ink3, 0);
+    draw_str(rt, &d2d.font_small, "通用外观", D2D_RECT_F { left: 20.0, top: 44.0, right: 160.0, bottom: 58.0 }, &b_ink3, 0);
     draw_str(rt, &d2d.font_small, "标题", D2D_RECT_F { left: 20.0, top: 58.0, right: 74.0, bottom: 82.0 }, &b_ink2, 0);
     draw_input_bg(rt, l.title, st.focused == Some(ID_TITLE), dark, pal.accent);
 
@@ -1113,120 +1192,200 @@ unsafe fn paint_detail(st: &DetailState) {
     draw_segmented(rt, d2d, l.layer, &["置顶显示", "桌面层"], if st.draft.layer == WidgetLayer::Desktop { 1 } else { 0 }, &pal);
 
     // Module section
-    if st.draft.kind == WidgetKind::Text {
-        draw_str(rt, &d2d.font_small, "模块内容 · 正文（支持多行，桌面可拖动贴纸）", D2D_RECT_F { left: 20.0, top: 250.0, right: 318.0, bottom: 272.0 }, &b_ink3, 0);
-        if let Some(br) = l.body {
-            draw_input_bg(rt, br, st.focused == Some(ID_BODY), dark, pal.accent);
-        }
-    } else {
-        draw_str(rt, &d2d.font_small, "展示要素开关（至少保留一项）", D2D_RECT_F { left: 20.0, top: 250.0, right: 318.0, bottom: 270.0 }, &b_ink3, 0);
-        let names = ["下载速率", "上传速率", "波动曲线", "流量统计", "本机 IP", "MAC 地址", "网关", "延迟", "丢包率"];
-        let vals = [
-            st.draft.show_down_speed, st.draft.show_up_speed, st.draft.show_chart, st.draft.show_traffic,
-            st.draft.show_local_ip, st.draft.show_mac_address, st.draft.show_gateway,
-            st.draft.show_latency, st.draft.show_packet_loss,
-        ];
-        for i in 0..9 {
-            if let Some(r) = l.elem_switches[i] {
-                draw_str(rt, &d2d.font_small, names[i], D2D_RECT_F { left: r.l, top: r.t, right: r.r - 36.0, bottom: r.b }, &b_ink1, 0);
-                draw_toggle(rt, r, vals[i], &pal);
+    match st.draft.kind {
+        WidgetKind::Text => {
+            draw_str(rt, &d2d.font_small, "模块内容 · 正文（支持多行，桌面可拖动贴纸）", D2D_RECT_F { left: 20.0, top: 252.0, right: 318.0, bottom: 272.0 }, &b_ink3, 0);
+            if let Some(br) = l.body {
+                draw_input_bg(rt, br, st.focused == Some(ID_BODY), dark, pal.accent);
             }
         }
-        if let Some(ld) = l.latency_display {
-            draw_str(rt, &d2d.font_small, "延迟展示", D2D_RECT_F { left: 20.0, top: ld.t, right: 106.0, bottom: ld.b }, &b_ink2, 0);
-            let sel = if st.draft.latency_display == LatencyDisplay::Curve { 1 } else { 0 };
-            draw_segmented(rt, d2d, ld, &["实时", "曲线"], sel, &pal);
+        WidgetKind::StickyNote => {
+            draw_str(rt, &d2d.font_small, "便签正文（用 \"- [ ] \" 开头可生成桌面可勾选待办）", D2D_RECT_F { left: 20.0, top: 252.0, right: 318.0, bottom: 272.0 }, &b_ink3, 0);
+            if let Some(br) = l.body {
+                draw_input_bg(rt, br, st.focused == Some(ID_BODY), dark, pal.accent);
+            }
         }
-        if let Some(ld) = l.loss_display {
-            draw_str(rt, &d2d.font_small, "丢包率展示", D2D_RECT_F { left: 20.0, top: ld.t, right: 106.0, bottom: ld.b }, &b_ink2, 0);
-            let sel = if st.draft.loss_display == LossDisplay::Blocks { 1 } else { 0 };
-            draw_segmented(rt, d2d, ld, &["实时", "状态块"], sel, &pal);
+        WidgetKind::Weather => {
+            draw_str(rt, &d2d.font_small, "天气卡设置（免费 Open-Meteo 实时天气，20 分钟自动刷新）", D2D_RECT_F { left: 20.0, top: 254.0, right: 318.0, bottom: 274.0 }, &b_ink3, 0);
+            if let Some(cr) = l.weather_city {
+                draw_str(rt, &d2d.font_small, "城市", D2D_RECT_F { left: 20.0, top: cr.t, right: 74.0, bottom: cr.b }, &b_ink2, 0);
+                draw_input_bg(rt, cr, st.focused == Some(ID_CITY), dark, pal.accent);
+                draw_str(rt, &d2d.font_small, "留空自动 IP 定位；支持中英文城市名（如 上海 / Beijing）", D2D_RECT_F { left: 20.0, top: cr.b + 4.0, right: 318.0, bottom: cr.b + 22.0 }, &b_ink3, 0);
+            }
+            if let Some(wu) = l.weather_unit {
+                draw_str(rt, &d2d.font_small, "温度单位", D2D_RECT_F { left: 20.0, top: wu.t, right: 88.0, bottom: wu.b }, &b_ink2, 0);
+                draw_segmented(rt, d2d, wu, &["摄氏 °C", "华氏 °F"], if st.draft.weather_fahrenheit { 1 } else { 0 }, &pal);
+            }
+            if let Some(wd) = l.weather_details {
+                draw_str(rt, &d2d.font_small, "显示体感 / 湿度 / 风速", D2D_RECT_F { left: wd.l, top: wd.t, right: wd.r - 40.0, bottom: wd.b }, &b_ink1, 0);
+                draw_toggle(rt, wd, st.draft.show_weather_details, &pal);
+            }
+            if let Some(wf) = l.weather_forecast {
+                draw_str(rt, &d2d.font_small, "显示未来 3 日温度预报", D2D_RECT_F { left: wf.l, top: wf.t, right: wf.r - 40.0, bottom: wf.b }, &b_ink1, 0);
+                draw_toggle(rt, wf, st.draft.show_weather_forecast, &pal);
+            }
+            if let Some(wr) = l.weather_refresh {
+                draw_button(rt, d2d, wr, "立即刷新天气", false, false, &pal);
+            }
         }
-        if let Some(ad) = l.adapter {
-            draw_str(rt, &d2d.font_small, "监测网卡", D2D_RECT_F { left: 20.0, top: ad.t, right: 74.0, bottom: ad.b }, &b_ink2, 0);
-            let ad_label = adapter_choices(&st.adapters)
-                .into_iter()
-                .find(|(idx, _)| *idx == st.draft.net_if_index)
-                .map(|(_, l)| l)
-                .unwrap_or_else(|| format!("网卡 #{}", st.draft.net_if_index));
-            draw_dropdown_box(rt, d2d, ad, &ad_label, st.open_dropdown == Some(DropKind::Adapter), &pal);
+        WidgetKind::SystemMonitor => {
+            draw_str(rt, &d2d.font_small, "系统监测要素开关（纯原生 Win32 采集，至少保留一项）", D2D_RECT_F { left: 20.0, top: 254.0, right: 318.0, bottom: 274.0 }, &b_ink3, 0);
+            let names = ["CPU 实时负载", "内存占用与容量", "系统盘 C: 空间", "CPU/内存双曲线", "系统运行时间"];
+            let vals = [
+                st.draft.show_cpu,
+                st.draft.show_mem,
+                st.draft.show_disk,
+                st.draft.show_sys_chart,
+                st.draft.show_uptime,
+            ];
+            for i in 0..5 {
+                if let Some(r) = l.sys_switches[i] {
+                    draw_str(rt, &d2d.font_small, names[i], D2D_RECT_F { left: r.l, top: r.t, right: r.r - 40.0, bottom: r.b }, &b_ink1, 0);
+                    draw_toggle(rt, r, vals[i], &pal);
+                }
+            }
         }
-        if let Some(iv) = l.interval {
-            draw_str(rt, &d2d.font_small, "间隔", D2D_RECT_F { left: 20.0, top: iv.t, right: 44.0, bottom: iv.b }, &b_ink2, 0);
-            draw_segmented(rt, d2d, iv, &["0.5s", "1s", "2s", "5s"], INTERVAL_PRESETS.iter().position(|&v| v == st.draft.refresh_interval_ms).unwrap_or(1), &pal);
-        }
-        if let Some(un) = l.unit {
-            draw_str(rt, &d2d.font_small, "单位", D2D_RECT_F { left: 222.0, top: un.t, right: 246.0, bottom: un.b }, &b_ink2, 0);
-            let ui = if st.draft.speed_unit == SpeedUnit::Bits { 1 } else { 0 };
-            draw_segmented(rt, d2d, un, &["B/s", "Mbps"], ui, &pal);
-        }
-        if let Some(cw) = l.chart_win {
-            draw_str(rt, &d2d.font_small, "时间轴", D2D_RECT_F { left: 20.0, top: cw.t, right: 74.0, bottom: cw.b }, &b_ink2, 0);
-            draw_dropdown_box(rt, d2d, cw, &chart_window_label(st.draft.chart_window_secs), st.open_dropdown == Some(DropKind::ChartWindow), &pal);
-        }
-        if let Some(tm) = l.traffic_mode {
-            draw_str(rt, &d2d.font_small, "流量模式", D2D_RECT_F { left: 20.0, top: tm.t, right: 74.0, bottom: tm.b }, &b_ink2, 0);
-            draw_segmented(rt, d2d, tm, &["周期清零", "一直累计"], if st.draft.traffic_mode == TrafficMode::Cycle { 0 } else { 1 }, &pal);
-        }
-        if let Some(ch) = l.cycle_hours {
-            draw_str(rt, &d2d.font_small, "清零周期", D2D_RECT_F { left: 20.0, top: ch.t, right: 74.0, bottom: ch.b }, &b_ink2, 0);
-            draw_segmented(rt, d2d, ch, &["1小时", "6小时", "1天", "7天"], CYCLE_PRESETS_H.iter().position(|&h| h == st.draft.cycle_hours).unwrap_or(2), &pal);
-        }
-        if let Some(rn) = l.reset_now {
-            draw_button(rt, d2d, rn, "立即重新小计", false, false, &pal);
-            draw_str(rt, &d2d.font_small, "立即从此刻重算上传/下载量", D2D_RECT_F { left: 150.0, top: rn.t, right: 318.0, bottom: rn.b }, &b_ink3, 0);
+        WidgetKind::Network => {
+            draw_str(rt, &d2d.font_small, "展示要素开关（至少保留一项）", D2D_RECT_F { left: 20.0, top: 252.0, right: 318.0, bottom: 270.0 }, &b_ink3, 0);
+            let names = ["下载速率", "上传速率", "波动曲线", "流量统计", "本机 IP", "MAC 地址", "网关", "延迟", "丢包率"];
+            let vals = [
+                st.draft.show_down_speed, st.draft.show_up_speed, st.draft.show_chart, st.draft.show_traffic,
+                st.draft.show_local_ip, st.draft.show_mac_address, st.draft.show_gateway,
+                st.draft.show_latency, st.draft.show_packet_loss,
+            ];
+            for i in 0..9 {
+                if let Some(r) = l.elem_switches[i] {
+                    draw_str(rt, &d2d.font_small, names[i], D2D_RECT_F { left: r.l, top: r.t, right: r.r - 36.0, bottom: r.b }, &b_ink1, 0);
+                    draw_toggle(rt, r, vals[i], &pal);
+                }
+            }
+            if let Some(ld) = l.latency_display {
+                draw_str(rt, &d2d.font_small, "延迟展示", D2D_RECT_F { left: 20.0, top: ld.t, right: 106.0, bottom: ld.b }, &b_ink2, 0);
+                let sel = if st.draft.latency_display == LatencyDisplay::Curve { 1 } else { 0 };
+                draw_segmented(rt, d2d, ld, &["实时", "曲线"], sel, &pal);
+            }
+            if let Some(ld) = l.loss_display {
+                draw_str(rt, &d2d.font_small, "丢包率展示", D2D_RECT_F { left: 20.0, top: ld.t, right: 106.0, bottom: ld.b }, &b_ink2, 0);
+                let sel = if st.draft.loss_display == LossDisplay::Blocks { 1 } else { 0 };
+                draw_segmented(rt, d2d, ld, &["实时", "状态块"], sel, &pal);
+            }
+            if let Some(ad) = l.adapter {
+                draw_str(rt, &d2d.font_small, "监测网卡", D2D_RECT_F { left: 20.0, top: ad.t, right: 74.0, bottom: ad.b }, &b_ink2, 0);
+                let ad_label = adapter_choices(&st.adapters)
+                    .into_iter()
+                    .find(|(idx, _)| *idx == st.draft.net_if_index)
+                    .map(|(_, l)| l)
+                    .unwrap_or_else(|| format!("网卡 #{}", st.draft.net_if_index));
+                draw_dropdown_box(rt, d2d, ad, &ad_label, st.open_dropdown == Some(DropKind::Adapter), &pal);
+            }
+            if let Some(iv) = l.interval {
+                draw_str(rt, &d2d.font_small, "间隔", D2D_RECT_F { left: 20.0, top: iv.t, right: 44.0, bottom: iv.b }, &b_ink2, 0);
+                draw_segmented(rt, d2d, iv, &["0.5s", "1s", "2s", "5s"], INTERVAL_PRESETS.iter().position(|&v| v == st.draft.refresh_interval_ms).unwrap_or(1), &pal);
+            }
+            if let Some(un) = l.unit {
+                draw_str(rt, &d2d.font_small, "单位", D2D_RECT_F { left: 222.0, top: un.t, right: 246.0, bottom: un.b }, &b_ink2, 0);
+                let ui = if st.draft.speed_unit == SpeedUnit::Bits { 1 } else { 0 };
+                draw_segmented(rt, d2d, un, &["B/s", "Mbps"], ui, &pal);
+            }
+            if let Some(cw) = l.chart_win {
+                draw_str(rt, &d2d.font_small, "时间轴", D2D_RECT_F { left: 20.0, top: cw.t, right: 74.0, bottom: cw.b }, &b_ink2, 0);
+                draw_dropdown_box(rt, d2d, cw, &chart_window_label(st.draft.chart_window_secs), st.open_dropdown == Some(DropKind::ChartWindow), &pal);
+            }
+            if let Some(tm) = l.traffic_mode {
+                draw_str(rt, &d2d.font_small, "流量模式", D2D_RECT_F { left: 20.0, top: tm.t, right: 74.0, bottom: tm.b }, &b_ink2, 0);
+                draw_segmented(rt, d2d, tm, &["周期清零", "一直累计"], if st.draft.traffic_mode == TrafficMode::Cycle { 0 } else { 1 }, &pal);
+            }
+            if let Some(ch) = l.cycle_hours {
+                draw_str(rt, &d2d.font_small, "清零周期", D2D_RECT_F { left: 20.0, top: ch.t, right: 74.0, bottom: ch.b }, &b_ink2, 0);
+                draw_segmented(rt, d2d, ch, &["1小时", "6小时", "1天", "7天"], CYCLE_PRESETS_H.iter().position(|&h| h == st.draft.cycle_hours).unwrap_or(2), &pal);
+            }
+            if let Some(rn) = l.reset_now {
+                draw_button(rt, d2d, rn, "立即重新小计", false, false, &pal);
+                draw_str(rt, &d2d.font_small, "立即从此刻重算上传/下载量", D2D_RECT_F { left: 150.0, top: rn.t, right: 318.0, bottom: rn.b }, &b_ink3, 0);
+            }
         }
     }
 
     // Bottom action bar
     if let Some(b_h) = mk_brush(rt, pal.hairline) {
-        rt.DrawLine(D2D_POINT_2F { x: 20.0, y: 564.0 + footer_dy(content_h) }, D2D_POINT_2F { x: content_w - 20.0, y: 564.0 + footer_dy(content_h) }, &b_h, 1.0, None);
+        rt.DrawLine(D2D_POINT_2F { x: 14.0, y: 564.0 + footer_dy(content_h) }, D2D_POINT_2F { x: content_w - 18.0, y: 564.0 + footer_dy(content_h) }, &b_h, 1.0, None);
     }
     draw_button(rt, d2d, l.cancel, "取消", false, false, &pal);
     draw_button(rt, d2d, l.save, "保存", true, false, &pal);
 
-    // Right column
-    draw_str(rt, &d2d.font_small, "实时预览", shift_rect(D2D_RECT_F { left: 332.0, top: 42.0, right: 516.0, bottom: 62.0 }, dx), &b_ink3, 0);
+    // Right column: responsive live preview stage
     let stage = preview_stage_box_w(content_w);
+    draw_str(rt, &d2d.font_small, "实时预览", D2D_RECT_F { left: stage.l, top: 44.0, right: stage.r, bottom: 62.0 }, &b_ink3, 0);
     if let Some(b_stage) = mk_brush(rt, pal.row_selected) {
         draw_box_brush(rt, stage, 12.0, &b_stage);
     }
     paint_preview_card(rt, d2d, st, stage);
 
-    if st.draft.kind == WidgetKind::Text {
-        draw_str(rt, &d2d.font_small, "元素贴纸库（点击添加）", shift_rect(D2D_RECT_F { left: 332.0, top: 264.0, right: 516.0, bottom: 284.0 }, dx), &b_ink3, 0);
-        for i in 0..ElementArt::ALL.len() {
-            let tr = sticker_tile_rect_w(i, content_w);
-            if let Some(b_bg) = mk_brush(rt, if st.dark { [1.0, 1.0, 1.0, 0.06] } else { [0.0, 0.0, 0.0, 0.05] }) {
-                draw_box_brush(rt, tr, 8.0, &b_bg);
+    match st.draft.kind {
+        WidgetKind::Text => {
+            draw_str(rt, &d2d.font_small, "元素贴纸库（点击添加）", shift_rect(D2D_RECT_F { left: 332.0, top: 264.0, right: 516.0, bottom: 284.0 }, dx), &b_ink3, 0);
+            for i in 0..ElementArt::ALL.len() {
+                let tr = sticker_tile_rect_w(i, content_w);
+                if let Some(b_bg) = mk_brush(rt, if st.dark { [1.0, 1.0, 1.0, 0.06] } else { [0.0, 0.0, 0.0, 0.05] }) {
+                    draw_box_brush(rt, tr, 8.0, &b_bg);
+                }
+                let (tw, th) = (tr.w(), tr.h());
+                draw_element_art(&rt_generic, ElementArt::ALL[i], tr.l + tw * 0.5, tr.t + th * 0.5, (tw.min(th)) * 0.72);
             }
-            let (tw, th) = (tr.w(), tr.h());
-            draw_element_art(&rt_generic, ElementArt::ALL[i], tr.l + tw * 0.5, tr.t + th * 0.5, (tw.min(th)) * 0.72);
+            let total_el = st.draft.elements.len();
+            let sel_label = st.selected_sticker.and_then(|i| st.draft.elements.get(i)).map(|e| format!("已选：{}", e.art.label())).unwrap_or_else(|| format!("共 {total_el} 个贴纸"));
+            draw_str(rt, &d2d.font_small, &sel_label, shift_rect(D2D_RECT_F { left: 332.0, top: 444.0, right: 516.0, bottom: 462.0 }, dx), &b_ink2, 0);
+            if let Some(sp) = l.size_preset {
+                let eff_idx = st.selected_sticker.or_else(|| st.draft.elements.len().checked_sub(1));
+                let cur_sz = eff_idx.and_then(|i| st.draft.elements.get(i)).map(|e| e.size).unwrap_or(44.0);
+                draw_segmented(rt, d2d, sp, &["小号", "中号", "大号"], closest_size_index(cur_sz), &pal);
+            }
+            if let Some(ds) = l.delete_sticker {
+                draw_button(rt, d2d, ds, "删除所选贴纸", false, true, &pal);
+            }
+            draw_str(rt, &d2d.font_wrap, "提示：点击上方贴纸格可添加元素；保存后在桌面直接拖动贴纸即可调整位置。", shift_rect(D2D_RECT_F { left: 332.0, top: 524.0, right: 516.0, bottom: 562.0 }, dx), &b_ink3, 0);
         }
-        let total_el = st.draft.elements.len();
-        let sel_label = st.selected_sticker.and_then(|i| st.draft.elements.get(i)).map(|e| format!("已选：{}", e.art.label())).unwrap_or_else(|| format!("共 {total_el} 个贴纸"));
-        draw_str(rt, &d2d.font_small, &sel_label, shift_rect(D2D_RECT_F { left: 332.0, top: 444.0, right: 516.0, bottom: 462.0 }, dx), &b_ink2, 0);
-        if let Some(sp) = l.size_preset {
-            let eff_idx = st.selected_sticker.or_else(|| st.draft.elements.len().checked_sub(1));
-            let cur_sz = eff_idx.and_then(|i| st.draft.elements.get(i)).map(|e| e.size).unwrap_or(44.0);
-            draw_segmented(rt, d2d, sp, &["小号", "中号", "大号"], closest_size_index(cur_sz), &pal);
+        WidgetKind::StickyNote => {
+            draw_str(rt, &d2d.font_small, "便签纸张配色（一键切换）", shift_rect(D2D_RECT_F { left: 332.0, top: 266.0, right: 516.0, bottom: 284.0 }, dx), &b_ink3, 0);
+            for (i, &(label, bg_hex, _, tx_hex, _)) in clipisland_core::widgets::STICKY_NOTE_PRESETS.iter().enumerate() {
+                if let Some(pr) = l.sticky_presets[i] {
+                    let bg_rgb = parse_hex_color(bg_hex).unwrap_or([1.0, 0.96, 0.78]);
+                    let tx_rgb = parse_hex_color(tx_hex).unwrap_or([0.15, 0.15, 0.15]);
+                    if let Some(b_bg) = mk_brush(rt, [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0]) {
+                        draw_box_brush(rt, pr, 7.0, &b_bg);
+                    }
+                    if let Some(b_tx) = mk_brush(rt, [tx_rgb[0], tx_rgb[1], tx_rgb[2], 1.0]) {
+                        draw_str(rt, &d2d.font_seg, label, pr.d2d(), &b_tx, 2);
+                    }
+                }
+            }
+            draw_button(rt, d2d, l.reset_pos, "居中到当前屏幕", false, false, &pal);
+            draw_str(rt, &d2d.font_wrap, "提示：双击桌面便签即可快速编辑；点击待办方框可直接在桌面上勾选完成。", shift_rect(D2D_RECT_F { left: 332.0, top: 386.0, right: 516.0, bottom: 452.0 }, dx), &b_ink3, 0);
         }
-        if let Some(ds) = l.delete_sticker {
-            draw_button(rt, d2d, ds, "删除所选贴纸", false, true, &pal);
+        WidgetKind::Weather | WidgetKind::SystemMonitor => {
+            let prev_cfg = draft_with_inputs(hwnd, &st.draft);
+            draw_str(rt, &d2d.font_small, &format!("当前尺寸 {}×{} · 位置 ({}, {})", prev_cfg.width, prev_cfg.height, prev_cfg.x, prev_cfg.y), shift_rect(D2D_RECT_F { left: 332.0, top: 274.0, right: 516.0, bottom: 294.0 }, dx), &b_ink2, 0);
+            draw_button(rt, d2d, l.reset_pos, "居中到当前屏幕", false, false, &pal);
+            let tip = if st.draft.kind.is_weather() {
+                "提示：右键桌面天气卡可随时手动刷新；也可在「顶部触发 → 岛上实时数据」中同步展示天气。"
+            } else {
+                "提示：可拖动桌面卡片四边自由调整尺寸；也可在「顶部触发 → 岛上实时数据」中将 CPU/内存显示在灵动岛上。"
+            };
+            draw_str(rt, &d2d.font_wrap, tip, shift_rect(D2D_RECT_F { left: 332.0, top: 388.0, right: 516.0, bottom: 468.0 }, dx), &b_ink3, 0);
         }
-        draw_str(rt, &d2d.font_wrap, "提示：点击上方贴纸格可添加元素；保存后在桌面直接拖动贴纸即可调整位置。", shift_rect(D2D_RECT_F { left: 332.0, top: 524.0, right: 516.0, bottom: 562.0 }, dx), &b_ink3, 0);
-    } else {
-        draw_button(rt, d2d, l.reco_size, "按要素设为推荐尺寸", false, false, &pal);
-        let prev_cfg = draft_with_inputs(hwnd, &st.draft);
-        draw_str(rt, &d2d.font_small, &format!("当前尺寸 {}×{} · 位置 ({}, {})", prev_cfg.width, prev_cfg.height, prev_cfg.x, prev_cfg.y), shift_rect(D2D_RECT_F { left: 332.0, top: 326.0, right: 516.0, bottom: 346.0 }, dx), &b_ink2, 0);
-        draw_button(rt, d2d, l.reset_pos, "居中到当前屏幕", false, false, &pal);
-        let sum = shift_box(b(332.0, 388.0, 516.0, 548.0), dx);
-        if let Some(b_bg) = mk_brush(rt, pal.row_selected) {
-            draw_box_brush(rt, sum, 10.0, &b_bg);
+        WidgetKind::Network => {
+            draw_button(rt, d2d, l.reco_size, "按要素设为推荐尺寸", false, false, &pal);
+            let prev_cfg = draft_with_inputs(hwnd, &st.draft);
+            draw_str(rt, &d2d.font_small, &format!("当前尺寸 {}×{} · 位置 ({}, {})", prev_cfg.width, prev_cfg.height, prev_cfg.x, prev_cfg.y), shift_rect(D2D_RECT_F { left: 332.0, top: 326.0, right: 516.0, bottom: 346.0 }, dx), &b_ink2, 0);
+            draw_button(rt, d2d, l.reset_pos, "居中到当前屏幕", false, false, &pal);
+            let sum = shift_box(b(332.0, 388.0, 516.0, 548.0), dx);
+            if let Some(b_bg) = mk_brush(rt, pal.row_selected) {
+                draw_box_brush(rt, sum, 10.0, &b_bg);
+            }
+            draw_str(rt, &d2d.font_bold, &format!("已启用 {} 类展示", display_group_count(&prev_cfg)), shift_rect(D2D_RECT_F { left: 342.0, top: 396.0, right: 506.0, bottom: 416.0 }, dx), &b_ink1, 0);
+            let summary = network_summary_lines(&prev_cfg);
+            draw_str(rt, &d2d.font_wrap, &summary, shift_rect(D2D_RECT_F { left: 342.0, top: 420.0, right: 506.0, bottom: 542.0 }, dx), &b_ink2, 0);
         }
-        draw_str(rt, &d2d.font_bold, &format!("已启用 {} 类展示", display_group_count(&prev_cfg)), shift_rect(D2D_RECT_F { left: 342.0, top: 396.0, right: 506.0, bottom: 416.0 }, dx), &b_ink1, 0);
-        let summary = network_summary_lines(&prev_cfg);
-        draw_str(rt, &d2d.font_wrap, &summary, shift_rect(D2D_RECT_F { left: 342.0, top: 420.0, right: 506.0, bottom: 542.0 }, dx), &b_ink2, 0);
     }
 
     paint_dropdown_overlay(rt, d2d, st, &l, &pal);
@@ -1319,7 +1478,9 @@ pub fn preview_stage_box() -> BoxD {
 }
 
 pub fn preview_stage_box_w(content_w: f32) -> BoxD {
-    shift_box(preview_stage_box(), right_col_dx(content_w))
+    let base = preview_stage_box();
+    let r = (content_w - 18.0).max(base.r);
+    b(base.l, base.t, r, base.b)
 }
 
 /// Hit test a sticker inside the live preview box at detail-local `(x, y)`.
@@ -1383,6 +1544,12 @@ pub enum DetailClick {
     SetStickerSize(usize),
     DeleteSticker,
     SelectPreviewSticker(usize),
+    SetWeatherUnit(usize),
+    ToggleWeatherDetails,
+    ToggleWeatherForecast,
+    RefreshWeatherNow,
+    ToggleSysElem(usize),
+    ApplyStickyPreset(usize),
     None,
 }
 
@@ -1433,6 +1600,40 @@ pub fn classify_click(st_cfg: &DesktopWidgetConfig, open_dropdown: Option<DropKi
                     return DetailClick::DeleteSticker;
                 }
             }
+            DetailClick::None
+        }
+        WidgetKind::StickyNote => {
+            for (i, slot) in l.sticky_presets.iter().enumerate() {
+                if slot.map(|r| r.contains(x, y)).unwrap_or(false) {
+                    return DetailClick::ApplyStickyPreset(i);
+                }
+            }
+            if l.reset_pos.contains(x, y) { return DetailClick::ResetPos; }
+            DetailClick::None
+        }
+        WidgetKind::Weather => {
+            if let Some(wu) = l.weather_unit {
+                if let Some(i) = seg_index(wu, 2, x, y) { return DetailClick::SetWeatherUnit(i); }
+            }
+            if l.weather_details.map(|r| r.contains(x, y)).unwrap_or(false) {
+                return DetailClick::ToggleWeatherDetails;
+            }
+            if l.weather_forecast.map(|r| r.contains(x, y)).unwrap_or(false) {
+                return DetailClick::ToggleWeatherForecast;
+            }
+            if l.weather_refresh.map(|r| r.contains(x, y)).unwrap_or(false) {
+                return DetailClick::RefreshWeatherNow;
+            }
+            if l.reset_pos.contains(x, y) { return DetailClick::ResetPos; }
+            DetailClick::None
+        }
+        WidgetKind::SystemMonitor => {
+            for (i, slot) in l.sys_switches.iter().enumerate() {
+                if slot.map(|r| r.contains(x, y)).unwrap_or(false) {
+                    return DetailClick::ToggleSysElem(i);
+                }
+            }
+            if l.reset_pos.contains(x, y) { return DetailClick::ResetPos; }
             DetailClick::None
         }
         WidgetKind::Network => {
@@ -1701,6 +1902,45 @@ unsafe fn apply_click(hwnd: HWND, click: DetailClick) {
                 st.selected_sticker = Some(i);
             }
         }
+        DetailClick::SetWeatherUnit(idx) => {
+            st.draft.weather_fahrenheit = idx == 1;
+        }
+        DetailClick::ToggleWeatherDetails => {
+            st.draft.show_weather_details = !st.draft.show_weather_details;
+        }
+        DetailClick::ToggleWeatherForecast => {
+            st.draft.show_weather_forecast = !st.draft.show_weather_forecast;
+        }
+        DetailClick::RefreshWeatherNow => {
+            st.draft.weather_city = get_text(hwnd, ID_CITY).trim().to_string();
+            island_window::refresh_weather_city(&st.draft.weather_city);
+        }
+        DetailClick::ToggleSysElem(i) => {
+            let mut next = st.draft.clone();
+            match i {
+                0 => next.show_cpu = !next.show_cpu,
+                1 => next.show_mem = !next.show_mem,
+                2 => next.show_disk = !next.show_disk,
+                3 => next.show_sys_chart = !next.show_sys_chart,
+                4 => next.show_uptime = !next.show_uptime,
+                _ => {}
+            }
+            if next.any_sys_display_enabled() {
+                st.draft = next;
+            }
+        }
+        DetailClick::ApplyStickyPreset(idx) => {
+            if let Some(&(_, bg, tc, tx, ac)) = clipisland_core::widgets::STICKY_NOTE_PRESETS.get(idx) {
+                st.draft.bg_color = bg.to_string();
+                st.draft.title_color = tc.to_string();
+                st.draft.text_color = tx.to_string();
+                st.draft.accent_color = ac.to_string();
+                set_edit_text(hwnd, ID_HEX_BASE, bg);
+                set_edit_text(hwnd, ID_HEX_BASE + 1, tc);
+                set_edit_text(hwnd, ID_HEX_BASE + 2, tx);
+                set_edit_text(hwnd, ID_HEX_BASE + 3, ac);
+            }
+        }
         DetailClick::None => {}
     }
     let _ = InvalidateRect(hwnd, None, false);
@@ -1734,7 +1974,11 @@ unsafe extern "system" fn detail_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_TIMER => {
             if wparam.0 == TIMER_PREVIEW_REFRESH {
                 if let Some(st) = state(hwnd) {
-                    if st.draft.kind.is_network() || !st.draft.elements.is_empty() {
+                    if st.draft.kind.is_network()
+                        || st.draft.kind.is_system_monitor()
+                        || st.draft.kind.is_weather()
+                        || !st.draft.elements.is_empty()
+                    {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -1831,6 +2075,11 @@ unsafe extern "system" fn detail_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                         if st.focused == Some(id) {
                             st.focused = None;
                             let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        if id == ID_CITY && st.draft.kind.is_weather() {
+                            let city = get_text(hwnd, ID_CITY).trim().to_string();
+                            st.draft.weather_city = city.clone();
+                            island_window::refresh_weather_city(&city);
                         }
                     }
                     EN_CHANGE => {

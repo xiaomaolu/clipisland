@@ -14,7 +14,9 @@
 use crate::platform_win::island_window;
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
 use crate::platform_win::typography::TypographyContext;
-use crate::platform_win::widget_card_view::{draw_card_content, live_data_for};
+use crate::platform_win::widget_card_view::{
+    draw_card_content, live_data_for, sticky_note_checkbox_hit,
+};
 use clipisland_core::widgets::element_hit_index;
 use clipisland_core::config::AppConfig;
 use clipisland_core::widgets::{
@@ -41,11 +43,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, IDC_ARROW,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, RegisterClassW, SetCursor,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    GWLP_USERDATA, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 /// Logical DIPs of shadow margin around the card inside each layered window.
@@ -63,6 +66,10 @@ const MENU_ADD: usize = 0x104;
 const MENU_REMOVE: usize = 0x105;
 const MENU_SETTINGS: usize = 0x106;
 const MENU_HIDE: usize = 0x107;
+const MENU_ADD_STICKY: usize = 0x108;
+const MENU_ADD_WEATHER: usize = 0x109;
+const MENU_ADD_MONITOR: usize = 0x10A;
+const MENU_REFRESH_WEATHER: usize = 0x10B;
 
 struct WidgetSurface {
     _factory: ID2D1Factory,
@@ -168,6 +175,42 @@ pub fn refresh_network_cards() {
             unsafe {
                 if let Some(ctx) = ctx_mut(entry.hwnd) {
                     if ctx.shown && ctx.cfg.kind.is_network() {
+                        ctx.render();
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Re-renders visible system monitor cards from the latest shared CPU/RAM/disk sample cache.
+pub fn refresh_system_monitor_cards() {
+    let _ = MANAGER.try_with(|cell| {
+        let Ok(mgr) = cell.try_borrow() else {
+            return;
+        };
+        for entry in &mgr.windows {
+            unsafe {
+                if let Some(ctx) = ctx_mut(entry.hwnd) {
+                    if ctx.shown && ctx.cfg.kind.is_system_monitor() {
+                        ctx.render();
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Re-renders visible weather cards from the latest shared Open-Meteo cache.
+pub fn refresh_weather_cards() {
+    let _ = MANAGER.try_with(|cell| {
+        let Ok(mgr) = cell.try_borrow() else {
+            return;
+        };
+        for entry in &mgr.windows {
+            unsafe {
+                if let Some(ctx) = ctx_mut(entry.hwnd) {
+                    if ctx.shown && ctx.cfg.kind.is_weather() {
                         ctx.render();
                     }
                 }
@@ -431,6 +474,7 @@ unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool, visible: boo
     let hinst = GetModuleHandleW(None).ok()?;
     let app_icon = LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default();
     let wc = WNDCLASSW {
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(widget_wnd_proc),
         hInstance: hinst.into(),
         hIcon: app_icon,
@@ -708,9 +752,17 @@ fn show_context_menu(hwnd: HWND) {
             },
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_menu(menu, MENU_ADD, "新建一张文字卡…");
+        if ctx.cfg.kind.is_weather() {
+            append_menu(menu, MENU_REFRESH_WEATHER, "立即刷新天气");
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        append_menu(menu, MENU_ADD_MONITOR, "新建系统监测卡…");
+        append_menu(menu, MENU_ADD_WEATHER, "新建天气卡…");
+        append_menu(menu, MENU_ADD_STICKY, "新建桌面便签…");
+        append_menu(menu, MENU_ADD, "新建文字卡…");
         if !ctx.cfg.kind.is_network() {
-            append_menu(menu, MENU_REMOVE, "删除此文字卡");
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_menu(menu, MENU_REMOVE, &format!("删除此{}", ctx.cfg.kind.label()));
         }
         append_menu(menu, MENU_SETTINGS, "打开桌面卡设置…");
 
@@ -729,12 +781,13 @@ fn show_context_menu(hwnd: HWND) {
         .0 as usize;
         let _ = DestroyMenu(menu);
         if cmd != 0 {
-            handle_menu_command(&id, cmd);
+            let weather_city = ctx.cfg.weather_city.clone();
+            handle_menu_command(&id, &weather_city, cmd);
         }
     }
 }
 
-fn handle_menu_command(id: &str, cmd: usize) {
+fn handle_menu_command(id: &str, weather_city: &str, cmd: usize) {
     match cmd {
         MENU_EDIT => {
             island_window::open_widget_detail_by_id(id);
@@ -757,8 +810,20 @@ fn handle_menu_command(id: &str, cmd: usize) {
                 };
             });
         }
+        MENU_REFRESH_WEATHER => {
+            island_window::refresh_weather_city(weather_city);
+        }
         MENU_ADD => {
             island_window::open_new_widget_detail_by_kind(WidgetKind::Text);
+        }
+        MENU_ADD_STICKY => {
+            island_window::open_new_widget_detail_by_kind(WidgetKind::StickyNote);
+        }
+        MENU_ADD_WEATHER => {
+            island_window::open_new_widget_detail_by_kind(WidgetKind::Weather);
+        }
+        MENU_ADD_MONITOR => {
+            island_window::open_new_widget_detail_by_kind(WidgetKind::SystemMonitor);
         }
         MENU_REMOVE => {
             let _ = island_window::remove_desktop_widget(id);
@@ -795,7 +860,32 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             if let Some(ctx) = ctx_mut(hwnd) {
+                if ctx.cfg.kind.is_sticky_note() {
+                    let x = (lparam.0 & 0xFFFF) as i16 as f32 / ctx.dpi;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / ctx.dpi;
+                    let lx = x - SHADOW_PAD_X;
+                    let ly = y - SHADOW_PAD_TOP;
+                    if let Some(line_idx) = sticky_note_checkbox_hit(&ctx.cfg, lx, ly) {
+                        if ctx.cfg.toggle_checklist_line(line_idx) {
+                            let id = ctx.id.clone();
+                            ctx.render();
+                            let _ = island_window::update_desktop_widget(&id, move |w| {
+                                let _ = w.toggle_checklist_line(line_idx);
+                            });
+                            return LRESULT(0);
+                        }
+                    }
+                }
                 begin_drag(ctx, lparam);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            if let Some(ctx) = ctx_mut(hwnd) {
+                if ctx.cfg.kind.is_sticky_note() || ctx.cfg.kind == WidgetKind::Text {
+                    let id = ctx.id.clone();
+                    island_window::open_widget_detail_by_id(&id);
+                }
             }
             LRESULT(0)
         }

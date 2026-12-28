@@ -628,6 +628,9 @@ pub struct IslandUiModel {
     pub batch_selected: Vec<String>,
     pub undo_banner_active: bool,
     pub toast_message: Option<String>,
+    /// Live dynamic telemetry text displayed inside the collapsed island pill (e.g. CPU/RAM, NetSpeed, Weather).
+    pub pill_live_text: Option<String>,
+    pub pill_live_width: f32,
     pub caret_visible: bool,
     pub dark_mode: bool,
     pub bg_opacity_percent: u8,
@@ -677,6 +680,8 @@ impl Default for IslandUiModel {
             batch_selected: Vec::new(),
             undo_banner_active: false,
             toast_message: None,
+            pill_live_text: None,
+            pill_live_width: Self::PILL_ICON_WIDTH as f32,
             caret_visible: true,
             dark_mode: false,
             bg_opacity_percent: 100,
@@ -854,19 +859,47 @@ impl IslandUiModel {
         Some(self.list_top_y(paused, fullscreen) + rel as f32 * Self::ROW_HEIGHT)
     }
 
+    /// Updates live telemetry text displayed on the collapsed island pill and computes its snug width.
+    pub fn set_pill_live_text(&mut self, text: Option<String>) -> bool {
+        let normalized = text.filter(|s| !s.trim().is_empty());
+        if self.pill_live_text == normalized {
+            return false;
+        }
+        self.pill_live_width = match &normalized {
+            Some(s) => {
+                let visual_units: f32 = s
+                    .chars()
+                    .map(|c| if c.is_ascii() { 1.0 } else { 1.75 })
+                    .sum();
+                (50.0 + visual_units * 6.8).clamp(124.0, 224.0)
+            }
+            None => Self::PILL_ICON_WIDTH as f32,
+        };
+        self.pill_live_text = normalized;
+        true
+    }
+
     /// Current morphed logical dimensions of the primary island panel (excluding shadow margin).
     pub fn current_island_size(&self) -> (f32, f32) {
         let e = self.anim.eased_expand();
+        let has_live = self.pill_live_text.is_some();
+        let base_w = if has_live {
+            self.pill_live_width.clamp(124.0, 224.0)
+        } else {
+            Self::PILL_ICON_WIDTH as f32
+        };
+        let hover_target_w = if has_live {
+            base_w + 8.0
+        } else {
+            Self::PILL_HOVER_WIDTH as f32
+        };
         let hover_w = lerp(
-            Self::PILL_ICON_WIDTH as f32,
-            Self::PILL_HOVER_WIDTH as f32,
+            base_w,
+            hover_target_w,
             self.anim.eased_pill_hover().max(self.anim.cue_t),
         );
-        let toast_w = lerp(
-            hover_w,
-            Self::PILL_TOAST_WIDTH as f32,
-            self.anim.eased_toast(),
-        );
+        let toast_target_w = (Self::PILL_TOAST_WIDTH as f32).max(base_w);
+        let toast_w = lerp(hover_w, toast_target_w, self.anim.eased_toast());
         let notif_e = self.anim.eased_notif_banner();
         let collapsed_w = lerp(toast_w, Self::PILL_NOTIF_WIDTH as f32, notif_e);
         let base_h = lerp(
@@ -1568,6 +1601,8 @@ mod tests {
                 otp_code: None,
                 arrived_at_ms: id * 1000,
                 read: false,
+                repeat_count: 1,
+                grouped_ids: vec![id],
             })
             .collect();
         ui.clamp_notif_selection();

@@ -48,6 +48,55 @@ impl Default for HistoryConfig {
     }
 }
 
+/// What live dynamic data is displayed on the collapsed Dynamic Island pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IslandPillMode {
+    /// Compact brand icon capsule only.
+    Icon,
+    /// Live network speed (`↓ / ↑`).
+    NetSpeed,
+    /// Live CPU & RAM telemetry (`CPU · 内存`).
+    #[default]
+    SysMonitor,
+    /// Live local weather (`多云 24°`).
+    Weather,
+    /// Smart auto-rotation across NetSpeed, SysMonitor, and Weather.
+    Cycle,
+}
+
+impl IslandPillMode {
+    pub const ALL: [IslandPillMode; 5] = [
+        IslandPillMode::Icon,
+        IslandPillMode::SysMonitor,
+        IslandPillMode::NetSpeed,
+        IslandPillMode::Weather,
+        IslandPillMode::Cycle,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IslandPillMode::Icon => "仅图标",
+            IslandPillMode::SysMonitor => "系统监测",
+            IslandPillMode::NetSpeed => "实时网速",
+            IslandPillMode::Weather => "实时天气",
+            IslandPillMode::Cycle => "智能轮播",
+        }
+    }
+
+    pub fn needs_net(self) -> bool {
+        matches!(self, IslandPillMode::NetSpeed | IslandPillMode::Cycle)
+    }
+
+    pub fn needs_sys(self) -> bool {
+        matches!(self, IslandPillMode::SysMonitor | IslandPillMode::Cycle)
+    }
+
+    pub fn needs_weather(self) -> bool {
+        matches!(self, IslandPillMode::Weather | IslandPillMode::Cycle)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TriggerConfig {
@@ -58,6 +107,9 @@ pub struct TriggerConfig {
     #[serde(default = "default_true")]
     pub show_edge_bar: bool,
     pub icon_only: bool,
+    /// Live telemetry / dynamic data shown on the collapsed island pill.
+    #[serde(default)]
+    pub pill_mode: IslandPillMode,
     pub anchor_percent: i32,
     /// Width in screen pixels. Zero preserves the original full-width edge.
     pub edge_width_px: i32,
@@ -113,6 +165,7 @@ impl Default for TriggerConfig {
             show_icon: true,
             show_edge_bar: true,
             icon_only: false,
+            pill_mode: IslandPillMode::SysMonitor,
             anchor_percent: 50,
             edge_width_px: 0,
             edge_height_px: 6,
@@ -269,6 +322,9 @@ pub struct NotificationConfig {
     #[serde(default = "default_true")]
     pub mute_in_fullscreen: bool,
     pub do_not_disturb: bool,
+    /// Automatically stack / collapse repetitive notifications from the same app + topic.
+    #[serde(default = "default_true")]
+    pub group_duplicates: bool,
     pub max_items: usize,
 }
 
@@ -280,6 +336,7 @@ impl Default for NotificationConfig {
             banner_duration_ms: 4500,
             mute_in_fullscreen: true,
             do_not_disturb: false,
+            group_duplicates: true,
             max_items: 60,
         }
     }

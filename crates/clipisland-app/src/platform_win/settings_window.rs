@@ -5,7 +5,7 @@ use crate::platform_win::hotkey::{format_hotkey_from_vk, HotkeyRegistrationStatu
 use crate::platform_win::icons;
 use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
 use crate::ui_model::{format_bytes, ThemePalette, UiRadius};
-use clipisland_core::config::{AppConfig, LayoutMode, ThemeMode, TriggerConfig};
+use clipisland_core::config::{AppConfig, IslandPillMode, LayoutMode, ThemeMode, TriggerConfig};
 use clipisland_core::model::PerfSnapshot;
 use clipisland_core::notifications::NotificationListenerStatus;
 use clipisland_core::updater::{UpdateState, CURRENT_VERSION};
@@ -136,23 +136,58 @@ const NOTIF_DURATION_OPTIONS: [(&str, u64); 4] = [
 
 const CHOICES_WIDTH: f32 = 312.0;
 /// Desktop-widget list layout inside the settings page (logical DIPs).
-const FIXED_ROW_Y: f32 = 198.0;
+const QUICK_ADD_TOP: f32 = 140.0;
+const QUICK_ADD_BOTTOM: f32 = 172.0;
+const FIXED_ROW_Y: f32 = 202.0;
 const CUSTOM_LIST_Y: f32 = 276.0;
 const CUSTOM_ROW_H: f32 = 42.0;
 const WIDGET_BTN_W: f32 = 54.0;
 const WIDGET_BTN_GAP: f32 = 6.0;
 const WIDGET_VIS_ZONE_W: f32 = 42.0;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WidgetLaunch {
     /// Keep the tab chosen by the caller (used by non-widget settings entry points).
     KeepTab,
     List,
-    NewText,
+    NewCard(WidgetKind),
     EditNetwork,
     EditCard(usize),
 }
 
-/// Hit-zone geometry shared by fixed-card row and text-card rows.
+const QUICK_ADD_KINDS: [(WidgetKind, &str); 4] = [
+    (WidgetKind::SystemMonitor, "＋ 监测卡"),
+    (WidgetKind::Weather, "＋ 天气卡"),
+    (WidgetKind::StickyNote, "＋ 便签"),
+    (WidgetKind::Text, "＋ 文字卡"),
+];
+
+fn quick_add_card_rects(cx: f32, cr: f32) -> [(WidgetKind, &'static str, D2D_RECT_F); 4] {
+    let gap = 8.0;
+    let total_w = (cr - cx).max(240.0);
+    let btn_w = (total_w - gap * 3.0) / 4.0;
+    let mut out = [(
+        WidgetKind::Text,
+        "",
+        D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    ); 4];
+    for (i, &(kind, label)) in QUICK_ADD_KINDS.iter().enumerate() {
+        let l = cx + i as f32 * (btn_w + gap);
+        out[i] = (
+            kind,
+            label,
+            D2D_RECT_F {
+                left: l,
+                top: QUICK_ADD_TOP,
+                right: l + btn_w,
+                bottom: QUICK_ADD_BOTTOM,
+            },
+        );
+    }
+    out
+}
+
+/// Hit-zone geometry shared by fixed-card row and custom-card rows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct WidgetRowZones {
     vis_l: f32,
@@ -171,7 +206,7 @@ fn widget_row_zones(cr: f32) -> WidgetRowZones {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WidgetListClick {
     ToggleGlobal,
-    AddTextCard,
+    AddCard(WidgetKind),
     ToggleFixedVisible,
     OpenFixedDetail,
     ToggleCardVisible(usize),
@@ -186,10 +221,12 @@ fn classify_widget_list_click(cr: f32, win_h: f32, y: f32, x: f32, cards_len: us
     if (62.0..118.0).contains(&y) {
         return WidgetListClick::ToggleGlobal;
     }
-    if (118.0..174.0).contains(&y) {
-        let left = cr - 168.0;
-        if x >= left && x <= cr {
-            return WidgetListClick::AddTextCard;
+    if (QUICK_ADD_TOP - 2.0..=QUICK_ADD_BOTTOM + 2.0).contains(&y) {
+        let cx = SIDEBAR_W + 24.0;
+        for (kind, _, rect) in quick_add_card_rects(cx, cr) {
+            if x >= rect.left && x <= rect.right {
+                return WidgetListClick::AddCard(kind);
+            }
         }
         return WidgetListClick::None;
     }
@@ -376,8 +413,8 @@ fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
 
 const TRIGGER_PREVIEW_TOP: f32 = 58.0;
 const TRIGGER_PREVIEW_H: f32 = 96.0;
-const TRIGGER_ROWS_START_Y: f32 = 162.0;
-const TRIGGER_ROW_H: f32 = 54.0;
+const TRIGGER_ROWS_START_Y: f32 = 160.0;
+const TRIGGER_ROW_H: f32 = 50.0;
 
 struct TriggerRow {
     title: fn(&TriggerConfig) -> &'static str,
@@ -437,9 +474,16 @@ const AUTOHIDE_CHOICES: &[(&str, i32)] = &[
     ("1000", 1000),
     ("1500", 1500),
 ];
+const PILL_MODE_CHOICES: &[(&str, i32)] = &[
+    ("仅图标", 0),
+    ("监测", 1),
+    ("网速", 2),
+    ("天气", 3),
+    ("轮播", 4),
+];
 
 // Drawing and hit testing share the same choices, bounds and enablement.
-const TRIGGER_ROWS: [TriggerRow; 5] = [
+const TRIGGER_ROWS: [TriggerRow; 6] = [
     TriggerRow {
         title: |_| "打开方式",
         note: |_| "隐藏或常驻图标 · 悬停或点击",
@@ -514,6 +558,28 @@ const TRIGGER_ROWS: [TriggerRow; 5] = [
         value: |c| c.auto_hide_ms as i32,
         apply: |c, v| c.auto_hide_ms = v as u64,
     },
+    TriggerRow {
+        title: |_| "岛上实时数据",
+        note: |_| "收起胶囊常显 CPU/内存、网速、天气或轮播",
+        available: |c| c.show_icon,
+        choices: |_| PILL_MODE_CHOICES,
+        value: |c| match c.pill_mode {
+            IslandPillMode::Icon => 0,
+            IslandPillMode::SysMonitor => 1,
+            IslandPillMode::NetSpeed => 2,
+            IslandPillMode::Weather => 3,
+            IslandPillMode::Cycle => 4,
+        },
+        apply: |c, v| {
+            c.pill_mode = match v {
+                1 => IslandPillMode::SysMonitor,
+                2 => IslandPillMode::NetSpeed,
+                3 => IslandPillMode::Weather,
+                4 => IslandPillMode::Cycle,
+                _ => IslandPillMode::Icon,
+            };
+        },
+    },
 ];
 
 fn trigger_preview_screen_rect(cx: f32, cr: f32) -> D2D_RECT_F {
@@ -544,7 +610,7 @@ fn trigger_choice(cfg: &TriggerConfig, row: isize, right: f32, x: f32, y: f32) -
     let dy = y - (TRIGGER_ROWS_START_Y + row as f32 * TRIGGER_ROW_H);
     if !option.enabled(cfg)
         || !(0.0..CHOICES_WIDTH).contains(&offset)
-        || !(10.0..44.0).contains(&dy)
+        || !(8.0..42.0).contains(&dy)
     {
         return None;
     }
@@ -879,11 +945,11 @@ pub fn apply_widget_launch(settings_hwnd: HWND, launch: WidgetLaunch) {
         match launch {
             WidgetLaunch::KeepTab => None,
             WidgetLaunch::List => None,
-            WidgetLaunch::NewText => {
+            WidgetLaunch::NewCard(kind) => {
                 if count < MAX_DESKTOP_WIDGETS {
                     Some((
-                        widget_detail_view::DetailTarget::NewText,
-                        DesktopWidgetConfig::for_kind(WidgetKind::Text, count),
+                        widget_detail_view::DetailTarget::NewCard(kind),
+                        DesktopWidgetConfig::for_kind(kind, count),
                         dark,
                     ))
                 } else {
@@ -1452,9 +1518,9 @@ unsafe extern "system" fn settings_wnd_proc(
                                         st.config.desktop_widgets.enabled = !st.config.desktop_widgets.enabled;
                                         changed = true;
                                     }
-                                    WidgetListClick::AddTextCard => {
+                                    WidgetListClick::AddCard(kind) => {
                                         if cards_len < MAX_DESKTOP_WIDGETS {
-                                            pending_launch = Some(WidgetLaunch::NewText);
+                                            pending_launch = Some(WidgetLaunch::NewCard(kind));
                                         }
                                     }
                                     WidgetListClick::ToggleFixedVisible => {
@@ -1491,7 +1557,12 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         SettingsTab::DesktopZones => match row {
                             0 => {
-                                st.config.desktop_zones.enabled = !st.config.desktop_zones.enabled;
+                                let was_enabled = st.config.desktop_zones.enabled;
+                                st.config.desktop_zones.enabled = !was_enabled;
+                                if !was_enabled {
+                                    // Clean up native desktop clutter immediately when turning on organizer.
+                                    st.config.desktop_zones.hide_native_icons = true;
+                                }
                                 changed = true;
                             }
                             1 => {
@@ -1574,6 +1645,11 @@ unsafe extern "system" fn settings_wnd_proc(
                                 changed = true;
                             }
                             5 => {
+                                st.config.notifications.group_duplicates =
+                                    !st.config.notifications.group_duplicates;
+                                changed = true;
+                            }
+                            6 => {
                                 let _ = PostMessageW(
                                     st.owner_hwnd,
                                     WM_SETTINGS_ACTION_TEST_NOTIFICATION,
@@ -1731,7 +1807,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         st.widget_page = i / card_rows_per_page(win_h);
                                     }
                                 }
-                                widget_detail_view::DetailTarget::NewText => {
+                                widget_detail_view::DetailTarget::NewCard(_) => {
                                     let n = st.config.desktop_widgets.widgets.len();
                                     if n < MAX_DESKTOP_WIDGETS {
                                         st.config.desktop_widgets.widgets.push(cfg);
@@ -2195,7 +2271,7 @@ fn paint_settings(st: &SettingsState) {
                     &b_white,
                 );
 
-                // 5 Compact Trigger Controls below preview card
+                // 6 Compact Trigger Controls below preview card
                 for (index, option) in TRIGGER_ROWS.iter().enumerate() {
                     let y = TRIGGER_ROWS_START_Y + index as f32 * TRIGGER_ROW_H;
                     let enabled = option.enabled(cfg);
@@ -2205,11 +2281,13 @@ fn paint_settings(st: &SettingsState) {
                         rt,
                         &d2d.font_bold,
                         (option.title)(cfg),
-                        D2D_RECT_F { left: cx, top: y + 6.0, right: left - 6.0, bottom: y + 25.0 },
+                        D2D_RECT_F { left: cx, top: y + 5.0, right: left - 6.0, bottom: y + 23.0 },
                         ink,
                     );
                     let note = if enabled {
                         (option.note)(cfg)
+                    } else if index == 5 && !cfg.show_icon {
+                        "需开启「显示悬停」或「显示点击」"
                     } else if cfg.enabled {
                         "仅悬停图标时不生效"
                     } else {
@@ -2219,12 +2297,12 @@ fn paint_settings(st: &SettingsState) {
                         rt,
                         &d2d.font_small,
                         note,
-                        D2D_RECT_F { left: cx, top: y + 27.0, right: left - 6.0, bottom: y + 46.0 },
+                        D2D_RECT_F { left: cx, top: y + 25.0, right: left - 6.0, bottom: y + 43.0 },
                         &b_ink3,
                     );
                     let width = option.cell_width(cfg);
                     let track = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left, top: y + 10.0, right: cr, bottom: y + 44.0 },
+                        rect: D2D_RECT_F { left, top: y + 8.0, right: cr, bottom: y + 42.0 },
                         radiusX: UiRadius::CONTROL,
                         radiusY: UiRadius::CONTROL,
                     };
@@ -2233,9 +2311,9 @@ fn paint_settings(st: &SettingsState) {
                         let start = left + i as f32 * width;
                         let rect = D2D_RECT_F {
                             left: start + 2.0,
-                            top: y + 12.0,
+                            top: y + 10.0,
                             right: start + width - 2.0,
-                            bottom: y + 42.0,
+                            bottom: y + 40.0,
                         };
                         let selected = enabled && *value == (option.value)(cfg);
                         if selected {
@@ -2417,39 +2495,88 @@ fn paint_settings(st: &SettingsState) {
                     draw_switch_row(
                         rt, d2d, cx, cr, 62.0,
                         "启用桌面卡",
-                        "控制所有桌面卡显示；每张卡还可通过右侧小开关单独控制显隐",
+                        "控制所有桌面卡显示；每张卡还可通过右侧开关单独控制显隐",
                         st.config.desktop_widgets.enabled,
                         &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                     );
-                    // Row 1: add text card button
-                    draw_str(rt, &d2d.font_bold, "新增文字卡", D2D_RECT_F { left: cx, top: 124.0, right: cr - 176.0, bottom: 144.0 }, &b_ink1);
-                    draw_str(rt, &d2d.font_small, "文字卡支持添加彩色元素贴纸并自由摆放", D2D_RECT_F { left: cx, top: 146.0, right: cr - 176.0, bottom: 166.0 }, &b_ink3);
-                    let q_left = cr - 168.0;
-                    let q_rect = D2D_RECT_F { left: q_left, top: 129.0, right: cr, bottom: 163.0 };
-                    if let Some(b_q) = mk_brush(rt, pal.accent) {
-                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q_rect, radiusX: 8.0, radiusY: 8.0 }, &b_q);
+                    // Quick-Add 4-Card Gallery Bar (SystemMonitor / Weather / StickyNote / Text)
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        "快速添加桌面卡（点击打开可视化编辑器与实时预览）",
+                        D2D_RECT_F { left: cx, top: 121.0, right: cr, bottom: 137.0 },
+                        &b_ink3,
+                    );
+                    let at_cap = st.config.desktop_widgets.widgets.len() >= MAX_DESKTOP_WIDGETS;
+                    for (kind, label, rect) in quick_add_card_rects(cx, cr) {
+                        let (bg_rgba, fg_rgba) = widget_kind_tint(kind, dark);
+                        let fill = if at_cap { pal.row_selected } else { bg_rgba };
+                        let border = if at_cap { pal.hairline } else { [fg_rgba[0], fg_rgba[1], fg_rgba[2], if dark { 0.34 } else { 0.24 }] };
+                        let rr = D2D1_ROUNDED_RECT { rect, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL };
+                        if let Some(b_bg) = mk_brush(rt, fill) {
+                            rt.FillRoundedRectangle(&rr, &b_bg);
+                        }
+                        if let Some(b_bd) = mk_brush(rt, border) {
+                            rt.DrawRoundedRectangle(&rr, &b_bd, 1.0, None);
+                        }
+                        if let Some(b_fg) = mk_brush(rt, if at_cap { pal.ink_muted } else { fg_rgba }) {
+                            draw_str(rt, &d2d.font_seg_center, label, rect, &b_fg);
+                        }
                     }
-                    draw_str(rt, &d2d.font_seg_center, "＋ 新增文字卡", q_rect, &b_white);
 
                     let dw = &st.config.desktop_widgets;
                     // Fixed built-in network card section
-                    draw_str(rt, &d2d.font_small, "固定卡片（内置网络卡，不可删除）", D2D_RECT_F { left: cx, top: 178.0, right: cr, bottom: 196.0 }, &b_ink3);
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        "内置固定卡片（实时网络卡，不可删除）",
+                        D2D_RECT_F { left: cx, top: 182.0, right: cr, bottom: 199.0 },
+                        &b_ink3,
+                    );
                     let z = widget_row_zones(cr);
                     draw_card_row_chrome(rt, cx, FIXED_ROW_Y, cr, z, true, dw.network_card.visible, &pal, &b_sel);
-                    draw_str(rt, &d2d.font_seg_center, "固定", D2D_RECT_F { left: cx + 8.0, top: FIXED_ROW_Y + 7.0, right: cx + 52.0, bottom: FIXED_ROW_Y + 25.0 }, &b_accent);
-                    let fixed_title = if dw.network_card.title.trim().is_empty() { "网络卡".to_string() } else { format!("网络卡 · {}", dw.network_card.title.trim()) };
-                    draw_str(rt, &d2d.font_bold, &fixed_title, D2D_RECT_F { left: cx + 62.0, top: FIXED_ROW_Y + 3.0, right: z.vis_l - 8.0, bottom: FIXED_ROW_Y + 21.0 }, if dw.network_card.visible { &b_ink1 } else { &b_ink3 });
+                    draw_widget_kind_badge(rt, d2d, cx + 10.0, FIXED_ROW_Y + 5.0, WidgetKind::Network, dark);
+                    let fixed_title = if dw.network_card.title.trim().is_empty() {
+                        "实时网络".to_string()
+                    } else {
+                        dw.network_card.title.trim().to_string()
+                    };
+                    draw_str(
+                        rt,
+                        &d2d.font_bold,
+                        &fixed_title,
+                        D2D_RECT_F { left: cx + 58.0, top: FIXED_ROW_Y + 3.0, right: z.vis_l - 8.0, bottom: FIXED_ROW_Y + 21.0 },
+                        if dw.network_card.visible { &b_ink1 } else { &b_ink3 },
+                    );
                     let fmeta = widget_list_meta(&dw.network_card);
-                    draw_str(rt, &d2d.font_small, &fmeta, D2D_RECT_F { left: cx + 12.0, top: FIXED_ROW_Y + 21.0, right: z.vis_l - 8.0, bottom: FIXED_ROW_Y + 37.0 }, &b_ink3);
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        &fmeta,
+                        D2D_RECT_F { left: cx + 12.0, top: FIXED_ROW_Y + 21.0, right: z.vis_l - 8.0, bottom: FIXED_ROW_Y + 37.0 },
+                        &b_ink3,
+                    );
                     draw_mini_switch(rt, z, FIXED_ROW_Y, dw.network_card.visible, &pal, &b_sel);
                     draw_row_buttons(rt, d2d, z, FIXED_ROW_Y, true, false, &b_sel, &b_ink1, &b_ink2, &pal);
 
-                    // User text cards section
+                    // User desktop cards section (SystemMonitor / Weather / StickyNote / Text)
                     let cards = &dw.widgets;
                     let shown_cnt = cards.iter().filter(|w| w.visible).count() + if dw.network_card.visible { 1 } else { 0 };
-                    draw_str(rt, &d2d.font_small, &format!("我的文字卡（{} 张） · 当前共 {} 张卡显示中", cards.len(), shown_cnt), D2D_RECT_F { left: cx, top: 252.0, right: cr, bottom: 270.0 }, &b_ink3);
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        &format!("我的桌面卡（{} / {} 张） · 当前共 {} 张显示中", cards.len(), MAX_DESKTOP_WIDGETS, shown_cnt),
+                        D2D_RECT_F { left: cx, top: 254.0, right: cr, bottom: 272.0 },
+                        &b_ink3,
+                    );
                     if cards.is_empty() {
-                        draw_str(rt, &d2d.font_small, "还没有文字卡。点击上方「＋ 新增文字卡」创建一张，可添加彩色元素贴纸。", D2D_RECT_F { left: cx, top: 286.0, right: cr, bottom: 310.0 }, &b_ink3);
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            "还没有自定义桌面卡。点击上方「监测卡 / 天气卡 / 便签 / 文字卡」一键添加。",
+                            D2D_RECT_F { left: cx, top: 286.0, right: cr, bottom: 310.0 },
+                            &b_ink3,
+                        );
                     } else {
                         let rpp = card_rows_per_page(win_h);
                         let pages = cards.len().div_ceil(rpp).max(1);
@@ -2459,16 +2586,39 @@ fn paint_settings(st: &SettingsState) {
                             let Some(w) = cards.get(idx) else { break };
                             let y = CUSTOM_LIST_Y + i as f32 * CUSTOM_ROW_H;
                             draw_card_row_chrome(rt, cx, y, cr, z, false, w.visible, &pal, &b_sel);
-                            let title = if w.title.trim().is_empty() { "（无标题）".to_string() } else { w.title.trim().to_string() };
-                            let short_title: String = title.chars().take(14).collect();
-                            draw_str(rt, &d2d.font_bold, &format!("#{} {}", idx + 1, short_title), D2D_RECT_F { left: cx + 12.0, top: y + 3.0, right: z.vis_l - 8.0, bottom: y + 21.0 }, if w.visible { &b_ink1 } else { &b_ink3 });
+                            draw_widget_kind_badge(rt, d2d, cx + 10.0, y + 5.0, w.kind, dark);
+                            let title = if w.title.trim().is_empty() {
+                                w.kind.label().to_string()
+                            } else {
+                                w.title.trim().to_string()
+                            };
+                            let short_title: String = title.chars().take(16).collect();
+                            draw_str(
+                                rt,
+                                &d2d.font_bold,
+                                &short_title,
+                                D2D_RECT_F { left: cx + 58.0, top: y + 3.0, right: z.vis_l - 8.0, bottom: y + 21.0 },
+                                if w.visible { &b_ink1 } else { &b_ink3 },
+                            );
                             let meta = widget_list_meta(w);
-                            draw_str(rt, &d2d.font_small, &meta, D2D_RECT_F { left: cx + 12.0, top: y + 21.0, right: z.vis_l - 8.0, bottom: y + 37.0 }, &b_ink3);
+                            draw_str(
+                                rt,
+                                &d2d.font_small,
+                                &meta,
+                                D2D_RECT_F { left: cx + 12.0, top: y + 21.0, right: z.vis_l - 8.0, bottom: y + 37.0 },
+                                &b_ink3,
+                            );
                             draw_mini_switch(rt, z, y, w.visible, &pal, &b_sel);
                             draw_row_buttons(rt, d2d, z, y, true, true, &b_sel, &b_ink1, &b_ink2, &pal);
                         }
                         if pages > 1 {
-                            draw_str(rt, &d2d.font_small, &format!("第 {}/{} 页 · 点击翻页", page + 1, pages), D2D_RECT_F { left: cr - 210.0, top: win_h - 30.0, right: cr, bottom: win_h - 10.0 }, &b_ink3);
+                            draw_str(
+                                rt,
+                                &d2d.font_small,
+                                &format!("第 {}/{} 页 · 点击翻页", page + 1, pages),
+                                D2D_RECT_F { left: cr - 210.0, top: win_h - 30.0, right: cr, bottom: win_h - 10.0 },
+                                &b_ink3,
+                            );
                         }
                     }
                 }
@@ -2665,13 +2815,29 @@ fn paint_settings(st: &SettingsState) {
                     &b_accent,
                     &b_white,
                 );
+                draw_switch_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    342.0,
+                    "重复通知自动重叠归集",
+                    "同一应用与主题的连续重复消息自动堆叠为单卡并标注 ×N，点击或删除整组同步处理",
+                    st.config.notifications.group_duplicates,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
                 let status_desc = st.notif_status.summary();
                 draw_value_row(
                     rt,
                     d2d,
                     cx,
                     cr,
-                    342.0,
+                    398.0,
                     "系统通知监听状态与体验测试",
                     &status_desc,
                     "发送测试通知",
@@ -3834,6 +4000,52 @@ unsafe fn draw_row_buttons(
     }
 }
 
+fn widget_kind_tint(kind: WidgetKind, dark: bool) -> ([f32; 4], [f32; 4]) {
+    if dark {
+        match kind {
+            WidgetKind::Network => ([0.14, 0.25, 0.42, 0.45], [0.56, 0.78, 1.00, 1.0]),
+            WidgetKind::SystemMonitor => ([0.20, 0.22, 0.46, 0.48], [0.68, 0.74, 1.00, 1.0]),
+            WidgetKind::Weather => ([0.12, 0.28, 0.38, 0.48], [0.46, 0.84, 0.98, 1.0]),
+            WidgetKind::StickyNote => ([0.36, 0.28, 0.12, 0.48], [0.98, 0.82, 0.42, 1.0]),
+            WidgetKind::Text => ([0.22, 0.24, 0.29, 0.55], [0.84, 0.88, 0.96, 1.0]),
+        }
+    } else {
+        match kind {
+            WidgetKind::Network => ([0.90, 0.95, 1.00, 1.0], [0.11, 0.42, 0.82, 1.0]),
+            WidgetKind::SystemMonitor => ([0.92, 0.93, 1.00, 1.0], [0.27, 0.31, 0.78, 1.0]),
+            WidgetKind::Weather => ([0.89, 0.96, 0.99, 1.0], [0.06, 0.47, 0.67, 1.0]),
+            WidgetKind::StickyNote => ([0.99, 0.95, 0.84, 1.0], [0.65, 0.42, 0.04, 1.0]),
+            WidgetKind::Text => ([0.93, 0.95, 0.98, 1.0], [0.24, 0.30, 0.40, 1.0]),
+        }
+    }
+}
+
+unsafe fn draw_widget_kind_badge(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    x: f32,
+    y: f32,
+    kind: WidgetKind,
+    dark: bool,
+) {
+    let (bg, fg) = widget_kind_tint(kind, dark);
+    let rect = D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + 42.0,
+        bottom: y + 17.0,
+    };
+    if let Some(b_bg) = mk_brush(rt, bg) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT { rect, radiusX: 5.0, radiusY: 5.0 },
+            &b_bg,
+        );
+    }
+    if let Some(b_fg) = mk_brush(rt, fg) {
+        draw_str(rt, &d2d.font_seg_center, kind.short_badge(), rect, &b_fg);
+    }
+}
+
 fn widget_list_meta(w: &DesktopWidgetConfig) -> String {
     let layer = if w.layer == WidgetLayer::TopMost { "置顶" } else { "桌面层" };
     let through = if w.click_through { " · 穿透" } else { "" };
@@ -3850,6 +4062,41 @@ fn widget_list_meta(w: &DesktopWidgetConfig) -> String {
             if w.show_traffic { parts.push(format!("流量 {}", crate::platform_win::widget_card_view::traffic_mode_badge(w))); }
             format!("{} · {layer}{through}", parts.join(" + "))
         }
+        WidgetKind::Weather => {
+            let city = if w.weather_city.trim().is_empty() { "自动定位" } else { w.weather_city.trim() };
+            let unit = if w.weather_fahrenheit { "°F" } else { "°C" };
+            let mut parts = vec![format!("{city} ({unit})")];
+            if w.show_weather_details { parts.push("湿度/风速".into()); }
+            if w.show_weather_forecast { parts.push("3日预报".into()); }
+            format!("{} · {layer}{through}", parts.join(" · "))
+        }
+        WidgetKind::StickyNote => {
+            let mut total_tasks = 0usize;
+            let mut done_tasks = 0usize;
+            for line in w.body.lines() {
+                let t = line.trim_start();
+                if t.starts_with("- [x] ") || t.starts_with("- [X] ") {
+                    total_tasks += 1;
+                    done_tasks += 1;
+                } else if t.starts_with("- [ ] ") {
+                    total_tasks += 1;
+                }
+            }
+            if total_tasks > 0 {
+                format!("待办 {done_tasks}/{total_tasks} · 支持桌面勾选 · {layer}{through}")
+            } else {
+                format!("便签 {} 字 · 双击编辑 · {layer}{through}", w.body.chars().count())
+            }
+        }
+        WidgetKind::SystemMonitor => {
+            let mut parts: Vec<&str> = Vec::new();
+            if w.show_cpu { parts.push("CPU"); }
+            if w.show_mem { parts.push("内存"); }
+            if w.show_disk { parts.push("磁盘"); }
+            if w.show_sys_chart { parts.push("实时曲线"); }
+            let summary = if parts.is_empty() { "系统监测".to_string() } else { parts.join(" + ") };
+            format!("{summary} · {layer}{through}")
+        }
     }
 }
 
@@ -3862,7 +4109,7 @@ mod tests {
         let mut cfg = TriggerConfig::default();
         let right = CLIENT_W_DIP as f32 - 28.0;
         for (idx, row) in TRIGGER_ROWS.iter().enumerate() {
-            let y = TRIGGER_ROWS_START_Y + TRIGGER_ROW_H * idx as f32 + 27.0;
+            let y = TRIGGER_ROWS_START_Y + TRIGGER_ROW_H * idx as f32 + 25.0;
             assert_eq!(
                 trigger_choice(&cfg, idx as isize, right, right - 1.0, y - 22.0),
                 None
@@ -3879,15 +4126,18 @@ mod tests {
                 // After iterating all 4 modes, last mode is ShortcutOnly (!show_icon && !enabled)
                 assert!(!cfg.enabled && !cfg.show_icon);
                 // In hidden/shortcut-only mode, row 1 toggles show_edge_bar cleanly
-                let r1_y = TRIGGER_ROWS_START_Y + TRIGGER_ROW_H + 27.0;
+                let r1_y = TRIGGER_ROWS_START_Y + TRIGGER_ROW_H + 25.0;
                 let r1_x = right - CHOICES_WIDTH * 0.25;
                 let bar_off = trigger_choice(&cfg, 1, right, r1_x, r1_y).unwrap();
                 assert_eq!(bar_off, 0);
                 (TRIGGER_ROWS[1].apply)(&mut cfg, bar_off);
                 assert!(!cfg.show_edge_bar);
                 // Dwell row (row 2) is disabled when !enabled
-                let r2_y = TRIGGER_ROWS_START_Y + TRIGGER_ROW_H * 2.0 + 27.0;
+                let r2_y = TRIGGER_ROWS_START_Y + TRIGGER_ROW_H * 2.0 + 25.0;
                 assert_eq!(trigger_choice(&cfg, 2, right, right - 20.0, r2_y), None);
+                // Pill mode row (row 5) is disabled when !show_icon
+                let r5_y = TRIGGER_ROWS_START_Y + TRIGGER_ROW_H * 5.0 + 25.0;
+                assert_eq!(trigger_choice(&cfg, 5, right, right - 20.0, r5_y), None);
                 // Switch back to ShowHover for remaining row checks
                 (row.apply)(&mut cfg, 1);
             }
@@ -3942,12 +4192,17 @@ mod tests {
     #[test]
     fn text_card_rows_and_add_button_dispatch_correctly() {
         let cr = CLIENT_W_DIP as f32 - 28.0;
+        let cx = SIDEBAR_W + 24.0;
         let z = widget_row_zones(cr);
         let cy = CUSTOM_LIST_Y + 20.0;
         assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.del_l + z.right) * 0.5, 3, 0), WidgetListClick::DeleteCard(0));
         assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.edit_l + z.del_l) * 0.5, 3, 0), WidgetListClick::OpenCardDetail(0));
         assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.vis_l + z.edit_l) * 0.5, 3, 0), WidgetListClick::ToggleCardVisible(0));
-        assert_eq!(classify_widget_list_click(cr, 600.0, 145.0, cr - 30.0, 0, 0), WidgetListClick::AddTextCard);
+        for (kind, _, rect) in quick_add_card_rects(cx, cr) {
+            let mid_x = (rect.left + rect.right) * 0.5;
+            let mid_y = (rect.top + rect.bottom) * 0.5;
+            assert_eq!(classify_widget_list_click(cr, 600.0, mid_y, mid_x, 0, 0), WidgetListClick::AddCard(kind));
+        }
         assert_eq!(classify_widget_list_click(cr, 600.0, 90.0, 300.0, 0, 0), WidgetListClick::ToggleGlobal);
     }
 
@@ -3958,5 +4213,11 @@ mod tests {
         let mut text = DesktopWidgetConfig::for_kind(WidgetKind::Text, 0);
         text.elements.push(Default::default());
         assert!(widget_list_meta(&text).contains("贴纸"));
+        let weather = DesktopWidgetConfig::for_kind(WidgetKind::Weather, 0);
+        assert!(widget_list_meta(&weather).contains("自动定位"));
+        let sticky = DesktopWidgetConfig::for_kind(WidgetKind::StickyNote, 0);
+        assert!(widget_list_meta(&sticky).contains("待办"));
+        let sys = DesktopWidgetConfig::for_kind(WidgetKind::SystemMonitor, 0);
+        assert!(widget_list_meta(&sys).contains("CPU"));
     }
 }

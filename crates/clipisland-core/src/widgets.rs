@@ -51,6 +51,12 @@ pub enum WidgetKind {
     /// Unified network card (speed + curve + traffic elements); fixed singleton on desktop.
     #[serde(alias = "network_speed", alias = "traffic_stats")]
     Network,
+    /// Live local/city weather card.
+    Weather,
+    /// Interactive desktop sticky note with checklist support.
+    StickyNote,
+    /// Live CPU, memory, disk, and uptime monitor card.
+    SystemMonitor,
 }
 
 impl WidgetKind {
@@ -58,6 +64,19 @@ impl WidgetKind {
         match self {
             WidgetKind::Text => "文字卡",
             WidgetKind::Network => "网络卡",
+            WidgetKind::Weather => "天气卡",
+            WidgetKind::StickyNote => "便签卡",
+            WidgetKind::SystemMonitor => "监测卡",
+        }
+    }
+
+    pub fn short_badge(&self) -> &'static str {
+        match self {
+            WidgetKind::Text => "文字",
+            WidgetKind::Network => "网络",
+            WidgetKind::Weather => "天气",
+            WidgetKind::StickyNote => "便签",
+            WidgetKind::SystemMonitor => "监测",
         }
     }
 
@@ -65,11 +84,26 @@ impl WidgetKind {
         match self {
             WidgetKind::Text => WIDGET_DEFAULT_TITLE,
             WidgetKind::Network => "网络状态",
+            WidgetKind::Weather => "实时天气",
+            WidgetKind::StickyNote => "桌面便签",
+            WidgetKind::SystemMonitor => "系统监测",
         }
     }
 
     pub fn is_network(&self) -> bool {
         matches!(self, WidgetKind::Network)
+    }
+
+    pub fn is_weather(&self) -> bool {
+        matches!(self, WidgetKind::Weather)
+    }
+
+    pub fn is_sticky_note(&self) -> bool {
+        matches!(self, WidgetKind::StickyNote)
+    }
+
+    pub fn is_system_monitor(&self) -> bool {
+        matches!(self, WidgetKind::SystemMonitor)
     }
 }
 
@@ -278,7 +312,44 @@ pub struct DesktopWidgetConfig {
     pub cycle_hours: i64,
     /// Timestamp (unix secs) of the last manual "重新小计" (0 = none).
     pub traffic_reset_at: i64,
+
+    // Weather card options
+    /// City name (empty = automatic IP geolocation).
+    #[serde(default)]
+    pub weather_city: String,
+    #[serde(default)]
+    pub weather_fahrenheit: bool,
+    #[serde(default = "default_true_widget")]
+    pub show_weather_forecast: bool,
+    #[serde(default = "default_true_widget")]
+    pub show_weather_details: bool,
+
+    // System Monitor card options
+    #[serde(default = "default_true_widget")]
+    pub show_cpu: bool,
+    #[serde(default = "default_true_widget")]
+    pub show_mem: bool,
+    #[serde(default = "default_true_widget")]
+    pub show_disk: bool,
+    #[serde(default = "default_true_widget")]
+    pub show_sys_chart: bool,
+    #[serde(default = "default_true_widget")]
+    pub show_uptime: bool,
 }
+
+fn default_true_widget() -> bool {
+    true
+}
+
+/// Curated paper color presets for Sticky Note desktop cards: `(label, bg, title, text, accent)`.
+pub const STICKY_NOTE_PRESETS: [(&str, &str, &str, &str, &str); 6] = [
+    ("暖黄", "#FFF6C8", "#7A5B14", "#2D2512", "#E59A1A"),
+    ("薄荷", "#DCFCE7", "#166534", "#142E1F", "#10B981"),
+    ("晴空", "#DBEAFE", "#1E40AF", "#16243E", "#3B82F6"),
+    ("薰衣草", "#EDE9FE", "#5B21B6", "#231942", "#8B5CF6"),
+    ("樱粉", "#FCE7F3", "#9D174D", "#3B1728", "#EC4899"),
+    ("暗夜", "#2A2D34", "#B8C0CC", "#F3F4F6", "#FBBF24"),
+];
 
 impl Default for DesktopWidgetConfig {
     fn default() -> Self {
@@ -322,6 +393,15 @@ impl Default for DesktopWidgetConfig {
             traffic_mode: TrafficMode::Cycle,
             cycle_hours: 24,
             traffic_reset_at: 0,
+            weather_city: String::new(),
+            weather_fahrenheit: false,
+            show_weather_forecast: true,
+            show_weather_details: true,
+            show_cpu: true,
+            show_mem: true,
+            show_disk: true,
+            show_sys_chart: true,
+            show_uptime: true,
         }
     }
 }
@@ -331,17 +411,55 @@ impl DesktopWidgetConfig {
         let mut cfg = Self {
             kind,
             title: kind.default_title().to_string(),
-            body: if kind == WidgetKind::Text { WIDGET_DEFAULT_BODY.into() } else { String::new() },
+            body: match kind {
+                WidgetKind::Text => WIDGET_DEFAULT_BODY.into(),
+                WidgetKind::StickyNote => {
+                    "- [ ] 整理今日重要事项\n- [ ] 检查未读消息通知\n双击便签即可快速编辑".into()
+                }
+                _ => String::new(),
+            },
             ..Default::default()
         };
         cfg.x = 180 + (index % 8) as i32 * 32;
         cfg.y = 140 + (index % 8) as i32 * 32;
-        if kind == WidgetKind::Network {
-            cfg.x = 320;
-            cfg.y = 96;
-            let (w, h) = recommended_network_size(&cfg);
-            cfg.width = w;
-            cfg.height = h;
+        match kind {
+            WidgetKind::Network => {
+                cfg.x = 320;
+                cfg.y = 96;
+                let (w, h) = recommended_network_size(&cfg);
+                cfg.width = w;
+                cfg.height = h;
+            }
+            WidgetKind::Weather => {
+                cfg.width = 296;
+                cfg.height = 212;
+                cfg.bg_color = "#1E2636".into();
+                cfg.title_color = "#B7C6DF".into();
+                cfg.text_color = "#F8FAFC".into();
+                cfg.accent_color = "#FFB84D".into();
+                cfg.body_size = 38.0;
+            }
+            WidgetKind::StickyNote => {
+                let (_, bg, tc, tx, ac) = STICKY_NOTE_PRESETS[index % STICKY_NOTE_PRESETS.len()];
+                cfg.width = 256;
+                cfg.height = 240;
+                cfg.bg_color = bg.into();
+                cfg.title_color = tc.into();
+                cfg.text_color = tx.into();
+                cfg.accent_color = ac.into();
+                cfg.opacity = 0.96;
+                cfg.body_size = 14.0;
+            }
+            WidgetKind::SystemMonitor => {
+                cfg.width = 324;
+                cfg.height = 248;
+                cfg.bg_color = "#22252C".into();
+                cfg.title_color = "#B9C2D0".into();
+                cfg.text_color = "#F3F5F8".into();
+                cfg.accent_color = "#38BDF8".into();
+                cfg.body_size = 22.0;
+            }
+            WidgetKind::Text => {}
         }
         cfg.normalize();
         cfg
@@ -365,6 +483,7 @@ impl DesktopWidgetConfig {
         }
         self.title = self.title.trim_end().chars().take(WIDGET_MAX_TITLE_CHARS).collect();
         self.body = self.body.chars().take(WIDGET_MAX_BODY_CHARS).collect();
+        self.weather_city = self.weather_city.trim().chars().take(48).collect();
         self.width = self.width.clamp(WIDGET_MIN_WIDTH, WIDGET_MAX_WIDTH);
         self.height = self.height.clamp(WIDGET_MIN_HEIGHT, WIDGET_MAX_HEIGHT);
         let max_radius = (self.width.min(self.height) / 2).min(WIDGET_MAX_CORNER).max(WIDGET_MIN_CORNER);
@@ -399,8 +518,11 @@ impl DesktopWidgetConfig {
             }
         } else {
             self.elements.clear();
-            if !self.any_display_enabled() {
+            if self.kind.is_network() && !self.any_display_enabled() {
                 self.show_down_speed = true;
+            }
+            if self.kind.is_system_monitor() && !self.any_sys_display_enabled() {
+                self.show_cpu = true;
             }
         }
         self.cycle_hours = self.cycle_hours.clamp(1, 168);
@@ -424,6 +546,31 @@ impl DesktopWidgetConfig {
     pub fn effective_title(&self) -> String {
         let t = self.title.trim();
         if t.is_empty() { self.kind.default_title().to_string() } else { t.to_string() }
+    }
+
+    /// Toggles a markdown checklist line (`- [ ] ` <-> `- [x] `) on a Sticky Note by 0-based line index.
+    pub fn toggle_checklist_line(&mut self, line_idx: usize) -> bool {
+        let mut lines: Vec<String> = self.body.lines().map(String::from).collect();
+        let Some(line) = lines.get_mut(line_idx) else {
+            return false;
+        };
+        let trimmed = line.trim_start();
+        let indent_len = line.len() - trimmed.len();
+        let prefix = &line[..indent_len];
+        if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+            *line = format!("{prefix}- [x] {rest}");
+        } else if let Some(rest) = trimmed.strip_prefix("- [x] ").or_else(|| trimmed.strip_prefix("- [X] ")) {
+            *line = format!("{prefix}- [ ] {rest}");
+        } else {
+            return false;
+        }
+        self.body = lines.join("\n");
+        true
+    }
+
+    /// Whether any element on the system monitor card is currently enabled.
+    pub fn any_sys_display_enabled(&self) -> bool {
+        self.show_cpu || self.show_mem || self.show_disk || self.show_sys_chart || self.show_uptime
     }
 
     /// Whether any element on the network card is currently enabled.
@@ -614,7 +761,6 @@ impl DesktopWidgetsConfig {
         self.network_card.normalize();
         let mut seen: Vec<String> = vec![NETWORK_CARD_ID.to_string()];
         for w in &mut self.widgets {
-            w.kind = WidgetKind::Text;
             w.normalize();
             if seen.iter().any(|id| id == &w.id) {
                 w.id = uuid::Uuid::new_v4().to_string();
@@ -631,6 +777,26 @@ impl DesktopWidgetsConfig {
     /// All configured cards (fixed network card first, then user cards) for window syncing.
     pub fn all_cards(&self) -> impl Iterator<Item = &DesktopWidgetConfig> {
         std::iter::once(&self.network_card).chain(self.widgets.iter())
+    }
+
+    pub fn any_visible_system_monitor(&self) -> bool {
+        self.enabled && self.widgets.iter().any(|w| w.visible && w.kind.is_system_monitor())
+    }
+
+    pub fn visible_weather_cities(&self) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for w in &self.widgets {
+            if w.visible && w.kind.is_weather() {
+                let city = w.weather_city.trim().to_string();
+                if !out.contains(&city) {
+                    out.push(city);
+                }
+            }
+        }
+        out
     }
 
     pub fn show_all(&mut self) {
@@ -949,5 +1115,38 @@ mod tests {
         assert_eq!(format_speed_rate(512.0 * 1024.0, SpeedUnit::Auto), "512.0 KB/s");
         assert_eq!(format_speed_rate(1_000_000.0 / 8.0, SpeedUnit::Bits), "1.00 Mbps");
         assert_eq!(format_data_size(3 * 1024 * 1024 * 1024), "3.00 GB");
+    }
+
+    #[test]
+    fn weather_sticky_and_system_monitor_cards_roundtrip_and_normalize() {
+        let mut dw = DesktopWidgetsConfig::default();
+        let weather = DesktopWidgetConfig::for_kind(WidgetKind::Weather, 0);
+        let mut note = DesktopWidgetConfig::for_kind(WidgetKind::StickyNote, 1);
+        let mut mon = DesktopWidgetConfig::for_kind(WidgetKind::SystemMonitor, 2);
+
+        assert!(note.toggle_checklist_line(1));
+        assert!(note.body.contains("- [x] "));
+        assert!(note.toggle_checklist_line(1));
+        assert!(note.body.contains("- [ ] "));
+
+        // Turning off all monitor switches falls back to CPU
+        mon.show_cpu = false;
+        mon.show_mem = false;
+        mon.show_disk = false;
+        mon.show_sys_chart = false;
+        mon.show_uptime = false;
+
+        dw.widgets.push(weather);
+        dw.widgets.push(note);
+        dw.widgets.push(mon);
+        dw.normalize();
+
+        assert_eq!(dw.widgets.len(), 3);
+        assert_eq!(dw.widgets[0].kind, WidgetKind::Weather);
+        assert_eq!(dw.widgets[1].kind, WidgetKind::StickyNote);
+        assert_eq!(dw.widgets[2].kind, WidgetKind::SystemMonitor);
+        assert!(dw.widgets[2].show_cpu);
+        assert!(dw.any_visible_system_monitor());
+        assert_eq!(dw.visible_weather_cities().len(), 1);
     }
 }
