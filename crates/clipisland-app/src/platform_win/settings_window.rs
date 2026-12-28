@@ -1,6 +1,6 @@
 use crate::platform_win::dwm::{apply_window_material, is_system_dark_mode};
 use crate::ui_model::ThemePalette;
-use clipisland_core::config::{AppConfig, LayoutMode, ThemeMode};
+use clipisland_core::config::{AppConfig, LayoutMode, ThemeMode, TriggerConfig};
 use clipisland_core::model::PerfSnapshot;
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -47,14 +47,16 @@ const SIDEBAR_W: f32 = 166.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Trigger,
+    Appearance,
     Storage,
     Privacy,
     Perf,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 4] = [
+    const ALL: [SettingsTab; 5] = [
         SettingsTab::Trigger,
+        SettingsTab::Appearance,
         SettingsTab::Storage,
         SettingsTab::Privacy,
         SettingsTab::Perf,
@@ -62,12 +64,106 @@ impl SettingsTab {
 
     fn label(&self) -> &'static str {
         match self {
-            SettingsTab::Trigger => "触发与外观",
+            SettingsTab::Trigger => "顶部触发",
+            SettingsTab::Appearance => "外观与启动",
             SettingsTab::Storage => "存储与限额",
             SettingsTab::Privacy => "隐私与安全",
             SettingsTab::Perf => "性能诊断",
         }
     }
+}
+
+const CHOICES_WIDTH: f32 = 312.0;
+
+struct TriggerRow {
+    title: &'static str,
+    note: &'static str,
+    available: fn(&TriggerConfig) -> bool,
+    choices: &'static [(&'static str, i32)],
+    value: fn(&TriggerConfig) -> i32,
+    apply: fn(&mut TriggerConfig, i32),
+}
+
+impl TriggerRow {
+    fn enabled(&self, cfg: &TriggerConfig) -> bool {
+        (self.available)(cfg)
+    }
+
+    fn options(&self, cfg: &TriggerConfig) -> &[(&'static str, i32)] {
+        if !cfg.show_icon && self.choices.first().is_some_and(|entry| entry.1 == ICON_ONLY) {
+            &self.choices[1..]
+        } else {
+            self.choices
+        }
+    }
+
+    fn cell_width(&self, cfg: &TriggerConfig) -> f32 {
+        CHOICES_WIDTH / self.options(cfg).len() as f32
+    }
+}
+
+const ICON_ONLY: i32 = -1;
+
+fn edge_available(cfg: &TriggerConfig) -> bool {
+    cfg.enabled && !(cfg.show_icon && cfg.icon_only)
+}
+
+// Drawing and hit testing share the same choices, bounds and enablement.
+const TRIGGER_ROWS: [TriggerRow; 7] = [
+    TriggerRow {
+        title: "顶部图标", note: "隐藏或显示 · 悬停或点击", available: |_| true,
+        choices: &[("隐藏悬停", 0), ("显示悬停", 1), ("显示点击", 2), ("仅快捷键", 3)],
+        value: |c| match (c.show_icon, c.enabled) {
+            (false, true) => 0, (true, true) => 1, (true, false) => 2, (false, false) => 3,
+        },
+        apply: |c, v| { c.show_icon = matches!(v, 1 | 2); c.enabled = v < 2; },
+    },
+    TriggerRow {
+        title: "顶部位置", note: "面板与局部热区的中心", available: |_| true,
+        choices: &[("靠左", 10), ("偏左", 30), ("居中", 50), ("偏右", 70), ("靠右", 90)],
+        value: |c| c.anchor_percent, apply: |c, v| c.anchor_percent = v,
+    },
+    TriggerRow {
+        title: "热区宽度", note: "以顶部位置为中心 · px", available: |c| c.enabled,
+        choices: &[("仅图标", ICON_ONLY), ("80", 80), ("160", 160), ("320", 320), ("640", 640), ("全宽", 0)],
+        value: |c| if c.show_icon && c.icon_only { ICON_ONLY } else { c.edge_width_px },
+        apply: |c, v| {
+            c.icon_only = v == ICON_ONLY;
+            if !c.icon_only {
+                c.edge_width_px = v;
+            }
+        },
+    },
+    TriggerRow {
+        title: "热区高度", note: "从屏幕顶边向下 · px", available: edge_available,
+        choices: &[("2", 2), ("4", 4), ("6", 6), ("10", 10), ("16", 16)],
+        value: |c| c.edge_height_px, apply: |c, v| c.edge_height_px = v,
+    },
+    TriggerRow {
+        title: "悬停时间", note: "停留多久后展开 · ms", available: |c| c.enabled,
+        choices: &[("立即", 0), ("80", 80), ("160", 160), ("280", 280), ("400", 400)],
+        value: |c| c.dwell_ms as i32, apply: |c, v| c.dwell_ms = v as u64,
+    },
+    TriggerRow {
+        title: "快速上甩", note: "进入热区时跳过等待", available: edge_available,
+        choices: &[("关闭", 0), ("开启", 1)],
+        value: |c| c.flick_enabled as i32, apply: |c, v| c.flick_enabled = v != 0,
+    },
+    TriggerRow {
+        title: "收起延迟", note: "指针移出后等待 · ms", available: |_| true,
+        choices: &[("150", 150), ("350", 350), ("600", 600), ("1000", 1000), ("1500", 1500)],
+        value: |c| c.auto_hide_ms as i32, apply: |c, v| c.auto_hide_ms = v as u64,
+    },
+];
+
+fn trigger_choice(cfg: &TriggerConfig, row: isize, right: f32, x: f32, y: f32) -> Option<i32> {
+    let option = TRIGGER_ROWS.get(row as usize)?;
+    let offset = x - (right - CHOICES_WIDTH);
+    let dy = y - (62.0 + row as f32 * 56.0);
+    if !option.enabled(cfg) || !(0.0..CHOICES_WIDTH).contains(&offset) || !(11.0..45.0).contains(&dy) {
+        return None;
+    }
+    option.options(cfg).get((offset / option.cell_width(cfg)) as usize).map(|choice| choice.1)
 }
 
 struct SettingsD2d {
@@ -87,6 +183,7 @@ struct SettingsState {
     owner_hwnd: HWND,
     tab: SettingsTab,
     config: AppConfig,
+    save_failed: bool,
     perf: PerfSnapshot,
     d2d: Option<SettingsD2d>,
 }
@@ -205,6 +302,7 @@ pub fn open_settings_window(owner_hwnd: HWND, config: AppConfig, perf: PerfSnaps
                 owner_hwnd,
                 tab: SettingsTab::Trigger,
                 config,
+                save_failed: false,
                 perf,
                 d2d,
             });
@@ -225,7 +323,7 @@ pub fn close_settings_window() {
     }
 }
 
-fn resolve_dark(cfg: &AppConfig) -> bool {
+pub(super) fn resolve_dark(cfg: &AppConfig) -> bool {
     match cfg.appearance.theme {
         ThemeMode::Dark => true,
         ThemeMode::Light => false,
@@ -339,7 +437,18 @@ fn init_settings_d2d(hwnd: HWND) -> windows::core::Result<SettingsD2d> {
     }
 }
 
-fn push_config_update(st: &SettingsState) {
+pub fn restore_settings(config: &AppConfig) {
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            st.config = config.clone();
+            st.save_failed = true;
+            unsafe { let _ = InvalidateRect(st.hwnd, None, false); }
+        }
+    });
+}
+
+fn push_config_update(st: &mut SettingsState) {
+    st.save_failed = false;
     LAST_UPDATED_CONFIG.with(|slot| *slot.borrow_mut() = Some(st.config.clone()));
     unsafe {
         let _ = PostMessageW(st.owner_hwnd, WM_SETTINGS_APPLIED, WPARAM(0), LPARAM(0));
@@ -430,7 +539,13 @@ unsafe extern "system" fn settings_wnd_proc(
                     let mut changed = false;
 
                     match st.tab {
-                        SettingsTab::Trigger => match row {
+                        SettingsTab::Trigger => {
+                            if let Some(choice) = trigger_choice(&st.config.trigger, row, cr, x, y) {
+                                (TRIGGER_ROWS[row as usize].apply)(&mut st.config.trigger, choice);
+                                changed = true;
+                            }
+                        }
+                        SettingsTab::Appearance => match row {
                             0 => {
                                 // Segmented control [竖版列表 | 横版卡片] at [cr - 168 .. cr]
                                 let seg_left = cr - 168.0;
@@ -448,19 +563,6 @@ unsafe extern "system" fn settings_wnd_proc(
                                 changed = true;
                             }
                             1 => {
-                                st.config.trigger.enabled = !st.config.trigger.enabled;
-                                changed = true;
-                            }
-                            2 => {
-                                st.config.trigger.dwell_ms = match st.config.trigger.dwell_ms {
-                                    0..=99 => 160,
-                                    100..=219 => 280,
-                                    220..=399 => 400,
-                                    _ => 80,
-                                };
-                                changed = true;
-                            }
-                            3 => {
                                 st.config.appearance.theme = match st.config.appearance.theme {
                                     ThemeMode::System => ThemeMode::Dark,
                                     ThemeMode::Dark => ThemeMode::Light,
@@ -469,11 +571,11 @@ unsafe extern "system" fn settings_wnd_proc(
                                 apply_window_material(hwnd, resolve_dark(&st.config), false);
                                 changed = true;
                             }
-                            4 => {
+                            2 => {
                                 st.config.performance.low_power = !st.config.performance.low_power;
                                 changed = true;
                             }
-                            5 => {
+                            3 => {
                                 st.config.autostart = !st.config.autostart;
                                 changed = true;
                             }
@@ -684,7 +786,7 @@ fn paint_settings(st: &SettingsState) {
         draw_str(
             rt,
             &d2d.font_title,
-            st.tab.label(),
+            if st.save_failed { "未能保存，已恢复原设置" } else { st.tab.label() },
             D2D_RECT_F { left: cx, top: 18.0, right: cr, bottom: 46.0 },
             &b_ink1,
         );
@@ -698,29 +800,49 @@ fn paint_settings(st: &SettingsState) {
 
         match st.tab {
             SettingsTab::Trigger => {
+                let cfg = &st.config.trigger;
+                for (index, option) in TRIGGER_ROWS.iter().enumerate() {
+                    let y = 62.0 + index as f32 * 56.0;
+                    let enabled = option.enabled(cfg);
+                    let left = cr - CHOICES_WIDTH;
+                    let ink = if enabled { &b_ink1 } else { &b_ink3 };
+                    draw_str(rt, &d2d.font_bold, option.title,
+                        D2D_RECT_F { left: cx, top: y + 6.0, right: left - 6.0, bottom: y + 26.0 }, ink);
+                    let note = if enabled { option.note }
+                        else if cfg.enabled { "仅悬停图标时不生效" }
+                        else { "悬停模式下可用" };
+                    draw_str(rt, &d2d.font_small, note,
+                        D2D_RECT_F { left: cx, top: y + 28.0, right: left - 6.0, bottom: y + 48.0 }, &b_ink3);
+                    let width = option.cell_width(cfg);
+                    let track = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left, top: y + 11.0, right: cr, bottom: y + 45.0 },
+                        radiusX: 8.0, radiusY: 8.0,
+                    };
+                    rt.FillRoundedRectangle(&track, &b_sel);
+                    for (i, (label, value)) in option.options(cfg).iter().enumerate() {
+                        let start = left + i as f32 * width;
+                        let rect = D2D_RECT_F { left: start + 2.0, top: y + 13.0,
+                            right: start + width - 2.0, bottom: y + 43.0 };
+                        let selected = enabled && *value == (option.value)(cfg);
+                        if selected {
+                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
+                                rect, radiusX: 6.0, radiusY: 6.0,
+                            }, &b_accent);
+                        }
+                        draw_str(rt, &d2d.font_seg_center, label, rect,
+                            if selected { &b_white } else if enabled { &b_ink2 } else { &b_ink3 });
+                    }
+                }
+            }
+            SettingsTab::Appearance => {
                 draw_segment_row(
                     rt, d2d, cx, cr, 62.0,
                     "窗口排版方向",
-                    "选择灵动岛展开形态：竖版紧凑列表或横版宽屏卡片",
+                    "竖版列表或横版卡片",
                     "竖版列表",
                     "横版卡片",
                     st.config.appearance.layout_mode == LayoutMode::Horizontal,
                     &b_ink1, &b_ink2, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
-                );
-                draw_switch_row(
-                    rt, d2d, cx, cr, 118.0,
-                    "顶部边缘热区触发",
-                    "鼠标停留在屏幕顶缘或快速上甩时展开灵动岛",
-                    st.config.trigger.enabled,
-                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
-                );
-                let dwell_val = format!("{} ms", st.config.trigger.dwell_ms);
-                draw_value_row(
-                    rt, d2d, cx, cr, 174.0,
-                    "热区停留时长",
-                    "防误触等待时长（点击循环切换 80 / 160 / 280 / 400 ms）",
-                    &dwell_val,
-                    &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
                 let theme_str = match st.config.appearance.theme {
                     ThemeMode::System => "跟随系统",
@@ -728,21 +850,21 @@ fn paint_settings(st: &SettingsState) {
                     ThemeMode::Light => "浅色",
                 };
                 draw_value_row(
-                    rt, d2d, cx, cr, 230.0,
+                    rt, d2d, cx, cr, 118.0,
                     "界面主题",
                     "支持黑曜石深色、浅色与跟随 Windows 系统（点击切换）",
                     theme_str,
                     &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
                 draw_switch_row(
-                    rt, d2d, cx, cr, 286.0,
+                    rt, d2d, cx, cr, 174.0,
                     "低功耗模式",
                     "关闭柔和阴影与过渡动画，进一步降低资源占用",
                     st.config.performance.low_power,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt, d2d, cx, cr, 342.0,
+                    rt, d2d, cx, cr, 230.0,
                     "开机自动启动",
                     "注册到当前用户 Run 项（默认关闭）",
                     st.config.autostart,
@@ -790,8 +912,8 @@ fn paint_settings(st: &SettingsState) {
                 );
                 draw_switch_row(
                     rt, d2d, cx, cr, 118.0,
-                    "本地文件 AES-256-GCM 加密",
-                    "密钥由 Windows DPAPI 保护，切换时自动迁移存量文件",
+                    "正文与缩略图加密",
+                    "数据库及备份中的预览、路径和搜索索引仍为明文",
                     st.config.privacy.encrypt_db,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
@@ -1018,4 +1140,31 @@ unsafe fn draw_str(
         windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
         windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigger_controls_match_their_drawn_bounds_and_ignore_disabled_rows() {
+        let mut cfg = TriggerConfig::default();
+        let right = CLIENT_W_DIP as f32 - 28.0;
+        for (idx, row) in TRIGGER_ROWS.iter().enumerate() {
+            let y = 62.0 + 56.0 * idx as f32 + 28.0;
+            assert_eq!(trigger_choice(&cfg, idx as isize, right, right - 1.0, y - 22.0), None);
+            for (i, (_, value)) in row.choices.iter().enumerate() {
+                let x = right - CHOICES_WIDTH + row.cell_width(&cfg) * (i as f32 + 0.5);
+                let choice = trigger_choice(&cfg, idx as isize, right, x, y).unwrap();
+                assert_eq!(choice, *value);
+                (row.apply)(&mut cfg, choice);
+                assert_eq!((row.value)(&cfg), choice);
+            }
+            if idx == 0 {
+                assert!(!cfg.enabled && !cfg.show_icon);
+                assert_eq!(trigger_choice(&cfg, 2, right, right - 20.0, 201.0), None);
+                (row.apply)(&mut cfg, 1);
+            }
+        }
+    }
 }

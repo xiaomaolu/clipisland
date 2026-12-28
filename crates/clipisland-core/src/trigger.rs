@@ -51,6 +51,14 @@ impl EdgeTriggerStateMachine {
 
     pub fn update_config(&mut self, config: TriggerConfig) {
         self.config = config;
+        self.reset_pointer();
+    }
+
+    pub fn reset_pointer(&mut self) {
+        self.entered_hotzone_at_ms = None;
+        self.left_island_at_ms = None;
+        self.last_y = None;
+        self.last_ts_ms = None;
     }
 
     pub fn visibility(&self) -> IslandVisibility {
@@ -90,6 +98,7 @@ impl EdgeTriggerStateMachine {
         &mut self,
         monitor_x: i32,
         rel_y: i32,
+        monitor_width: i32,
         inside_island_bounds: bool,
         now_ms: u64,
     ) -> TriggerAction {
@@ -104,9 +113,10 @@ impl EdgeTriggerStateMachine {
         self.last_y = Some(rel_y);
         self.last_ts_ms = Some(now_ms);
 
+        let edge = self.config.edge_contains(monitor_x, rel_y, monitor_width);
         // Auto-hide tracking when expanded
         if self.visibility == IslandVisibility::Expanded {
-            if inside_island_bounds || rel_y <= self.config.edge_height_px {
+            if inside_island_bounds || (self.config.enabled && edge) {
                 self.left_island_at_ms = None;
             } else if !self.preview_pinned && !self.search_focused {
                 let left_at = *self.left_island_at_ms.get_or_insert(now_ms);
@@ -124,10 +134,10 @@ impl EdgeTriggerStateMachine {
             return TriggerAction::None;
         }
 
-        let in_hotzone = rel_y >= 0 && rel_y <= self.config.edge_height_px;
+        let in_hotzone = edge || (self.config.show_icon && inside_island_bounds);
         if in_hotzone {
             // Fast upward flick triggers immediately without waiting for dwell
-            if self.config.flick_enabled && velocity_up >= self.config.flick_velocity_px_per_sec {
+            if edge && self.config.flick_enabled && velocity_up >= self.config.flick_velocity_px_per_sec {
                 self.visibility = IslandVisibility::Expanded;
                 self.entered_hotzone_at_ms = None;
                 return TriggerAction::Expand { monitor_x };
@@ -193,30 +203,76 @@ mod tests {
         let mut sm = EdgeTriggerStateMachine::new(TriggerConfig::default());
 
         // Casual slow entry shows micro cue, then expands after 160ms
-        assert_eq!(sm.on_cursor_move(500, 3, false, 100), TriggerAction::ShowMicroCue);
+        assert_eq!(sm.on_cursor_move(500, 3, 1920, false, 100), TriggerAction::ShowMicroCue);
         assert_eq!(sm.on_tick(500, 200), TriggerAction::None);
         assert_eq!(sm.on_tick(500, 260), TriggerAction::Expand { monitor_x: 500 });
 
         // Leaving island starts auto-hide; pinned prevents collapse
         sm.set_interaction_locks(true, false);
-        assert_eq!(sm.on_cursor_move(500, 300, false, 300), TriggerAction::None);
+        assert_eq!(sm.on_cursor_move(500, 300, 1920, false, 300), TriggerAction::None);
         assert_eq!(sm.on_tick(500, 900), TriggerAction::None);
 
         // Unpinning collapses after 350ms
         sm.set_interaction_locks(false, false);
-        sm.on_cursor_move(500, 300, false, 1000);
+        sm.on_cursor_move(500, 300, 1920, false, 1000);
         assert_eq!(sm.on_tick(500, 1350), TriggerAction::CollapseToPill);
 
         // Fullscreen disables edge trigger
         sm.set_environment(true, false);
-        assert_eq!(sm.on_cursor_move(500, 2, false, 1400), TriggerAction::None);
+        assert_eq!(sm.on_cursor_move(500, 2, 1920, false, 1400), TriggerAction::None);
 
         // Exiting fullscreen allows fast upward flick
         sm.set_environment(false, false);
-        sm.on_cursor_move(500, 120, false, 1500);
+        sm.on_cursor_move(500, 120, 1920, false, 1500);
         assert_eq!(
-            sm.on_cursor_move(500, 2, false, 1540),
+            sm.on_cursor_move(500, 2, 1920, false, 1540),
             TriggerAction::Expand { monitor_x: 500 }
         );
+    }
+
+    #[test]
+    fn hidden_icon_respects_zone_and_mode_changes_cancel_dwell() {
+        let mut cfg = TriggerConfig { show_icon: false, anchor_percent: 25,
+            edge_width_px: 160, flick_enabled: false, ..Default::default() };
+        let mut sm = EdgeTriggerStateMachine::new(cfg.clone());
+        assert_eq!(sm.on_cursor_move(500, 0, 1000, false, 0), TriggerAction::None);
+        assert_eq!(sm.on_cursor_move(250, 22, 1000, true, 1), TriggerAction::None);
+        assert_eq!(sm.on_cursor_move(250, 0, 1000, false, 10), TriggerAction::ShowMicroCue);
+        cfg.enabled = false;
+        cfg.show_icon = true;
+        sm.update_config(cfg.clone());
+        assert_eq!(sm.on_tick(250, 500), TriggerAction::None);
+        assert_eq!(sm.on_cursor_move(250, 0, 1000, true, 501), TriggerAction::None);
+        cfg.enabled = true;
+        sm.update_config(cfg);
+        assert_eq!(sm.on_cursor_move(250, 24, 1000, true, 600), TriggerAction::ShowMicroCue);
+        assert_eq!(sm.on_tick(250, 760), TriggerAction::Expand { monitor_x: 250 });
+    }
+
+    #[test]
+    fn old_configs_keep_full_width_and_clamp_zone_at_monitor_edges() {
+        let mut cfg: TriggerConfig = serde_json::from_str(r#"{"enabled":false,"dwell_ms":280}"#).unwrap();
+        assert!(cfg.show_icon && !cfg.enabled);
+        assert_eq!(cfg.dwell_ms, 280);
+        assert!(cfg.edge_contains(0, 5, 1920) && cfg.edge_contains(1919, 0, 1920));
+        cfg.anchor_percent = 100;
+        cfg.edge_width_px = 80;
+        assert!(cfg.edge_contains(920, 5, 1000));
+        assert!(!cfg.edge_contains(919, 0, 1000));
+        assert!(!cfg.edge_contains(920, 6, 1000));
+        assert!(cfg.edge_contains(0, 0, 60));
+    }
+
+    #[test]
+    fn icon_only_disables_edge_even_for_fast_flicks_but_never_strands_hidden_mode() {
+        let mut cfg = TriggerConfig { icon_only: true, dwell_ms: 0, ..Default::default() };
+        let mut sm = EdgeTriggerStateMachine::new(cfg.clone());
+        sm.on_cursor_move(320, 100, 640, false, 0);
+        assert_eq!(sm.on_cursor_move(320, 0, 640, false, 5), TriggerAction::None);
+        assert_eq!(sm.on_cursor_move(320, 24, 640, true, 10), TriggerAction::Expand { monitor_x: 320 });
+        cfg.show_icon = false;
+        sm.set_visibility(IslandVisibility::Pill);
+        sm.update_config(cfg);
+        assert_eq!(sm.on_cursor_move(320, 0, 640, false, 15), TriggerAction::Expand { monitor_x: 320 });
     }
 }

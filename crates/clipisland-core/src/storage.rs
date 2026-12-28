@@ -7,7 +7,7 @@ use crate::model::{
 use crate::privacy::{remove_file_maybe_secure, PrivacyService};
 use crate::search::{build_fts_query, tokenize_for_index};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -81,7 +81,8 @@ impl SqliteStorage {
 
         let conn = match Self::open_and_verify(&layout.db_path) {
             Ok(c) => c,
-            Err(_) => Self::recover_from_backup(&layout)?,
+            Err(CoreError::CorruptDatabase) => Self::recover_from_backup(&layout)?,
+            Err(err) => return Err(err),
         };
 
         let storage = Self { layout, conn };
@@ -89,62 +90,98 @@ impl SqliteStorage {
         Ok(storage)
     }
 
-    fn open_and_verify(db_path: &Path) -> Result<Connection> {
-        let conn = Connection::open(db_path).map_err(|e| CoreError::Storage(e.to_string()))?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let check: String = conn
-            .query_row("PRAGMA quick_check", [], |r| r.get(0))
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if check.to_ascii_lowercase() != "ok" {
-            return Err(CoreError::Storage(format!("quick_check failed: {check}")));
+    fn classify_error(err: rusqlite::Error) -> CoreError {
+        match err.sqlite_error_code() {
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => CoreError::CorruptDatabase,
+            _ => CoreError::Storage(err.to_string()),
         }
+    }
+
+    fn verify(conn: &Connection) -> Result<()> {
+        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(Self::classify_error)?;
+        if !check.eq_ignore_ascii_case("ok") {
+            return Err(CoreError::CorruptDatabase);
+        }
+        Ok(())
+    }
+
+    fn open_and_verify(db_path: &Path) -> Result<Connection> {
+        let conn = Connection::open(db_path).map_err(Self::classify_error)?;
+        conn.pragma_update(None, "journal_mode", "WAL").map_err(Self::classify_error)?;
+        conn.pragma_update(None, "synchronous", "NORMAL").map_err(Self::classify_error)?;
+        conn.pragma_update(None, "foreign_keys", "ON").map_err(Self::classify_error)?;
+        Self::verify(&conn)?;
         Ok(conn)
     }
 
-    fn recover_from_backup(layout: &StorageLayout) -> Result<Connection> {
-        // Move corrupted files aside so we never lose forensic evidence
-        if layout.db_path.exists() {
-            let ts = Utc::now().timestamp();
-            let _ = fs::rename(
-                &layout.db_path,
-                layout.backups_dir.join(format!("corrupt-{ts}.db")),
-            );
-            for ext in ["db-wal", "db-shm"] {
-                let side = layout.db_dir.join(format!("clip.{ext}"));
-                let _ = fs::remove_file(side);
-            }
-        }
-
-        // Try backups newest-first
-        let mut backups: Vec<PathBuf> = fs::read_dir(&layout.backups_dir)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.starts_with("clip-backup-") && n.ends_with(".db"))
-                    .unwrap_or(false)
+    fn backups(layout: &StorageLayout) -> Result<Vec<PathBuf>> {
+        let mut files: Vec<_> = fs::read_dir(&layout.backups_dir)?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("clip-backup-") && name.ends_with(".db")
             })
+            .map(|entry| entry.path())
             .collect();
-        backups.sort();
-        backups.reverse();
+        files.sort();
+        Ok(files)
+    }
 
-        for bkp in backups {
-            if Self::open_and_verify(&bkp).is_ok() {
-                fs::copy(&bkp, &layout.db_path)?;
-                if let Ok(conn) = Self::open_and_verify(&layout.db_path) {
-                    return Ok(conn);
+    fn verify_snapshot(path: &Path, layout: &StorageLayout) -> Result<()> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(Self::classify_error)?;
+        Self::verify(&conn)?;
+        // These snapshots restore the index against the existing blob store. A pruned
+        // attachment must never silently turn a restored item into a broken preview.
+        let mut refs = conn.prepare(
+            "SELECT text_ref FROM items UNION ALL SELECT image_ref FROM items
+             UNION ALL SELECT rich_ref FROM items"
+        ).map_err(Self::classify_error)?;
+        let rows = refs.query_map([], |row| row.get::<_, Option<String>>(0))
+            .map_err(Self::classify_error)?;
+        for row in rows {
+            if let Some(name) = row.map_err(Self::classify_error)? {
+                if !layout.blobs_dir.join(name).is_file() {
+                    return Err(CoreError::Storage("missing snapshot attachment".into()));
                 }
             }
         }
+        Ok(())
+    }
 
-        // No healthy backup available: initialize a clean database
+    fn recover_from_backup(layout: &StorageLayout) -> Result<Connection> {
+        let candidate = Self::backups(layout)?.into_iter().rev()
+            .find(|path| Self::verify_snapshot(path, layout).is_ok())
+            .ok_or_else(|| CoreError::Storage("no complete backup; original database retained".into()))?;
+        let id = Uuid::new_v4();
+        let staged = layout.db_dir.join(format!("restore-{id}.tmp"));
+        fs::copy(candidate, &staged)?;
+        Self::verify_snapshot(&staged, layout)?;
+
+        // Keep the original DB in place until the final replacement succeeds.
+        let archive = layout.backups_dir.join(format!("corrupt-{id}"));
+        fs::create_dir(&archive)?;
+        fs::copy(&layout.db_path, archive.join("clip.db"))?;
+        let mut moved = Vec::new();
+        let replace = (|| -> std::io::Result<()> {
+            for name in ["clip.db-wal", "clip.db-shm"] {
+                let from = layout.db_dir.join(name);
+                if from.try_exists()? {
+                    let to = archive.join(name);
+                    fs::rename(&from, &to)?;
+                    moved.push((from, to));
+                }
+            }
+            fs::rename(&staged, &layout.db_path)
+        })();
+        if let Err(err) = replace {
+            for (from, to) in moved {
+                fs::rename(to, from)?;
+            }
+            return Err(err.into());
+        }
         Self::open_and_verify(&layout.db_path)
     }
 
@@ -222,24 +259,24 @@ impl SqliteStorage {
 
     /// Creates a backup snapshot and rotates old backups keeping at most 3 (FR-002).
     pub fn create_backup(&self) -> Result<PathBuf> {
-        let _ = self
-            .conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        let ts = Utc::now().format("%Y%m%d-%H%M%S-%3f");
-        let dest = self.layout.backups_dir.join(format!("clip-backup-{ts}.db"));
-        fs::copy(&self.layout.db_path, &dest)?;
+        Self::backup_database(&self.layout)
+    }
 
-        let mut backups: Vec<PathBuf> = fs::read_dir(&self.layout.backups_dir)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.starts_with("clip-backup-") && n.ends_with(".db"))
-                    .unwrap_or(false)
-            })
-            .collect();
-        backups.sort();
+    pub fn backup_database(layout: &StorageLayout) -> Result<PathBuf> {
+        let source = Connection::open_with_flags(&layout.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(Self::classify_error)?;
+        let ts = Utc::now().format("%Y%m%d-%H%M%S-%3f");
+        let dest = layout.backups_dir.join(format!("clip-backup-{ts}-{}.db", Uuid::new_v4()));
+        let staged = dest.with_extension("part");
+        let result = source.backup(DatabaseName::Main, &staged, None)
+            .map_err(Self::classify_error)
+            .and_then(|_| Self::verify_snapshot(&staged, layout))
+            .and_then(|_| fs::rename(&staged, &dest).map_err(CoreError::Io));
+        if result.is_err() {
+            let _ = fs::remove_file(&staged);
+        }
+        result?;
+        let mut backups = Self::backups(layout)?;
         while backups.len() > MAX_BACKUPS {
             if let Some(oldest) = backups.first().cloned() {
                 let _ = fs::remove_file(&oldest);
@@ -481,10 +518,10 @@ impl SqliteStorage {
         };
 
         let order_clause = match query.sort {
-            SortOrder::Newest => "ORDER BY items.pinned DESC, items.created_at DESC",
-            SortOrder::Oldest => "ORDER BY items.pinned DESC, items.created_at ASC",
-            SortOrder::MostUsed => "ORDER BY items.pinned DESC, items.use_count DESC, items.created_at DESC",
-            SortOrder::FavoriteFirst => "ORDER BY items.pinned DESC, items.favorite DESC, items.created_at DESC",
+            SortOrder::Newest => "ORDER BY items.pinned DESC, items.created_at DESC, items.id DESC",
+            SortOrder::Oldest => "ORDER BY items.pinned DESC, items.created_at ASC, items.id ASC",
+            SortOrder::MostUsed => "ORDER BY items.pinned DESC, items.use_count DESC, items.created_at DESC, items.id DESC",
+            SortOrder::FavoriteFirst => "ORDER BY items.pinned DESC, items.favorite DESC, items.created_at DESC, items.id DESC",
         };
 
         let count_sql = format!("SELECT COUNT(*) FROM items {fts_join} {where_clause}");
@@ -1064,8 +1101,8 @@ impl SqliteStorage {
         let mut migrated = 0usize;
         let mut files_to_migrate: Vec<PathBuf> = Vec::new();
 
-        collect_files_recursive(&self.layout.blobs_dir, &mut files_to_migrate);
-        collect_files_recursive(&self.layout.thumbs_dir, &mut files_to_migrate);
+        collect_files_recursive(&self.layout.blobs_dir, &mut files_to_migrate)?;
+        collect_files_recursive(&self.layout.thumbs_dir, &mut files_to_migrate)?;
 
         for path in files_to_migrate {
             let raw = fs::read(&path)?;
@@ -1209,7 +1246,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn stats(&self) -> Result<(usize, u64, u64, u64)> {
+    pub fn database_stats(&self) -> Result<(usize, u64)> {
         let count: usize = self
             .conn
             .query_row("SELECT COUNT(*) FROM items", [], |r| {
@@ -1217,6 +1254,11 @@ impl SqliteStorage {
             })
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let db_size = fs::metadata(&self.layout.db_path).map(|m| m.len()).unwrap_or(0);
+        Ok((count, db_size))
+    }
+
+    pub fn stats(&self) -> Result<(usize, u64, u64, u64)> {
+        let (count, db_size) = self.database_stats()?;
         let blob_size = dir_size_bytes(&self.layout.blobs_dir);
         let thumb_size = dir_size_bytes(&self.layout.thumbs_dir);
         Ok((count, db_size, blob_size, thumb_size))
@@ -1242,18 +1284,23 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_files_recursive(&p, out);
-        } else if p.is_file() {
-            out.push(p);
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_files_recursive(&path, out)?;
+        } else if kind.is_file() {
+            if path.extension().is_some_and(|ext| ext == "migrating") {
+                // The authoritative file remains intact until the final rename.
+                fs::remove_file(path)?;
+            } else {
+                out.push(path);
+            }
         }
     }
+    Ok(())
 }
 
 fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardItem> {

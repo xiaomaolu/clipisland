@@ -47,7 +47,14 @@ impl Default for HistoryConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TriggerConfig {
+    /// Independent of edge activation. With both disabled only explicit commands open the island.
+    pub show_icon: bool,
+    pub icon_only: bool,
+    pub anchor_percent: i32,
+    /// Width in screen pixels. Zero preserves the original full-width edge.
+    pub edge_width_px: i32,
     pub enabled: bool,
     pub edge_height_px: i32,
     pub dwell_ms: u64,
@@ -59,10 +66,30 @@ pub struct TriggerConfig {
     pub follow_cursor_x: bool,
 }
 
+impl TriggerConfig {
+    /// All coordinates are relative to this monitor, including on secondary displays.
+    pub fn anchor(&self, width: i32) -> i32 {
+        width * self.anchor_percent / 100
+    }
+
+    pub fn edge_contains(&self, x: i32, y: i32, width: i32) -> bool {
+        if self.show_icon && self.icon_only {
+            return false;
+        }
+        let span = if self.edge_width_px == 0 { width } else { self.edge_width_px.min(width) };
+        let left = (self.anchor(width) - span / 2).clamp(0, width - span);
+        (left..left + span).contains(&x) && (0..self.edge_height_px).contains(&y)
+    }
+}
+
 impl Default for TriggerConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            show_icon: true,
+            icon_only: false,
+            anchor_percent: 50,
+            edge_width_px: 0,
             edge_height_px: 6,
             dwell_ms: 160,
             flick_enabled: true,
@@ -223,6 +250,8 @@ impl AppConfig {
         self.history.file_limit = self.history.file_limit.clamp(10, 1000);
         self.history.favorite_limit = self.history.favorite_limit.clamp(10, 1000);
 
+        self.trigger.anchor_percent = self.trigger.anchor_percent.clamp(0, 100);
+        self.trigger.edge_width_px = self.trigger.edge_width_px.clamp(0, 16384);
         self.trigger.edge_height_px = self.trigger.edge_height_px.clamp(2, 16);
         self.trigger.dwell_ms = self.trigger.dwell_ms.clamp(0, 500);
         self.trigger.auto_hide_ms = self.trigger.auto_hide_ms.clamp(100, 1500);
@@ -247,7 +276,9 @@ impl AppConfig {
         let mut normalized = self.clone();
         normalized.normalize();
         let json = serde_json::to_string_pretty(&normalized)?;
-        fs::write(path, json)?;
+        let staged = path.with_extension("json.tmp");
+        fs::write(&staged, json)?;
+        fs::rename(staged, path)?;
         Ok(())
     }
 

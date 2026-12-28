@@ -1,7 +1,7 @@
 use crate::platform_win::autostart::set_autostart;
 use crate::platform_win::bitmap_cache::D2dBitmapLru;
 use crate::platform_win::clipboard::{
-    attach_listener, detach_listener, read_current_payload, write_file_drop, write_image_png,
+    attach_listener, detach_listener, CaptureWorker, WM_CAPTURE_READY, write_file_drop, write_image_png,
     write_plain_text, write_rich_text, ClipboardFormats,
 };
 use crate::platform_win::dpapi::WindowsDpapiProtector;
@@ -19,7 +19,7 @@ use crate::platform_win::icons::{
 };
 use crate::platform_win::layered_surface::LayeredD2dSurface;
 use crate::platform_win::settings_window::{
-    close_settings_window, open_settings_window, take_updated_config,
+    close_settings_window, open_settings_window, resolve_dark, restore_settings, take_updated_config,
     WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
     WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_APPLIED,
 };
@@ -30,8 +30,9 @@ use crate::platform_win::tray::{
 use crate::ui_model::{
     format_bytes, format_relative_time, lerp, FilterTab, HoverTarget, IslandUiModel, RowAction,
 };
-use clipisland_core::config::{AppConfig, ThemeMode};
+use clipisland_core::config::AppConfig;
 use clipisland_core::model::{ClipboardItem, ItemType};
+use clipisland_core::storage::{SqliteStorage, StorageLayout};
 use clipisland_core::trigger::{EdgeTriggerStateMachine, IslandVisibility, TriggerAction};
 use clipisland_core::ClipIslandEngine;
 use std::cell::RefCell;
@@ -68,7 +69,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MSG, SW_SHOWNOACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY,
+    IDC_ARROW, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY,
     WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
@@ -102,12 +103,15 @@ struct AppRuntime {
     ui: IslandUiModel,
     trigger: EdgeTriggerStateMachine,
     formats: ClipboardFormats,
+    capture: CaptureWorker,
+    backup: Option<std::thread::JoinHandle<()>>,
     tray: Option<TrayIcon>,
     _mouse_hook: Option<MouseEdgeHook>,
     d2d: Option<D2dResources>,
     thumb_bitmaps: D2dBitmapLru,
     preview_bitmaps: D2dBitmapLru,
     active_monitor: RECT,
+    pointer_monitor: RECT,
     prev_foreground: HWND,
     boot_instant: Instant,
     last_anim_instant: Instant,
@@ -158,7 +162,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         let protector = WindowsDpapiProtector;
         let mut engine = ClipIslandEngine::open(config.clone(), &protector)?;
 
-        let dark_mode = resolve_dark_mode(&config);
+        let dark_mode = resolve_dark(&config);
         let mut ui = IslandUiModel::default();
         ui.dark_mode = dark_mode;
         ui.layout_mode = config.appearance.layout_mode;
@@ -199,12 +203,15 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             ui,
             trigger,
             formats,
+            capture: CaptureWorker::start(hwnd, formats)?,
+            backup: None,
             tray,
             _mouse_hook: mouse_hook,
             d2d,
             thumb_bitmaps: D2dBitmapLru::new(64),
             preview_bitmaps: D2dBitmapLru::new(4),
             active_monitor,
+            pointer_monitor: active_monitor,
             prev_foreground: HWND::default(),
             boot_instant: now,
             last_anim_instant: now,
@@ -214,7 +221,9 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
 
         APP.with(|slot| *slot.borrow_mut() = Some(runtime));
 
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if config.trigger.show_icon {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         let _ = SetTimer(hwnd, TIMER_TRIGGER_TICK, 36, None);
         let _ = SetTimer(hwnd, TIMER_FS_CHECK, 1500, None);
         let _ = SetTimer(hwnd, TIMER_BACKUP, 300_000, None);
@@ -237,16 +246,14 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                 if rt.anim_timer_running {
                     let _ = KillTimer(rt.hwnd, TIMER_ANIM);
                 }
+                if let Some(task) = rt.backup {
+                    let _ = task.join();
+                }
                 let _ = rt.engine.create_backup();
             }
         });
     }
     Ok(())
-}
-
-/// Defaults to macOS Dynamic Island obsidian dark aesthetic unless user explicitly chooses Light.
-fn resolve_dark_mode(config: &AppConfig) -> bool {
-    !matches!(config.appearance.theme, ThemeMode::Light)
 }
 
 fn attach_ellipsis(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat) {
@@ -422,10 +429,24 @@ fn stop_anim_timer(rt: &mut AppRuntime) {
 
 fn refresh_list(rt: &mut AppRuntime) {
     if let Ok(page) = rt.engine.list(&rt.ui.to_list_query()) {
-        rt.ui.items = page.items;
-        rt.ui.total_items = page.total;
-        rt.ui.clamp_selection();
+        rt.ui.replace_results(page.items, page.total);
         refresh_preview_data(rt);
+    }
+}
+
+fn restart_results(rt: &mut AppRuntime) {
+    cancel_hover_preview_timers(rt.hwnd);
+    rt.ui.reset_results();
+    rt.trigger.set_interaction_locks(rt.ui.preview_pinned, !rt.ui.search_query.is_empty());
+    refresh_list(rt);
+}
+
+fn load_more(rt: &mut AppRuntime, direction: isize) {
+    if let Some(query) = rt.ui.next_page(direction) {
+        if let Ok(page) = rt.engine.list(&query) {
+            rt.ui.total_items = page.total;
+            rt.ui.items.extend(page.items);
+        }
     }
 }
 
@@ -531,10 +552,10 @@ fn copy_item(rt: &mut AppRuntime, item: ClipboardItem, plain_alt: bool) {
             }
         }
         ItemType::Rich => {
-            let plain = rt
-                .engine
-                .read_copy_text(&item.id)
-                .unwrap_or_else(|_| item.preview.clone());
+            let Ok(plain) = rt.engine.read_copy_text(&item.id) else {
+                rt.engine.record_error("MISSING_TEXT_BLOB");
+                return;
+            };
             if plain_alt {
                 write_plain_text(rt.hwnd, &rt.formats, &plain)
             } else if let Ok(Some((ext, body))) = rt.engine.read_copy_rich(&item.id) {
@@ -552,7 +573,12 @@ fn copy_item(rt: &mut AppRuntime, item: ClipboardItem, plain_alt: bool) {
 
     if ok {
         let _ = rt.engine.mark_used(&item.id);
-        let msg = if plain_alt { "已复制纯文本" } else { "已复制" };
+        let msg = match (item.item_type, plain_alt) {
+            (ItemType::File, true) => "已复制路径",
+            (ItemType::Link, true) => "已复制 Markdown",
+            (ItemType::Rich, true) => "已复制纯文本",
+            _ => "已复制",
+        };
         if !rt.ui.preview_pinned {
             collapse_to_pill(rt);
             trigger_pill_toast(rt, msg);
@@ -568,6 +594,9 @@ fn copy_item(rt: &mut AppRuntime, item: ClipboardItem, plain_alt: bool) {
 /// Briefly expands the compact 64x32 icon pill into a 156x32 macOS Live-Activity toast
 /// for 1.4s, then smoothly retracts back into the pure icon capsule.
 fn trigger_pill_toast(rt: &mut AppRuntime, message: &str) {
+    if !rt.engine.config().trigger.show_icon && rt.ui.visibility == IslandVisibility::Pill {
+        return;
+    }
     rt.ui.toast_message = Some(message.to_string());
     rt.ui.anim.toast_target = 1.0;
     unsafe {
@@ -610,7 +639,8 @@ fn set_preview_open(rt: &mut AppRuntime, open: bool) {
     rt.ui.preview_open = open;
     if !open {
         rt.ui.preview_pinned = false;
-        rt.trigger.set_interaction_locks(false, false);
+        rt.ui.revealed_sensitive.clear();
+        rt.trigger.set_interaction_locks(false, !rt.ui.search_query.is_empty());
     }
     rt.ui.anim.preview_target = if open { 1.0 } else { 0.0 };
     refresh_preview_data(rt);
@@ -695,9 +725,12 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
     rt.ui.anim.cue_target = 0.0;
     rt.ui.toast_message = None;
     rt.trigger.set_visibility(IslandVisibility::Expanded);
-    refresh_list(rt);
+    restart_results(rt);
     ensure_anim_timer(rt);
     render_and_present(rt);
+    if !rt.engine.config().trigger.show_icon {
+        unsafe { let _ = ShowWindow(rt.hwnd, SW_SHOWNOACTIVATE); }
+    }
     if acquire_focus {
         unsafe {
             let _ = SetForegroundWindow(rt.hwnd);
@@ -710,6 +743,14 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
 fn collapse_to_pill(rt: &mut AppRuntime) {
     cancel_hover_preview_timers(rt.hwnd);
     rt.ui.visibility = IslandVisibility::Pill;
+    rt.ui.revealed_sensitive.clear();
+    rt.ui.search_query.clear();
+    rt.ui.preview_text = None;
+    if !rt.engine.config().trigger.show_icon {
+        unsafe { let _ = ShowWindow(rt.hwnd, SW_HIDE); }
+        rt.ui.anim.expand_t = 0.0;
+        rt.ui.anim.preview_t = 0.0;
+    }
     rt.ui.preview_open = false;
     rt.ui.preview_pinned = false;
     rt.ui.preview_from_hover = false;
@@ -759,22 +800,43 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_CLIPBOARDUPDATE => {
             APP.with(|slot| {
+                if let Some(rt) = slot.borrow_mut().as_mut() {
+                    rt.capture.request(&mut rt.engine);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CAPTURE_READY => {
+            APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
-                    if let Some(payload) = read_current_payload(hwnd, &rt.formats) {
-                        if let Ok(Some(item)) = rt.engine.ingest(payload) {
-                            rt.ui.undo_banner_active = false;
-                            refresh_list(rt);
-                            if rt.ui.visibility == IslandVisibility::Pill {
-                                let tag = match item.item_type {
-                                    ItemType::Image => "已记录截图",
-                                    ItemType::Link => "已记录链接",
-                                    ItemType::File => "已记录文件",
-                                    _ => "已记录",
-                                };
-                                trigger_pill_toast(rt, tag);
-                            } else {
-                                render_and_present(rt);
+                    if let Some(result) = rt.capture.receive(&rt.engine) {
+                        match result.and_then(|capture| match capture {
+                            Some(prepared) => rt.engine.commit_capture(prepared),
+                            None => Ok(None),
+                        }) {
+                            Ok(Some(item)) => {
+                                rt.ui.undo_banner_active = false;
+                                if rt.ui.visibility == IslandVisibility::Pill {
+                                    let tag = match item.item_type {
+                                        ItemType::Image => "已记录截图",
+                                        ItemType::Link => "已记录链接",
+                                        ItemType::File => "已记录文件",
+                                        _ => "已记录",
+                                    };
+                                    trigger_pill_toast(rt, tag);
+                                } else {
+                                    let mut query = rt.ui.to_list_query();
+                                    // Allow a newly inserted row without dropping the previous last selection.
+                                    query.limit += 1;
+                                    if let Ok(page) = rt.engine.list(&query) {
+                                        rt.ui.replace_results(page.items, page.total);
+                                        refresh_preview_data(rt);
+                                    }
+                                    render_and_present(rt);
+                                }
                             }
+                            Ok(None) => {}
+                            Err(_) => rt.engine.record_error("CAPTURE_FAILED"),
                         }
                     }
                 }
@@ -789,15 +851,22 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     let pt = POINT { x, y };
                     let (mon_rect, rel_y) = monitor_for_point(pt);
+                    if rt.pointer_monitor != mon_rect {
+                        rt.pointer_monitor = mon_rect;
+                        rt.trigger.reset_pointer();
+                        rt.ui.anim.cue_target = 0.0;
+                    }
                     let mut wr = RECT::default();
                     let scale = dpi_scale(hwnd);
                     let pad_x = (IslandUiModel::SHADOW_PAD_X as f32 * scale) as i32;
                     let pad_top = (IslandUiModel::SHADOW_PAD_TOP as f32 * scale) as i32;
                     let pad_bot = (IslandUiModel::SHADOW_PAD_BOTTOM as f32 * scale) as i32;
-                    let inside = GetWindowRect(hwnd, &mut wr).is_ok()
+                    let collapsed = rt.ui.visibility == IslandVisibility::Pill;
+                    let inside = (!collapsed || rt.engine.config().trigger.show_icon)
+                        && GetWindowRect(hwnd, &mut wr).is_ok()
                         && x >= wr.left + pad_x
                         && x <= wr.right - pad_x
-                        && y >= wr.top + pad_top
+                        && y >= if collapsed { wr.top + pad_top } else { wr.top }
                         && y <= wr.bottom - pad_bot;
 
                     // Gentle breathing hover when cursor rests on the compact icon pill
@@ -823,8 +892,11 @@ unsafe extern "system" fn wnd_proc(
                     }
 
                     let now = rt.boot_instant.elapsed().as_millis() as u64;
-                    match rt.trigger.on_cursor_move(x, rel_y, inside, now) {
+                    match rt.trigger.on_cursor_move(x - mon_rect.left, rel_y, mon_rect.right - mon_rect.left, inside, now) {
                         TriggerAction::ShowMicroCue => {
+                            if !rt.engine.config().trigger.show_icon {
+                                return;
+                            }
                             rt.active_monitor = mon_rect;
                             rt.ui.anim.cue_target = 1.0;
                             ensure_anim_timer(rt);
@@ -849,10 +921,20 @@ unsafe extern "system" fn wnd_proc(
                 APP.with(|slot| {
                     if let Some(ref mut rt) = *slot.borrow_mut() {
                         let protector = WindowsDpapiProtector;
+                        let was_visible = rt.engine.config().trigger.show_icon;
+                        let change_autostart = next_cfg.autostart != rt.engine.config().autostart;
                         if rt.engine.update_config(next_cfg.clone(), &protector).is_ok() {
-                            let _ = set_autostart(next_cfg.autostart);
+                            if change_autostart {
+                                let _ = set_autostart(next_cfg.autostart);
+                            }
                             rt.trigger.update_config(next_cfg.trigger.clone());
-                            rt.ui.dark_mode = resolve_dark_mode(&next_cfg);
+                            rt.ui.revealed_sensitive.clear();
+                            rt.ui.anim.cue_target = 0.0;
+                            rt.ui.anim.pill_hover_target = 0.0;
+                            if rt.ui.visibility == IslandVisibility::Pill && was_visible != next_cfg.trigger.show_icon {
+                                let _ = ShowWindow(hwnd, if next_cfg.trigger.show_icon { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                            }
+                            rt.ui.dark_mode = resolve_dark(&next_cfg);
                             rt.ui.layout_mode = next_cfg.appearance.layout_mode;
                             rt.ui.low_power = next_cfg.performance.low_power;
                             rt.ui.scroll_offset = 0;
@@ -861,6 +943,9 @@ unsafe extern "system" fn wnd_proc(
                             rt.preview_bitmaps.clear();
                             refresh_list(rt);
                             render_and_present(rt);
+                        } else {
+                            rt.engine.record_error("CONFIG_SAVE_FAILED");
+                            restore_settings(rt.engine.config());
                         }
                     }
                 });
@@ -975,10 +1060,15 @@ unsafe extern "system" fn wnd_proc(
                         let (fs, rdp) = detect_fullscreen_and_rdp(hwnd);
                         rt.trigger.set_environment(fs, rdp);
                         rt.engine.set_fullscreen_detected(fs);
-                        let (ws, handles) = query_process_metrics();
-                        let _ = rt.engine.perf_snapshot(ws, handles);
                     } else if id == TIMER_BACKUP {
-                        let _ = rt.engine.create_backup();
+                        if rt.backup.as_ref().is_none_or(|task| task.is_finished()) {
+                            let layout = StorageLayout::new(rt.engine.config().resolve_data_dir());
+                            rt.backup = Some(std::thread::spawn(move || {
+                                if let Err(error) = SqliteStorage::backup_database(&layout) {
+                                    eprintln!("ClipIsland backup failed: {error}");
+                                }
+                            }));
+                        }
                     }
                 }
             });
@@ -1069,7 +1159,7 @@ unsafe extern "system" fn wnd_proc(
             let (x, y) = to_panel_coords(hwnd, lparam);
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
-                    handle_left_click(rt, x, y);
+                    handle_left_click(rt, x - rt.ui.panel_inset(), y);
                 }
             });
             LRESULT(0)
@@ -1078,7 +1168,7 @@ unsafe extern "system" fn wnd_proc(
             let (x, y) = to_panel_coords(hwnd, lparam);
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
-                    let next_hover = hit_test_hover(rt, x, y);
+                    let next_hover = hit_test_hover(rt, x - rt.ui.panel_inset(), y);
                     let changed = rt.ui.hover != next_hover;
                     if changed {
                         rt.ui.hover = next_hover;
@@ -1106,6 +1196,7 @@ unsafe extern "system" fn wnd_proc(
                             rt.ui.preview_zoom = (rt.ui.preview_zoom + step).clamp(0.5, 2.5);
                             render_and_present(rt);
                         } else {
+                            if delta < 0 { load_more(rt, 1); }
                             rt.ui.scroll_by(if delta > 0 { -1 } else { 1 });
                             ensure_anim_timer(rt);
                             render_and_present(rt);
@@ -1136,11 +1227,13 @@ unsafe extern "system" fn wnd_proc(
                             collapse_to_pill(rt);
                         }
                     } else if vk == VK_DOWN.0 || vk == VK_RIGHT.0 {
+                        load_more(rt, 1);
                         rt.ui.move_selection(1);
                         refresh_preview_data(rt);
                         ensure_anim_timer(rt);
                         render_and_present(rt);
                     } else if vk == VK_UP.0 || vk == VK_LEFT.0 {
+                        load_more(rt, -1);
                         rt.ui.move_selection(-1);
                         refresh_preview_data(rt);
                         ensure_anim_timer(rt);
@@ -1155,7 +1248,7 @@ unsafe extern "system" fn wnd_proc(
                         set_preview_open(rt, !rt.ui.preview_open);
                     } else if vk == VK_BACK.0 && !rt.ui.search_query.is_empty() {
                         rt.ui.search_query.pop();
-                        refresh_list(rt);
+                        restart_results(rt);
                         render_and_present(rt);
                     }
                 }
@@ -1168,8 +1261,9 @@ unsafe extern "system" fn wnd_proc(
                     APP.with(|slot| {
                         if let Some(ref mut rt) = *slot.borrow_mut() {
                             if rt.ui.visibility == IslandVisibility::Expanded {
+                                if ch == ' ' && rt.ui.search_query.is_empty() { return; }
                                 rt.ui.search_query.push(ch);
-                                refresh_list(rt);
+                                restart_results(rt);
                                 render_and_present(rt);
                             }
                         }
@@ -1180,7 +1274,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DPICHANGED => {
             APP.with(|slot| {
-                if let Some(ref mut rt) = *slot.borrow_mut() {
+                // Moving the layered window to another monitor can synchronously notify us.
+                let Ok(mut current) = slot.try_borrow_mut() else { return };
+                if let Some(ref mut rt) = *current {
                     render_and_present(rt);
                 }
             });
@@ -1406,13 +1502,13 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
             render_and_present(rt);
         } else if horiz && x >= 644.0 && x <= 748.0 {
             rt.ui.cycle_sort();
-            refresh_list(rt);
+            restart_results(rt);
             render_and_present(rt);
         } else if horiz && x >= 286.0 && x < 286.0 + 58.0 * FilterTab::ALL.len() as f32 {
             let idx = ((x - 286.0) / 58.0).floor() as usize;
             if idx < FilterTab::ALL.len() {
                 rt.ui.active_filter = FilterTab::ALL[idx];
-                refresh_list(rt);
+                restart_results(rt);
                 render_and_present(rt);
             }
         } else {
@@ -1474,14 +1570,14 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
         if x >= 0.0 && x < ew && y >= filter_top && y < filter_top + IslandUiModel::FILTER_HEIGHT {
             if x >= ew - 74.0 {
                 rt.ui.cycle_sort();
-                refresh_list(rt);
+                restart_results(rt);
             } else {
                 let usable = ew - 84.0;
                 let tab_w = usable / FilterTab::ALL.len() as f32;
                 let idx = ((x - 10.0) / tab_w).floor() as isize;
                 if idx >= 0 && (idx as usize) < FilterTab::ALL.len() {
                     rt.ui.active_filter = FilterTab::ALL[idx as usize];
-                    refresh_list(rt);
+                    restart_results(rt);
                 }
             }
             render_and_present(rt);
@@ -1586,7 +1682,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                 if rt.ui.preview_pinned {
                     rt.ui.preview_from_hover = false;
                 }
-                rt.trigger.set_interaction_locks(rt.ui.preview_pinned, false);
+                rt.trigger.set_interaction_locks(rt.ui.preview_pinned, !rt.ui.search_query.is_empty());
                 render_and_present(rt);
             }
             return;
@@ -1676,6 +1772,9 @@ unsafe fn draw_icon_hover_pill(
 /// Renders the entire per-pixel alpha layered Dynamic Island + optional Preview Popover
 /// and commits atomically via `UpdateLayeredWindow`.
 fn render_and_present(app: &mut AppRuntime) {
+    if app.ui.visibility == IslandVisibility::Pill && !app.engine.config().trigger.show_icon {
+        return;
+    }
     let scale = dpi_scale(app.hwnd);
     let (lw, lh) = app.ui.layered_window_logical_size();
     let pw_px = (lw as f32 * scale).round() as i32;
@@ -1684,20 +1783,26 @@ fn render_and_present(app: &mut AppRuntime) {
     let (iw, ih) = app.ui.current_island_size();
     let mr = app.active_monitor;
     let mon_w = mr.right - mr.left;
-    // Keep the main island anchored horizontally centered on the active monitor even when Preview opens!
     let panel_x_px = ((iw + IslandUiModel::SHADOW_PAD_X as f32 * 2.0) * scale).round() as i32;
-    let dst_x = mr.left + (mon_w - panel_x_px) / 2;
+    let anchor = app.engine.config().trigger.anchor(mon_w);
+    let pad = (IslandUiModel::SHADOW_PAD_X as f32 * scale).round() as i32;
+    let panel_left = (anchor - panel_x_px / 2).clamp(-pad, (mon_w - panel_x_px + pad).max(-pad));
+    let extra = ((IslandUiModel::PREVIEW_WIDTH + IslandUiModel::PREVIEW_GAP) as f32 * scale).round() as i32;
+    app.ui.preview_left = anchor > mon_w / 2 && panel_left + panel_x_px + extra > mon_w + pad;
+    let inset = app.ui.panel_inset();
+    let window_left = panel_left - (inset * scale).round() as i32;
+    let dst_x = mr.left + window_left.clamp(-pad, (mon_w - pw_px + pad).max(-pad));
     let cue_nudge_px = (app.ui.anim.cue_t * 2.5 * scale).round() as i32;
     let dst_y = mr.top + cue_nudge_px;
 
-    let ox = IslandUiModel::SHADOW_PAD_X as f32;
+    let ox = IslandUiModel::SHADOW_PAD_X as f32 + inset;
     let oy = IslandUiModel::SHADOW_PAD_TOP as f32;
     let expand_e = app.ui.anim.eased_expand();
     let prev_e = app.ui.anim.eased_preview();
     let corner_r = lerp(ih * 0.5, 26.0, expand_e);
     let horiz = app.ui.is_horizontal();
     let (prev_rel_x, prev_rel_y, prev_w, prev_h) = app.ui.preview_rect_logical();
-    let prev_draw_x = ox + prev_rel_x + if horiz { 0.0 } else { lerp(-14.0, 0.0, prev_e) };
+    let prev_draw_x = ox + prev_rel_x + if horiz { 0.0 } else { lerp(if app.ui.preview_left { 14.0 } else { -14.0 }, 0.0, prev_e) };
     let prev_draw_y = oy + prev_rel_y + if horiz { lerp(-12.0, 0.0, prev_e) } else { 0.0 };
 
     let Some(ref mut d2d) = app.d2d else {
@@ -2647,10 +2752,12 @@ fn render_and_present(app: &mut AppRuntime) {
                 1.0,
                 None,
             );
-            let footer_hint = if horiz {
-                "←/→ 切换   滚轮横移   Enter 复制   Shift+Enter 纯文本   Space 预览"
-            } else {
-                "Enter 复制   Shift+Enter 纯文本   Space 预览"
+            let footer_hint = match app.ui.selected_item().map(|item| &item.item_type) {
+                Some(ItemType::Link) => "Enter 复制   Shift+Enter Markdown   Space 预览",
+                Some(ItemType::File) => "Enter 复制   Shift+Enter 路径   Space 预览",
+                Some(ItemType::Rich) => "Enter 复制   Shift+Enter 纯文本   Space 预览",
+                _ if horiz => "←/→ 切换   滚轮横移   Enter 复制   Space 预览",
+                _ => "↑/↓ 切换   Enter 复制   Space 预览",
             };
             draw_text(
                 &rt,

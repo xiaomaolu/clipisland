@@ -6,6 +6,8 @@ use thiserror::Error;
 pub enum CoreError {
     #[error("storage error: {0}")]
     Storage(String),
+    #[error("database integrity check failed")]
+    CorruptDatabase,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
