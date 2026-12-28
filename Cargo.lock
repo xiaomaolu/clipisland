@@ -156,6 +156,7 @@ dependencies = [
  "chrono",
  "clipisland-core",
  "embed-resource",
+ "flate2",
  "image",
  "windows",
  "windows-core 0.58.0",

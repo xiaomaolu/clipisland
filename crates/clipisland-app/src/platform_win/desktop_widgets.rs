@@ -13,6 +13,7 @@
 
 use crate::platform_win::island_window;
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
+use crate::platform_win::typography::TypographyContext;
 use clipisland_core::config::AppConfig;
 use clipisland_core::widgets::{
     hex_to_rgba, DesktopWidgetConfig, WidgetLayer, WIDGET_MAX_HEIGHT, WIDGET_MAX_WIDTH,
@@ -29,8 +30,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
@@ -72,7 +72,7 @@ const MENU_SETTINGS: usize = 0x106;
 
 struct WidgetSurface {
     _factory: ID2D1Factory,
-    dwrite: IDWriteFactory,
+    typo: TypographyContext,
     surface: LayeredD2dSurface,
 }
 
@@ -239,11 +239,11 @@ impl WidgetCtx {
         let created = (|| -> windows::core::Result<WidgetSurface> {
             let factory: ID2D1Factory =
                 unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
-            let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
+            let typo = TypographyContext::shared()?;
             let surface = LayeredD2dSurface::new(&factory, w.max(1), h.max(1))?;
             Ok(WidgetSurface {
                 _factory: factory,
-                dwrite,
+                typo,
                 surface,
             })
         })();
@@ -397,6 +397,8 @@ impl WidgetCtx {
         let accent_color = hex_to_rgba(&self.cfg.accent_color, [0.37, 0.89, 0.63], opacity);
         let bg_color = hex_to_rgba(&self.cfg.bg_color, [0.17, 0.18, 0.19], opacity);
         let border_color = [1.0f32, 1.0, 1.0, 0.08 * opacity];
+        let bg_luma = 0.2126 * bg_color[0] + 0.7152 * bg_color[1] + 0.0722 * bg_color[2];
+        widget_surface.typo.apply_render_target_tuning(&rt, bg_luma < 0.5);
 
         unsafe {
             rt.BeginDraw();
@@ -423,15 +425,10 @@ impl WidgetCtx {
                     rt.FillRoundedRectangle(&bar, &b_accent);
                 }
                 let title_top = SHADOW_PAD_TOP + 30.0;
-                if let Ok(fmt) = widget_surface.dwrite.CreateTextFormat(
-                    w!("Microsoft YaHei UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    self.cfg.title_size,
-                    w!("zh-CN"),
-                ) {
+                if let Ok(fmt) = widget_surface
+                    .typo
+                    .create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, self.cfg.title_size)
+                {
                     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -450,15 +447,10 @@ impl WidgetCtx {
 
             let body_bottom = SHADOW_PAD_TOP + card_h - 20.0;
             if body_bottom > text_top + 6.0 && !self.cfg.body.is_empty() {
-                if let Ok(fmt) = widget_surface.dwrite.CreateTextFormat(
-                    w!("Microsoft YaHei UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    self.cfg.body_size,
-                    w!("zh-CN"),
-                ) {
+                if let Ok(fmt) = widget_surface
+                    .typo
+                    .create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, self.cfg.body_size)
+                {
                     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
                     let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);

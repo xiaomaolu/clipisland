@@ -6,6 +6,7 @@ use crate::platform_win::desktop_widget_editor::{
 };
 use crate::platform_win::hotkey::HotkeyRegistrationStatus;
 use crate::platform_win::icons;
+use crate::platform_win::typography::TypographyContext;
 use crate::ui_model::{format_bytes, ThemePalette};
 use clipisland_core::config::{AppConfig, LayoutMode, ThemeMode, TriggerConfig};
 use clipisland_core::model::PerfSnapshot;
@@ -25,10 +26,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
@@ -52,6 +52,7 @@ pub const WM_SETTINGS_ACTION_EXPORT_CSV: u32 = WM_APP + 33;
 pub const WM_SETTINGS_ACTION_CHECK_UPDATE: u32 = WM_APP + 34;
 pub const WM_SETTINGS_ACTION_APPLY_UPDATE: u32 = WM_APP + 35;
 pub const WM_SETTINGS_ACTION_OPEN_RELEASES: u32 = WM_APP + 36;
+pub const WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY: u32 = WM_APP + 37;
 
 /// Logical DIP client dimensions (automatically scaled by Per-Monitor V2 DPI so zero clipping!).
 const CLIENT_W_DIP: i32 = 700;
@@ -130,11 +131,16 @@ const PAUSE_HOTKEY_CHOICES: [(&str, &str); 3] = [
     ("禁用", "Off"),
 ];
 
+const TRIGGER_PREVIEW_TOP: f32 = 58.0;
+const TRIGGER_PREVIEW_H: f32 = 96.0;
+const TRIGGER_ROWS_START_Y: f32 = 162.0;
+const TRIGGER_ROW_H: f32 = 54.0;
+
 struct TriggerRow {
-    title: &'static str,
-    note: &'static str,
+    title: fn(&TriggerConfig) -> &'static str,
+    note: fn(&TriggerConfig) -> &'static str,
     available: fn(&TriggerConfig) -> bool,
-    choices: &'static [(&'static str, i32)],
+    choices: fn(&TriggerConfig) -> &'static [(&'static str, i32)],
     value: fn(&TriggerConfig) -> i32,
     apply: fn(&mut TriggerConfig, i32),
 }
@@ -144,12 +150,8 @@ impl TriggerRow {
         (self.available)(cfg)
     }
 
-    fn options(&self, cfg: &TriggerConfig) -> &[(&'static str, i32)] {
-        if !cfg.show_icon && self.choices.first().is_some_and(|entry| entry.1 == ICON_ONLY) {
-            &self.choices[1..]
-        } else {
-            self.choices
-        }
+    fn options(&self, cfg: &TriggerConfig) -> &'static [(&'static str, i32)] {
+        (self.choices)(cfg)
     }
 
     fn cell_width(&self, cfg: &TriggerConfig) -> f32 {
@@ -163,67 +165,154 @@ fn edge_available(cfg: &TriggerConfig) -> bool {
     cfg.enabled && !(cfg.show_icon && cfg.icon_only)
 }
 
+const MODE_CHOICES: &[(&str, i32)] = &[
+    ("隐藏悬停", 0),
+    ("显示悬停", 1),
+    ("显示点击", 2),
+    ("仅快捷键", 3),
+];
+const EDGE_BAR_CHOICES: &[(&str, i32)] = &[("蓝条提示 · 动效", 1), ("完全无痕", 0)];
+const SPAN_CHOICES: &[(&str, i32)] = &[
+    ("仅图标", ICON_ONLY),
+    ("160", 160),
+    ("320", 320),
+    ("640", 640),
+    ("全宽", 0),
+];
+const DWELL_CHOICES: &[(&str, i32)] = &[
+    ("立即", 0),
+    ("80", 80),
+    ("160", 160),
+    ("280", 280),
+    ("400", 400),
+];
+const FLICK_CHOICES: &[(&str, i32)] = &[("关闭", 0), ("开启", 1)];
+const AUTOHIDE_CHOICES: &[(&str, i32)] = &[
+    ("150", 150),
+    ("350", 350),
+    ("600", 600),
+    ("1000", 1000),
+    ("1500", 1500),
+];
+
 // Drawing and hit testing share the same choices, bounds and enablement.
-const TRIGGER_ROWS: [TriggerRow; 7] = [
+const TRIGGER_ROWS: [TriggerRow; 5] = [
     TriggerRow {
-        title: "顶部图标", note: "隐藏或显示 · 悬停或点击", available: |_| true,
-        choices: &[("隐藏悬停", 0), ("显示悬停", 1), ("显示点击", 2), ("仅快捷键", 3)],
+        title: |_| "打开方式",
+        note: |_| "隐藏或常驻图标 · 悬停或点击",
+        available: |_| true,
+        choices: |_| MODE_CHOICES,
         value: |c| match (c.show_icon, c.enabled) {
-            (false, true) => 0, (true, true) => 1, (true, false) => 2, (false, false) => 3,
+            (false, true) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+            (false, false) => 3,
         },
-        apply: |c, v| { c.show_icon = matches!(v, 1 | 2); c.enabled = v < 2; },
-    },
-    TriggerRow {
-        title: "顶部位置", note: "面板与局部热区的中心", available: |_| true,
-        choices: &[("靠左", 10), ("偏左", 30), ("居中", 50), ("偏右", 70), ("靠右", 90)],
-        value: |c| c.anchor_percent, apply: |c, v| c.anchor_percent = v,
-    },
-    TriggerRow {
-        title: "热区宽度", note: "以顶部位置为中心 · px", available: |c| c.enabled,
-        choices: &[("仅图标", ICON_ONLY), ("80", 80), ("160", 160), ("320", 320), ("640", 640), ("全宽", 0)],
-        value: |c| if c.show_icon && c.icon_only { ICON_ONLY } else { c.edge_width_px },
         apply: |c, v| {
-            c.icon_only = v == ICON_ONLY;
-            if !c.icon_only {
-                c.edge_width_px = v;
+            c.show_icon = matches!(v, 1 | 2);
+            c.enabled = v < 2;
+            if !c.show_icon {
+                c.icon_only = false;
             }
         },
     },
     TriggerRow {
-        title: "热区高度", note: "从屏幕顶边向下 · px", available: edge_available,
-        choices: &[("2", 2), ("4", 4), ("6", 6), ("10", 10), ("16", 16)],
-        value: |c| c.edge_height_px, apply: |c, v| c.edge_height_px = v,
+        title: |c| if c.show_icon { "热区宽度" } else { "顶边提示条" },
+        note: |c| {
+            if c.show_icon {
+                "以顶部位置为中心 · px（也可桌面拖拽）"
+            } else {
+                "隐藏态顶边蓝条 · 悬停光晕与进度动效"
+            }
+        },
+        available: |c| !c.show_icon || c.enabled,
+        choices: |c| if c.show_icon { SPAN_CHOICES } else { EDGE_BAR_CHOICES },
+        value: |c| {
+            if !c.show_icon {
+                c.show_edge_bar as i32
+            } else if c.icon_only {
+                ICON_ONLY
+            } else {
+                c.edge_width_px
+            }
+        },
+        apply: |c, v| {
+            if !c.show_icon {
+                c.show_edge_bar = v != 0;
+            } else {
+                c.icon_only = v == ICON_ONLY;
+                if !c.icon_only {
+                    c.edge_width_px = v;
+                }
+            }
+        },
     },
     TriggerRow {
-        title: "悬停时间", note: "停留多久后展开 · ms", available: |c| c.enabled,
-        choices: &[("立即", 0), ("80", 80), ("160", 160), ("280", 280), ("400", 400)],
-        value: |c| c.dwell_ms as i32, apply: |c, v| c.dwell_ms = v as u64,
+        title: |_| "悬停时间",
+        note: |_| "停留多久后展开 · ms",
+        available: |c| c.enabled,
+        choices: |_| DWELL_CHOICES,
+        value: |c| c.dwell_ms as i32,
+        apply: |c, v| c.dwell_ms = v as u64,
     },
     TriggerRow {
-        title: "快速上甩", note: "进入热区时跳过等待", available: edge_available,
-        choices: &[("关闭", 0), ("开启", 1)],
-        value: |c| c.flick_enabled as i32, apply: |c, v| c.flick_enabled = v != 0,
+        title: |_| "快速上甩",
+        note: |_| "高速触顶跳过悬停等待",
+        available: edge_available,
+        choices: |_| FLICK_CHOICES,
+        value: |c| c.flick_enabled as i32,
+        apply: |c, v| c.flick_enabled = v != 0,
     },
     TriggerRow {
-        title: "收起延迟", note: "指针移出后等待 · ms", available: |_| true,
-        choices: &[("150", 150), ("350", 350), ("600", 600), ("1000", 1000), ("1500", 1500)],
-        value: |c| c.auto_hide_ms as i32, apply: |c, v| c.auto_hide_ms = v as u64,
+        title: |_| "收起延迟",
+        note: |_| "指针移出后等待 · ms",
+        available: |_| true,
+        choices: |_| AUTOHIDE_CHOICES,
+        value: |c| c.auto_hide_ms as i32,
+        apply: |c, v| c.auto_hide_ms = v as u64,
     },
 ];
+
+fn trigger_preview_screen_rect(cx: f32, cr: f32) -> D2D_RECT_F {
+    let total_w = (cr - cx).max(360.0);
+    let screen_w = (total_w - 178.0).clamp(190.0, 304.0);
+    D2D_RECT_F {
+        left: cx + 10.0,
+        top: TRIGGER_PREVIEW_TOP + 9.0,
+        right: cx + 10.0 + screen_w,
+        bottom: TRIGGER_PREVIEW_TOP + TRIGGER_PREVIEW_H - 9.0,
+    }
+}
+
+fn trigger_overlay_btn_rect(cx: f32, cr: f32) -> D2D_RECT_F {
+    let screen = trigger_preview_screen_rect(cx, cr);
+    D2D_RECT_F {
+        left: screen.right + 12.0,
+        top: TRIGGER_PREVIEW_TOP + 52.0,
+        right: cr - 10.0,
+        bottom: TRIGGER_PREVIEW_TOP + 86.0,
+    }
+}
 
 fn trigger_choice(cfg: &TriggerConfig, row: isize, right: f32, x: f32, y: f32) -> Option<i32> {
     let option = TRIGGER_ROWS.get(row as usize)?;
     let offset = x - (right - CHOICES_WIDTH);
-    let dy = y - (62.0 + row as f32 * 56.0);
-    if !option.enabled(cfg) || !(0.0..CHOICES_WIDTH).contains(&offset) || !(11.0..45.0).contains(&dy) {
+    let dy = y - (TRIGGER_ROWS_START_Y + row as f32 * TRIGGER_ROW_H);
+    if !option.enabled(cfg)
+        || !(0.0..CHOICES_WIDTH).contains(&offset)
+        || !(10.0..44.0).contains(&dy)
+    {
         return None;
     }
-    option.options(cfg).get((offset / option.cell_width(cfg)) as usize).map(|choice| choice.1)
+    option
+        .options(cfg)
+        .get((offset / option.cell_width(cfg)) as usize)
+        .map(|choice| choice.1)
 }
 
 struct SettingsD2d {
     _d2d: ID2D1Factory,
-    _dwrite: IDWriteFactory,
+    typo: TypographyContext,
     rt: ID2D1HwndRenderTarget,
     round_stroke: Option<ID2D1StrokeStyle>,
     font_body: IDWriteTextFormat,
@@ -521,7 +610,7 @@ pub(super) fn resolve_dark(cfg: &AppConfig) -> bool {
 fn init_settings_d2d(hwnd: HWND) -> windows::core::Result<SettingsD2d> {
     unsafe {
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let typo = TypographyContext::shared()?;
 
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
@@ -541,79 +630,31 @@ fn init_settings_d2d(hwnd: HWND) -> windows::core::Result<SettingsD2d> {
             rt.SetDpi(dpi as f32, dpi as f32);
         }
 
-        let font_body = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.0,
-            w!("zh-CN"),
-        )?;
+        let font_body = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
         let _ = font_body.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
-        let font_bold = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.0,
-            w!("zh-CN"),
-        )?;
+        let font_bold = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0)?;
         let _ = font_bold.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = font_bold.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 
-        let font_val_right = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            12.5,
-            w!("zh-CN"),
-        )?;
+        let font_val_right = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5)?;
         let _ = font_val_right.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = font_val_right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-        let font_seg_center = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            12.0,
-            w!("zh-CN"),
-        )?;
+        let font_seg_center = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?;
         let _ = font_seg_center.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = font_seg_center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = font_seg_center.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        let font_title = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            16.0,
-            w!("zh-CN"),
-        )?;
+        let font_title = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.0)?;
 
-        let font_small = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            12.0,
-            w!("zh-CN"),
-        )?;
+        let font_small = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 12.0)?;
         let _ = font_small.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
         let round_stroke = icons::create_round_stroke_style(&d2d);
         Ok(SettingsD2d {
             _d2d: d2d,
-            _dwrite: dwrite,
+            typo,
             rt,
             round_stroke,
             font_body,
@@ -632,6 +673,18 @@ pub fn restore_settings(config: &AppConfig) {
             st.config = config.clone();
             st.save_failed = true;
             unsafe { let _ = InvalidateRect(st.hwnd, None, false); }
+        }
+    });
+}
+
+pub fn sync_settings_trigger_config(trigger: TriggerConfig) {
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            st.config.trigger = trigger;
+            st.save_failed = false;
+            unsafe {
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
         }
     });
 }
@@ -741,9 +794,40 @@ unsafe extern "system" fn settings_wnd_proc(
 
                     match st.tab {
                         SettingsTab::Trigger => {
-                            if let Some(choice) = trigger_choice(&st.config.trigger, row, cr, x, y) {
-                                (TRIGGER_ROWS[row as usize].apply)(&mut st.config.trigger, choice);
+                            let screen = trigger_preview_screen_rect(cx, cr);
+                            let btn = trigger_overlay_btn_rect(cx, cr);
+                            if (btn.left..=btn.right).contains(&x)
+                                && (btn.top..=btn.bottom).contains(&y)
+                            {
+                                let _ = PostMessageW(
+                                    st.owner_hwnd,
+                                    WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            } else if (screen.left..=screen.right).contains(&x)
+                                && (screen.top..=screen.bottom).contains(&y)
+                            {
+                                let ratio = ((x - screen.left) / (screen.right - screen.left).max(1.0))
+                                    .clamp(0.05, 0.95);
+                                let mut pct = (ratio * 100.0).round() as i32;
+                                if (pct - 50).abs() <= 3 {
+                                    pct = 50;
+                                }
+                                st.config.trigger.anchor_percent = pct.clamp(5, 95);
                                 changed = true;
+                            } else {
+                                let trig_row =
+                                    ((y - TRIGGER_ROWS_START_Y) / TRIGGER_ROW_H).floor() as isize;
+                                if let Some(choice) =
+                                    trigger_choice(&st.config.trigger, trig_row, cr, x, y)
+                                {
+                                    (TRIGGER_ROWS[trig_row as usize].apply)(
+                                        &mut st.config.trigger,
+                                        choice,
+                                    );
+                                    changed = true;
+                                }
                             }
                         }
                         SettingsTab::Shortcuts => match row {
@@ -1076,12 +1160,14 @@ fn paint_settings(st: &SettingsState) {
     let Some(ref d2d) = st.d2d else {
         return;
     };
-    let pal = if resolve_dark(&st.config) {
+    let dark = resolve_dark(&st.config);
+    let pal = if dark {
         ThemePalette::DARK
     } else {
         ThemePalette::LIGHT
     };
     let rt = &d2d.rt;
+    d2d.typo.apply_render_target_tuning(rt, dark);
 
     unsafe {
         let rt_size = rt.GetSize();
@@ -1249,36 +1335,289 @@ fn paint_settings(st: &SettingsState) {
         match st.tab {
             SettingsTab::Trigger => {
                 let cfg = &st.config.trigger;
+                let hero_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx,
+                        top: TRIGGER_PREVIEW_TOP,
+                        right: cr,
+                        bottom: TRIGGER_PREVIEW_TOP + TRIGGER_PREVIEW_H,
+                    },
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                };
+                rt.FillRoundedRectangle(&hero_rr, &b_sel);
+                rt.DrawRoundedRectangle(&hero_rr, &b_hair, 1.0, None);
+
+                // Left: Interactive Mini Desktop Monitor Preview (click anywhere to position anchor)
+                let screen = trigger_preview_screen_rect(cx, cr);
+                let screen_w = screen.right - screen.left;
+                let screen_rr = D2D1_ROUNDED_RECT {
+                    rect: screen,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                if let Some(b_desk) = mk_brush(
+                    rt,
+                    if resolve_dark(&st.config) {
+                        [0.095, 0.108, 0.138, 1.0]
+                    } else {
+                        [0.915, 0.935, 0.968, 1.0]
+                    },
+                ) {
+                    rt.FillRoundedRectangle(&screen_rr, &b_desk);
+                }
+                rt.DrawRoundedRectangle(&screen_rr, &b_hair, 1.0, None);
+
+                // Subtle browser-tab silhouettes inside the mini desktop so clearance is obvious
+                if let Some(b_tab) = mk_brush(
+                    rt,
+                    if resolve_dark(&st.config) {
+                        [1.0, 1.0, 1.0, 0.06]
+                    } else {
+                        [0.08, 0.12, 0.22, 0.07]
+                    },
+                ) {
+                    for t in 0..3 {
+                        let tl = screen.left + 10.0 + t as f32 * 48.0;
+                        if tl + 42.0 < screen.right - 12.0 {
+                            let tab_rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: tl,
+                                    top: screen.top + 9.0,
+                                    right: tl + 42.0,
+                                    bottom: screen.top + 21.0,
+                                },
+                                radiusX: 4.0,
+                                radiusY: 4.0,
+                            };
+                            rt.FillRoundedRectangle(&tab_rr, &b_tab);
+                        }
+                    }
+                }
+
+                // Glowing blue trigger zone bar matching `edge_bounds(1920)` proportionally
+                if edge_available(cfg) {
+                    let (zl_px, span_px) = cfg.edge_bounds(1920);
+                    let zl = screen.left + (zl_px as f32 / 1920.0) * screen_w;
+                    let zw = ((span_px as f32 / 1920.0) * screen_w).max(16.0);
+                    let zh = ((cfg.edge_height_px as f32) * 0.65).clamp(3.0, 12.0);
+                    if let Some(b_zone) =
+                        mk_brush(rt, [pal.accent[0], pal.accent[1], pal.accent[2], 0.34])
+                    {
+                        let z_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: zl + 1.0,
+                                top: screen.top + 1.0,
+                                right: (zl + zw - 1.0).min(screen.right - 1.0),
+                                bottom: screen.top + 1.0 + zh,
+                            },
+                            radiusX: 2.5,
+                            radiusY: 2.5,
+                        };
+                        rt.FillRoundedRectangle(&z_rr, &b_zone);
+                        rt.DrawRoundedRectangle(&z_rr, &b_accent, 1.0, stroke);
+                    }
+                }
+
+                // Live collapsed preview (64x32 scaled pill OR luminous blue edge indicator bar)
+                let anchor_x =
+                    screen.left + (cfg.anchor_percent.clamp(5, 95) as f32 / 100.0) * screen_w;
+                if cfg.show_icon {
+                    let pw = 28.0;
+                    let pl = (anchor_x - pw * 0.5).clamp(screen.left + 4.0, screen.right - pw - 4.0);
+                    let pill_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: pl,
+                            top: screen.top + 8.0,
+                            right: pl + pw,
+                            bottom: screen.top + 21.0,
+                        },
+                        radiusX: 6.5,
+                        radiusY: 6.5,
+                    };
+                    if let Some(b_pill) = mk_brush(rt, [0.05, 0.055, 0.07, 0.96]) {
+                        rt.FillRoundedRectangle(&pill_rr, &b_pill);
+                    }
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: pl + pw * 0.5,
+                                y: screen.top + 14.5,
+                            },
+                            radiusX: 2.4,
+                            radiusY: 2.4,
+                        },
+                        &b_accent,
+                    );
+                } else if cfg.show_edge_bar {
+                    let bw = if cfg.edge_width_px <= 0 {
+                        36.0
+                    } else {
+                        ((cfg.edge_width_px as f32 / 1920.0) * screen_w * 0.65).clamp(22.0, 48.0)
+                    };
+                    let bl = (anchor_x - bw * 0.5).clamp(screen.left + 4.0, screen.right - bw - 4.0);
+                    let bar_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: bl,
+                            top: screen.top + 2.0,
+                            right: bl + bw,
+                            bottom: screen.top + 5.5,
+                        },
+                        radiusX: 1.75,
+                        radiusY: 1.75,
+                    };
+                    rt.FillRoundedRectangle(&bar_rr, &b_accent);
+                }
+
+                // Subtle helper caption at bottom of mini desktop
+                draw_str(
+                    rt,
+                    &d2d.font_small,
+                    "点击屏幕可快速定位 · 支持桌面 1:1 拖拽宽高",
+                    D2D_RECT_F {
+                        left: screen.left + 8.0,
+                        top: screen.bottom - 20.0,
+                        right: screen.right - 6.0,
+                        bottom: screen.bottom - 3.0,
+                    },
+                    &b_ink3,
+                );
+
+                // Right: Live summary + Launch 1:1 Desktop Visual Overlay button
+                let btn = trigger_overlay_btn_rect(cx, cr);
+                let span_label = if !cfg.enabled {
+                    "边缘关闭".to_string()
+                } else if cfg.show_icon && cfg.icon_only {
+                    "仅图标".to_string()
+                } else if cfg.edge_width_px <= 0 {
+                    "全宽".to_string()
+                } else {
+                    format!("{}px", cfg.edge_width_px)
+                };
+                draw_str(
+                    rt,
+                    &d2d.font_bold,
+                    &format!("位置 {}% · {}", cfg.anchor_percent, span_label),
+                    D2D_RECT_F {
+                        left: btn.left,
+                        top: TRIGGER_PREVIEW_TOP + 10.0,
+                        right: btn.right,
+                        bottom: TRIGGER_PREVIEW_TOP + 30.0,
+                    },
+                    &b_ink1,
+                );
+                let sub_info = if !cfg.show_icon {
+                    format!(
+                        "高 {}px · {}",
+                        cfg.edge_height_px,
+                        if cfg.show_edge_bar { "蓝条提示开" } else { "完全无痕" }
+                    )
+                } else {
+                    format!("热区高度 {}px", cfg.edge_height_px)
+                };
+                draw_str(
+                    rt,
+                    &d2d.font_small,
+                    &sub_info,
+                    D2D_RECT_F {
+                        left: btn.left,
+                        top: TRIGGER_PREVIEW_TOP + 29.0,
+                        right: btn.right,
+                        bottom: TRIGGER_PREVIEW_TOP + 47.0,
+                    },
+                    &b_ink3,
+                );
+                let btn_rr = D2D1_ROUNDED_RECT {
+                    rect: btn,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                rt.FillRoundedRectangle(&btn_rr, &b_accent);
+                icons::draw_kubai_icon(
+                    rt,
+                    KubaiIcon::LayoutPanelTop,
+                    btn.left + 12.0,
+                    btn.top + 9.5,
+                    15.0,
+                    &b_white,
+                    stroke,
+                    false,
+                );
+                draw_str(
+                    rt,
+                    &d2d.font_seg_center,
+                    "桌面 1:1 拖拽调整",
+                    D2D_RECT_F {
+                        left: btn.left + 26.0,
+                        top: btn.top,
+                        right: btn.right - 4.0,
+                        bottom: btn.bottom,
+                    },
+                    &b_white,
+                );
+
+                // 5 Compact Trigger Controls below preview card
                 for (index, option) in TRIGGER_ROWS.iter().enumerate() {
-                    let y = 62.0 + index as f32 * 56.0;
+                    let y = TRIGGER_ROWS_START_Y + index as f32 * TRIGGER_ROW_H;
                     let enabled = option.enabled(cfg);
                     let left = cr - CHOICES_WIDTH;
                     let ink = if enabled { &b_ink1 } else { &b_ink3 };
-                    draw_str(rt, &d2d.font_bold, option.title,
-                        D2D_RECT_F { left: cx, top: y + 6.0, right: left - 6.0, bottom: y + 26.0 }, ink);
-                    let note = if enabled { option.note }
-                        else if cfg.enabled { "仅悬停图标时不生效" }
-                        else { "悬停模式下可用" };
-                    draw_str(rt, &d2d.font_small, note,
-                        D2D_RECT_F { left: cx, top: y + 28.0, right: left - 6.0, bottom: y + 48.0 }, &b_ink3);
+                    draw_str(
+                        rt,
+                        &d2d.font_bold,
+                        (option.title)(cfg),
+                        D2D_RECT_F { left: cx, top: y + 6.0, right: left - 6.0, bottom: y + 25.0 },
+                        ink,
+                    );
+                    let note = if enabled {
+                        (option.note)(cfg)
+                    } else if cfg.enabled {
+                        "仅悬停图标时不生效"
+                    } else {
+                        "悬停模式下可用"
+                    };
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        note,
+                        D2D_RECT_F { left: cx, top: y + 27.0, right: left - 6.0, bottom: y + 46.0 },
+                        &b_ink3,
+                    );
                     let width = option.cell_width(cfg);
                     let track = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left, top: y + 11.0, right: cr, bottom: y + 45.0 },
-                        radiusX: 8.0, radiusY: 8.0,
+                        rect: D2D_RECT_F { left, top: y + 10.0, right: cr, bottom: y + 44.0 },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
                     };
                     rt.FillRoundedRectangle(&track, &b_sel);
                     for (i, (label, value)) in option.options(cfg).iter().enumerate() {
                         let start = left + i as f32 * width;
-                        let rect = D2D_RECT_F { left: start + 2.0, top: y + 13.0,
-                            right: start + width - 2.0, bottom: y + 43.0 };
+                        let rect = D2D_RECT_F {
+                            left: start + 2.0,
+                            top: y + 12.0,
+                            right: start + width - 2.0,
+                            bottom: y + 42.0,
+                        };
                         let selected = enabled && *value == (option.value)(cfg);
                         if selected {
-                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
-                                rect, radiusX: 6.0, radiusY: 6.0,
-                            }, &b_accent);
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect, radiusX: 6.0, radiusY: 6.0 },
+                                &b_accent,
+                            );
                         }
-                        draw_str(rt, &d2d.font_seg_center, label, rect,
-                            if selected { &b_white } else if enabled { &b_ink2 } else { &b_ink3 });
+                        draw_str(
+                            rt,
+                            &d2d.font_seg_center,
+                            label,
+                            rect,
+                            if selected {
+                                &b_white
+                            } else if enabled {
+                                &b_ink2
+                            } else {
+                                &b_ink3
+                            },
+                        );
                     }
                 }
             }
@@ -2080,9 +2419,13 @@ mod tests {
         let mut cfg = TriggerConfig::default();
         let right = CLIENT_W_DIP as f32 - 28.0;
         for (idx, row) in TRIGGER_ROWS.iter().enumerate() {
-            let y = 62.0 + 56.0 * idx as f32 + 28.0;
-            assert_eq!(trigger_choice(&cfg, idx as isize, right, right - 1.0, y - 22.0), None);
-            for (i, (_, value)) in row.choices.iter().enumerate() {
+            let y = TRIGGER_ROWS_START_Y + TRIGGER_ROW_H * idx as f32 + 27.0;
+            assert_eq!(
+                trigger_choice(&cfg, idx as isize, right, right - 1.0, y - 22.0),
+                None
+            );
+            let opts = row.options(&cfg);
+            for (i, (_, value)) in opts.iter().enumerate() {
                 let x = right - CHOICES_WIDTH + row.cell_width(&cfg) * (i as f32 + 0.5);
                 let choice = trigger_choice(&cfg, idx as isize, right, x, y).unwrap();
                 assert_eq!(choice, *value);
@@ -2090,8 +2433,19 @@ mod tests {
                 assert_eq!((row.value)(&cfg), choice);
             }
             if idx == 0 {
+                // After iterating all 4 modes, last mode is ShortcutOnly (!show_icon && !enabled)
                 assert!(!cfg.enabled && !cfg.show_icon);
-                assert_eq!(trigger_choice(&cfg, 2, right, right - 20.0, 201.0), None);
+                // In hidden/shortcut-only mode, row 1 toggles show_edge_bar cleanly
+                let r1_y = TRIGGER_ROWS_START_Y + TRIGGER_ROW_H + 27.0;
+                let r1_x = right - CHOICES_WIDTH * 0.25;
+                let bar_off = trigger_choice(&cfg, 1, right, r1_x, r1_y).unwrap();
+                assert_eq!(bar_off, 0);
+                (TRIGGER_ROWS[1].apply)(&mut cfg, bar_off);
+                assert!(!cfg.show_edge_bar);
+                // Dwell row (row 2) is disabled when !enabled
+                let r2_y = TRIGGER_ROWS_START_Y + TRIGGER_ROW_H * 2.0 + 27.0;
+                assert_eq!(trigger_choice(&cfg, 2, right, right - 20.0, r2_y), None);
+                // Switch back to ShowHover for remaining row checks
                 (row.apply)(&mut cfg, 1);
             }
         }

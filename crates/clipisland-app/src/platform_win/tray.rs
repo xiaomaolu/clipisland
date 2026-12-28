@@ -25,6 +25,7 @@ pub const MENU_ID_CLEAR: usize = 1007;
 pub const MENU_ID_QUIT: usize = 1008;
 pub const MENU_ID_CHECK_UPDATE: usize = 1009;
 pub const MENU_ID_DESKTOP_WIDGETS: usize = 1010;
+pub const MENU_ID_TRIGGER_OVERLAY: usize = 1011;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -62,6 +63,7 @@ impl TrayIcon {
                 MENU_ID_PAUSE,
                 if paused { "恢复剪贴板记录" } else { "暂停剪贴板记录" },
             );
+            append_item(menu, MENU_ID_TRIGGER_OVERLAY, "调整顶部触发区...");
             append_item(menu, MENU_ID_SETTINGS, "设置与性能诊断...");
             append_item(menu, MENU_ID_DESKTOP_WIDGETS, "桌面页签设置...");
             append_item(menu, MENU_ID_CHECK_UPDATE, &format!("检查更新 (v{CURRENT_VERSION})..."));

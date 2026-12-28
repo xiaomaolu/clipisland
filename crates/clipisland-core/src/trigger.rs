@@ -93,6 +93,20 @@ impl EdgeTriggerStateMachine {
             || (self.config.disable_in_rdp && self.rdp_active)
     }
 
+    /// Returns `0.0..=1.0` dwell progress while hovering in the top hot-zone before expansion.
+    pub fn dwell_progress(&self, now_ms: u64) -> f32 {
+        if self.visibility != IslandVisibility::Pill || self.is_edge_muted() {
+            return 0.0;
+        }
+        let Some(entered) = self.entered_hotzone_at_ms else {
+            return 0.0;
+        };
+        if self.config.dwell_ms == 0 {
+            return 1.0;
+        }
+        (now_ms.saturating_sub(entered) as f32 / self.config.dwell_ms as f32).clamp(0.0, 1.0)
+    }
+
     /// Processes a cursor move relative to the active monitor's top edge (`rel_y >= 0`).
     pub fn on_cursor_move(
         &mut self,
@@ -274,5 +288,32 @@ mod tests {
         sm.set_visibility(IslandVisibility::Pill);
         sm.update_config(cfg);
         assert_eq!(sm.on_cursor_move(320, 0, 640, false, 15), TriggerAction::Expand { monitor_x: 320 });
+    }
+
+    #[test]
+    fn show_edge_bar_defaults_true_and_dwell_progress_advances() {
+        let cfg: TriggerConfig = serde_json::from_str(r#"{"show_icon":false,"dwell_ms":200}"#).unwrap();
+        assert!(cfg.show_edge_bar);
+        assert!(cfg.has_visible_collapsed_surface());
+        assert_eq!(cfg.edge_bounds(1920), (0, 1920));
+
+        let custom = TriggerConfig {
+            show_icon: false,
+            show_edge_bar: true,
+            anchor_percent: 25,
+            edge_width_px: 200,
+            dwell_ms: 200,
+            flick_enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(custom.edge_bounds(1000), (150, 200));
+
+        let mut sm = EdgeTriggerStateMachine::new(custom);
+        assert_eq!(sm.dwell_progress(100), 0.0);
+        assert_eq!(sm.on_cursor_move(250, 2, 1000, false, 100), TriggerAction::ShowMicroCue);
+        assert!((sm.dwell_progress(150) - 0.25).abs() < 0.01);
+        assert!((sm.dwell_progress(200) - 0.50).abs() < 0.01);
+        assert_eq!(sm.on_cursor_move(250, 80, 1000, false, 220), TriggerAction::HideMicroCue);
+        assert_eq!(sm.dwell_progress(220), 0.0);
     }
 }
