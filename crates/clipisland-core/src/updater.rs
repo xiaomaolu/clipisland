@@ -1,5 +1,6 @@
 use flate2::read::DeflateDecoder;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::io::Read;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ pub struct ReleaseInfo {
     pub download_url: String,
     pub asset_size: u64,
     pub is_zip: bool,
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -91,28 +93,116 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     compare_versions(candidate, current) == Ordering::Greater
 }
 
+pub const MANIFEST_URL: &str =
+    "https://github.com/xiaomaolu/clipisland/releases/latest/download/latest.json";
+pub const LATEST_PAGE: &str = "https://github.com/xiaomaolu/clipisland/releases/latest";
+
+fn stable_version(tag: &str) -> Result<&str, String> {
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    if version.split('.').count() != 3
+        || !version
+            .split('.')
+            .all(|n| n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok())
+    {
+        return Err("无效的正式版本号".into());
+    }
+    Ok(version)
+}
+
+/// Never interpret a sign-in redirect, an arbitrary Location or HTML as an update.
+fn from_location(
+    location: &str,
+    current: &str,
+    probe: &mut impl FnMut(&str) -> Result<u64, String>,
+) -> Result<ReleaseInfo, String> {
+    let prefix = format!("{RELEASES_PAGE_URL}/tag/");
+    let relative = format!("/{GITHUB_REPO}/releases/tag/");
+    let tag = location
+        .strip_prefix(&prefix)
+        .or_else(|| location.strip_prefix(&relative))
+        .ok_or("发布页未指向本仓库的版本")?;
+    let version = stable_version(tag)?;
+    for suffix in [".exe", "-portable.zip"] {
+        let asset_name = format!("ClipIsland-{version}-win-x64{suffix}");
+        let download_url = format!("{RELEASES_PAGE_URL}/download/{tag}/{asset_name}");
+        let asset_size = if is_newer_version(current, version) {
+            let Ok(size) = probe(&download_url) else {
+                continue;
+            };
+            size
+        } else {
+            0
+        };
+        return Ok(ReleaseInfo {
+            version: version.into(),
+            tag_name: tag.into(),
+            html_url: format!("{prefix}{tag}"),
+            asset_name,
+            download_url,
+            asset_size,
+            is_zip: suffix.ends_with("zip"),
+            release_notes: "详情见 GitHub 发布页".into(),
+            sha256: None,
+        });
+    }
+    Err("发布页暂无可用的 Windows 更新包".into())
+}
+
+/// The first two sources do not consume the REST API quota. Stop on the first valid
+/// result, including when the installed version is already current.
+pub fn discover_release(
+    current: &str,
+    mut fetch: impl FnMut(&str) -> Result<String, String>,
+    mut probe: impl FnMut(&str) -> Result<u64, String>,
+) -> Result<ReleaseInfo, String> {
+    if let Ok(info) = fetch(MANIFEST_URL).and_then(|body| parse_github_release(&body)) {
+        if info.sha256.is_some() && info.asset_size > 0 {
+            return Ok(info);
+        }
+    }
+    if let Ok(info) = fetch(LATEST_PAGE).and_then(|url| from_location(&url, current, &mut probe)) {
+        return Ok(info);
+    }
+    fetch(LATEST_RELEASE_API).and_then(|body| parse_github_release(&body))
+}
+
+impl ReleaseInfo {
+    pub fn verify_download(&self, data: &[u8]) -> Result<(), String> {
+        if self.asset_size != 0 && data.len() as u64 != self.asset_size {
+            return Err("更新包大小不符，已停止更新".into());
+        }
+        if let Some(expected) = &self.sha256 {
+            if !hex::encode(Sha256::digest(data)).eq_ignore_ascii_case(expected) {
+                return Err("更新包 SHA-256 校验失败，已停止更新".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parses GitHub `/releases/latest` JSON and selects the best Windows x64 update asset
 /// (direct `clipisland.exe` if present, otherwise `ClipIsland-*-win-x64-portable.zip`).
 pub fn parse_github_release(json_body: &str) -> Result<ReleaseInfo, String> {
-    let root: Value = serde_json::from_str(json_body).map_err(|e| format!("解析发布信息失败: {e}"))?;
+    let root: Value =
+        serde_json::from_str(json_body).map_err(|e| format!("解析发布信息失败: {e}"))?;
     let tag_name = root
         .get("tag_name")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "发布信息缺少 tag_name".to_string())?
         .to_string();
-    let version = tag_name.trim_start_matches(['v', 'V']).to_string();
-    if parse_version_tuple(&version).is_none() {
-        return Err(format!("无效的版本号: {tag_name}"));
-    }
+    let version = stable_version(&tag_name)?.to_string();
+    let html_url = format!("{RELEASES_PAGE_URL}/tag/{tag_name}");
 
-    let html_url = root
-        .get("html_url")
+    let raw_notes = root
+        .get("body")
         .and_then(|v| v.as_str())
-        .unwrap_or(RELEASES_PAGE_URL)
-        .to_string();
-
-    let raw_notes = root.get("body").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let release_notes = summarize_release_notes(raw_notes);
+        .unwrap_or("")
+        .trim();
+    let release_notes = if raw_notes.is_empty() {
+        "详情见 GitHub 发布页".to_owned()
+    } else {
+        summarize_release_notes(raw_notes)
+    };
 
     let assets = root
         .get("assets")
@@ -129,16 +219,14 @@ pub fn parse_github_release(json_body: &str) -> Result<ReleaseInfo, String> {
         let Some(url) = a.get("browser_download_url").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !(url.starts_with("https://github.com/")
-            || url.starts_with("https://objects.githubusercontent.com/")
-            || url.starts_with("https://release-assets.githubusercontent.com/"))
+        if name.contains(['/', '\\', '?', '#', '%'])
+            || url != format!("{RELEASES_PAGE_URL}/download/{tag_name}/{name}")
         {
             continue;
         }
         let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
         let lower = name.to_ascii_lowercase();
-        if lower == "clipisland.exe"
-            || (lower.starts_with("clipisland") && lower.ends_with(".exe"))
+        if lower == "clipisland.exe" || (lower.starts_with("clipisland") && lower.ends_with(".exe"))
         {
             exe_asset = Some((name, url, size));
         } else if lower.ends_with("-win-x64-portable.zip")
@@ -156,7 +244,21 @@ pub fn parse_github_release(json_body: &str) -> Result<ReleaseInfo, String> {
         return Err(format!("版本 {tag_name} 中未找到 Windows x64 更新包"));
     };
 
+    let sha256 = assets
+        .iter()
+        .find(|a| a["browser_download_url"].as_str() == Some(&download_url))
+        .and_then(|a| a["digest"].as_str())
+        .map(|digest| {
+            digest
+                .strip_prefix("sha256:")
+                .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned)
+                .ok_or("更新包校验值无效")
+        })
+        .transpose()?;
+
     Ok(ReleaseInfo {
+        sha256,
         tag_name,
         version,
         release_notes,
@@ -176,7 +278,11 @@ fn summarize_release_notes(body: &str) -> String {
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with("<!--"))
-        .map(|l| l.trim_start_matches(['#', '*', '-', ' ']).trim().to_string())
+        .map(|l| {
+            l.trim_start_matches(['#', '*', '-', ' '])
+                .trim()
+                .to_string()
+        })
         .filter(|l| !l.is_empty())
         .take(3)
         .collect();
@@ -218,7 +324,10 @@ pub fn extract_exe_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let cd_size = read_u32_le(zip_bytes, eocd + 12)? as usize;
     let cd_offset = read_u32_le(zip_bytes, eocd + 16)? as usize;
 
-    if cd_offset.checked_add(cd_size).is_none_or(|end| end > zip_bytes.len()) {
+    if cd_offset
+        .checked_add(cd_size)
+        .is_none_or(|end| end > zip_bytes.len())
+    {
         return Err("更新压缩包目录越界".to_string());
     }
 
@@ -314,6 +423,147 @@ mod tests {
     use flate2::write::DeflateEncoder;
     use flate2::Compression;
     use std::io::Write;
+
+    #[test]
+    #[ignore = "Requires the workflow's packaged EXE, ZIP and latest.json"]
+    fn verify_packaged_release() {
+        let dir = PathBuf::from(std::env::var_os("CLIPISLAND_DIST").unwrap());
+        let manifest = std::fs::read_to_string(dir.join("latest.json")).unwrap();
+        let exe = discover_release(
+            "0.5.1",
+            |url| {
+                assert_eq!(url, MANIFEST_URL);
+                Ok(manifest.clone())
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(!exe.is_zip);
+        assert_eq!(exe.version, CURRENT_VERSION);
+        let bytes = std::fs::read(dir.join(&exe.asset_name)).unwrap();
+        exe.verify_download(&bytes).unwrap();
+        validate_pe_binary(&bytes).unwrap();
+
+        let mut root: Value = serde_json::from_str(&manifest).unwrap();
+        root["assets"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|a| a["name"].as_str().unwrap().ends_with(".zip"));
+        let zip = parse_github_release(&root.to_string()).unwrap();
+        assert!(zip.is_zip && zip.sha256.is_some());
+        let archive = std::fs::read(dir.join(zip.asset_name.clone())).unwrap();
+        zip.verify_download(&archive).unwrap();
+        assert!(extract_exe_from_zip(&archive).unwrap() == bytes);
+    }
+
+    fn fixture() -> String {
+        serde_json::json!({
+            "tag_name": "v0.5.3",
+            "assets": [{
+                "name": "ClipIsland-0.5.3-win-x64.exe",
+                "browser_download_url": "https://github.com/xiaomaolu/clipisland/releases/download/v0.5.3/ClipIsland-0.5.3-win-x64.exe",
+                "digest": format!("sha256:{}", hex::encode(Sha256::digest(b"test"))),
+                "size": 4
+            }]
+        }).to_string()
+    }
+
+    #[test]
+    fn valid_manifest_short_circuits_and_checks_the_package() {
+        let info = discover_release(
+            "0.5.1",
+            |url| {
+                assert_eq!(url, MANIFEST_URL);
+                Ok(fixture())
+            },
+            |_| panic!("unexpected HEAD"),
+        )
+        .unwrap();
+        assert!(info.verify_download(b"test").is_ok());
+        assert!(info.verify_download(b"fake").is_err());
+        assert!(info.verify_download(b"tes").is_err());
+    }
+
+    #[test]
+    fn old_release_without_manifest_can_update_without_api() {
+        let mut calls = vec![];
+        let info = discover_release(
+            "0.4.0",
+            |url| {
+                calls.push(url.to_owned());
+                match url {
+                    MANIFEST_URL => Err("404".into()),
+                    LATEST_PAGE => Ok("/xiaomaolu/clipisland/releases/tag/v0.5.0".into()),
+                    _ => panic!("API should not be used"),
+                }
+            },
+            |url| {
+                if url.ends_with("-portable.zip") {
+                    Ok(123)
+                } else {
+                    Err("404".into())
+                }
+            },
+        )
+        .unwrap();
+        assert!(info.is_zip);
+        assert_eq!(info.asset_size, 123);
+        assert_eq!(calls, [MANIFEST_URL, LATEST_PAGE]);
+    }
+
+    #[test]
+    fn malformed_manifest_and_untrusted_or_unavailable_redirect_use_api_last() {
+        for location in [
+            "https://example.com/releases/tag/v0.5.1",
+            "/xiaomaolu/clipisland/releases/tag/v0.5.1/extra",
+            "https://github.com/xiaomaolu/clipisland/releases/tag/v0.5.1",
+        ] {
+            let mut calls = vec![];
+            let info = discover_release(
+                "0.5.0",
+                |url| {
+                    calls.push(url.to_owned());
+                    Ok(match url {
+                        MANIFEST_URL => "<html>".into(),
+                        LATEST_PAGE => location.into(),
+                        LATEST_RELEASE_API => fixture(),
+                        _ => unreachable!(),
+                    })
+                },
+                |url| {
+                    assert!(url.starts_with(
+                        "https://github.com/xiaomaolu/clipisland/releases/download/v0.5.1/"
+                    ));
+                    Err("404".into())
+                },
+            )
+            .unwrap();
+            assert_eq!(calls, [MANIFEST_URL, LATEST_PAGE, LATEST_RELEASE_API]);
+            assert_eq!(info.version, "0.5.3");
+        }
+        assert!(parse_github_release(&fixture().replace("xiaomaolu", "someone")).is_err());
+    }
+
+    #[test]
+    fn up_to_date_redirect_skips_probes_and_api() {
+        let info = discover_release(
+            "0.5.2",
+            |url| match url {
+                MANIFEST_URL => Err("timeout".into()),
+                LATEST_PAGE => Ok(format!("{RELEASES_PAGE_URL}/tag/v0.5.2")),
+                _ => unreachable!(),
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(!is_newer_version("0.5.2", &info.version));
+    }
+
+    #[test]
+    fn all_sources_failed_returns_final_diagnostic() {
+        let result = discover_release("0.5.1", |url| Err(format!("{url} 403")), |_| unreachable!());
+        assert_eq!(result.unwrap_err(), format!("{LATEST_RELEASE_API} 403"));
+    }
 
     #[test]
     fn compares_semver_versions_correctly() {
