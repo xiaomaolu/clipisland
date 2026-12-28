@@ -52,6 +52,10 @@ impl Default for HistoryConfig {
 pub struct TriggerConfig {
     /// Independent of edge activation. With both disabled only explicit commands open the island.
     pub show_icon: bool,
+    /// When `show_icon` is false, keep a sleek translucent electric-blue top-edge bar
+    /// (click-through, with hover/dwell animation) so the user always knows where ClipIsland sits.
+    #[serde(default = "default_true")]
+    pub show_edge_bar: bool,
     pub icon_only: bool,
     pub anchor_percent: i32,
     /// Width in screen pixels. Zero preserves the original full-width edge.
@@ -70,16 +74,34 @@ pub struct TriggerConfig {
 impl TriggerConfig {
     /// All coordinates are relative to this monitor, including on secondary displays.
     pub fn anchor(&self, width: i32) -> i32 {
-        width * self.anchor_percent / 100
+        width * self.anchor_percent.clamp(0, 100) / 100
+    }
+
+    /// Returns `(left_px, span_px)` of the top-edge trigger zone in monitor-local screen pixels.
+    pub fn edge_bounds(&self, width: i32) -> (i32, i32) {
+        let w = width.max(1);
+        let span = if self.edge_width_px <= 0 {
+            w
+        } else {
+            self.edge_width_px.clamp(40, w)
+        };
+        let left = (self.anchor(w) - span / 2).clamp(0, w - span);
+        (left, span)
     }
 
     pub fn edge_contains(&self, x: i32, y: i32, width: i32) -> bool {
         if self.show_icon && self.icon_only {
             return false;
         }
-        let span = if self.edge_width_px == 0 { width } else { self.edge_width_px.min(width) };
-        let left = (self.anchor(width) - span / 2).clamp(0, width - span);
-        (left..left + span).contains(&x) && (0..self.edge_height_px).contains(&y)
+        let (left, span) = self.edge_bounds(width);
+        let h = self.edge_height_px.clamp(1, 32);
+        (left..left + span).contains(&x) && (0..h).contains(&y)
+    }
+
+    /// True when the collapsed window has a visible presence (either the Dynamic Island pill
+    /// or the hidden-mode blue top-edge indicator bar).
+    pub fn has_visible_collapsed_surface(&self) -> bool {
+        self.show_icon || self.show_edge_bar
     }
 }
 
@@ -88,6 +110,7 @@ impl Default for TriggerConfig {
         Self {
             enabled: true,
             show_icon: true,
+            show_edge_bar: true,
             icon_only: false,
             anchor_percent: 50,
             edge_width_px: 0,

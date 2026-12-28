@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod embedded_fonts;
 mod kubai_icons;
 mod ui_model;
 

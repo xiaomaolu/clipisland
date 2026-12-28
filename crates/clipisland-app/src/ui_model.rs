@@ -169,6 +169,7 @@ pub struct IslandAnimState {
     pub preview_target: f32,
     pub cue_t: f32,
     pub cue_target: f32,
+    pub dwell_progress: f32,
     pub sel_y: f32,
     pub sel_y_initialized: bool,
 }
@@ -186,6 +187,7 @@ impl Default for IslandAnimState {
             preview_target: 0.0,
             cue_t: 0.0,
             cue_target: 0.0,
+            dwell_progress: 0.0,
             sel_y: 0.0,
             sel_y_initialized: false,
         }
@@ -201,6 +203,9 @@ impl IslandAnimState {
             self.pill_hover_t = self.pill_hover_target;
             self.preview_t = self.preview_target;
             self.cue_t = self.cue_target;
+            if self.cue_target <= 0.001 {
+                self.dwell_progress = 0.0;
+            }
             if let Some(y) = sel_target_y {
                 self.sel_y = y;
                 self.sel_y_initialized = true;
@@ -238,8 +243,16 @@ impl IslandAnimState {
         };
         active |= move_towards(&mut self.preview_t, self.preview_target, prev_speed * dt);
 
-        // Top hot-zone micro-cue
-        active |= move_towards(&mut self.cue_t, self.cue_target, (1.0 / 0.14) * dt);
+        // Top hot-zone micro-cue (snappy elastic bloom on enter, gentle settle on leave)
+        let cue_speed = if self.cue_target > self.cue_t {
+            1.0 / 0.13
+        } else {
+            1.0 / 0.18
+        };
+        active |= move_towards(&mut self.cue_t, self.cue_target, cue_speed * dt);
+        if self.cue_target <= 0.001 && self.dwell_progress > 0.001 {
+            active |= move_towards(&mut self.dwell_progress, 0.0, (1.0 / 0.15) * dt);
+        }
 
         // Selection highlight glide
         if let Some(target_y) = sel_target_y {
@@ -271,6 +284,7 @@ impl IslandAnimState {
             || (self.pill_hover_t - self.pill_hover_target).abs() > 0.001
             || (self.preview_t - self.preview_target).abs() > 0.001
             || (self.cue_t - self.cue_target).abs() > 0.001
+            || (self.cue_target <= 0.001 && self.dwell_progress > 0.001)
             || sel_moving
     }
 
@@ -285,6 +299,10 @@ impl IslandAnimState {
 
     pub fn eased_pill_hover(&self) -> f32 {
         ease_out_cubic(self.pill_hover_t)
+    }
+
+    pub fn eased_cue(&self) -> f32 {
+        ease_out_cubic(self.cue_t)
     }
 
     pub fn eased_preview(&self) -> f32 {

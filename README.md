@@ -112,7 +112,10 @@ cargo build --release -p clipisland-app
 - **`ClipIsland-<version>-win-x64.exe`**：单文件独立可执行程序，下载即可直接运行，也供应用内热更新直接高速下载。
 - **`ClipIsland-<version>-win-x64-portable.zip`**：便携版压缩包，内含 `clipisland.exe`、`Launch-Portable.bat` 与说明文档。
 
-## 图标系统与致谢
+## 图标、字体与致谢
 
-- 本项目灵动岛主界面与设置侧边栏的矢量图标体系取自开源图标库 **[Kubai Icons](https://icons.kubai.design/)**（[kubai087/kubai-icons](https://github.com/kubai087/kubai-icons)，Line 风格，MIT License），并在原生 Direct2D `ID2D1PathGeometry` 引擎中直接矢量渲染。
-- 根据 Kubai Icons 第三方声明，部分 Line 图标路径包含或衍生自 [Lucide](https://lucide.dev)（ISC License）及 [Feather](https://feathericons.com)（MIT License）。
+- **图标系统**：灵动岛主界面与设置侧边栏的矢量图标体系取自开源图标库 **[Kubai Icons](https://icons.kubai.design/)**（[kubai087/kubai-icons](https://github.com/kubai087/kubai-icons)，Line 风格，MIT License），并在原生 Direct2D `ID2D1PathGeometry` 引擎中直接矢量渲染。部分 Line 图标路径包含或衍生自 [Lucide](https://lucide.dev)（ISC License）及 [Feather](https://feathericons.com)（MIT License）。
+- **内嵌字体（零安装内存加载）**：通过 Windows DirectWrite `IDWriteFactory5` 内存加载三款 SIL Open Font License 1.1 开源可变字体，并针对深色透明玻璃与浅色界面分别调优 DirectWrite 灰度抗锯齿与对比度：
+  - **[Inter](https://rsms.me/inter/)**（SIL OFL 1.1）：拉丁字母、数字与界面符号
+  - **[Noto Sans SC](https://fonts.google.com/noto/specimen/Noto+Sans+SC)**（SIL OFL 1.1，含完整 20,992 常用/繁简汉字及 `400–700` 连续可变字重）：中文界面与内容渲染
+  - **[JetBrains Mono](https://www.jetbrains.com/lp/mono/)**（SIL OFL 1.1）：代码、JSON、色值与文件路径等宽渲染

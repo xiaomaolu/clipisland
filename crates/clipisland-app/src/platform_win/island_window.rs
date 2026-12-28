@@ -27,17 +27,23 @@ use crate::platform_win::ocr::{OcrWorker, WM_OCR_READY};
 use crate::platform_win::paste::send_direct_paste;
 use crate::platform_win::settings_window::{
     close_settings_window, open_desktop_widgets_settings, open_settings_window,
-    refresh_settings_config, resolve_dark, restore_settings, take_updated_config,
-    update_hotkey_status, update_updater_state, WM_SETTINGS_ACTION_APPLY_UPDATE,
-    WM_SETTINGS_ACTION_CHECK_UPDATE, WM_SETTINGS_ACTION_CLEAR_THUMBS,
-    WM_SETTINGS_ACTION_EXPORT_CSV, WM_SETTINGS_ACTION_OPEN_RELEASES,
+    refresh_settings_config, resolve_dark, restore_settings, sync_settings_trigger_config,
+    take_updated_config, update_hotkey_status, update_updater_state,
+    WM_SETTINGS_ACTION_APPLY_UPDATE, WM_SETTINGS_ACTION_CHECK_UPDATE,
+    WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
+    WM_SETTINGS_ACTION_OPEN_RELEASES, WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY,
     WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_APPLIED,
 };
 use crate::platform_win::tray::{
     TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_DESKTOP_WIDGETS, MENU_ID_EXPORT_CSV,
     MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON, MENU_ID_OPEN, MENU_ID_PAUSE, MENU_ID_QUIT,
-    MENU_ID_SETTINGS, WM_TRAY_ICON,
+    MENU_ID_SETTINGS, MENU_ID_TRIGGER_OVERLAY, WM_TRAY_ICON,
 };
+use crate::platform_win::trigger_overlay::{
+    close_trigger_overlay, open_trigger_overlay, sync_trigger_overlay,
+    take_overlay_trigger_config, WM_TRIGGER_OVERLAY_CHANGED, WM_TRIGGER_OVERLAY_CLOSED,
+};
+use crate::platform_win::typography::TypographyContext;
 use crate::platform_win::updater::{
     apply_staged_update, UpdateEvent, UpdateWorker, WM_UPDATE_EVENT,
 };
@@ -71,9 +77,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -94,12 +99,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND,
-    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, IDC_ARROW, MSG, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_TRIGGER_TICK: usize = 1;
@@ -172,6 +178,7 @@ impl PaletteBrushes {
 struct D2dResources {
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
+    typo: TypographyContext,
     surface: LayeredD2dSurface,
     brushes: Option<PaletteBrushes>,
     round_stroke: Option<ID2D1StrokeStyle>,
@@ -224,6 +231,9 @@ struct AppRuntime {
     anim_timer_running: bool,
     trigger_timer_running: bool,
     caret_timer_running: bool,
+    window_visible: bool,
+    click_through_active: bool,
+    trigger_overlay_open: bool,
     drag_candidate: Option<(f32, f32, usize)>,
 }
 
@@ -333,15 +343,16 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             anim_timer_running: false,
             trigger_timer_running: false,
             caret_timer_running: false,
+            window_visible: false,
+            click_through_active: false,
+            trigger_overlay_open: false,
             drag_candidate: None,
         };
         render_and_present(&mut runtime);
+        sync_window_visibility_and_passthrough(&mut runtime);
 
         APP.with(|slot| *slot.borrow_mut() = Some(runtime));
 
-        if config.trigger.show_icon {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
         desktop_widgets::init(hwnd, &config);
         // Event-driven trigger timer: zero idle wakeups while resting in Pill mode!
         let _ = SetTimer(hwnd, TIMER_FS_CHECK, 1500, None);
@@ -356,6 +367,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             DispatchMessageW(&msg);
         }
 
+        close_trigger_overlay();
         close_settings_window();
         desktop_widgets::shutdown();
         APP.with(|slot| {
@@ -402,103 +414,49 @@ fn init_d2d() -> windows::core::Result<D2dResources> {
     unsafe {
         let d2d_factory: ID2D1Factory =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let typo = TypographyContext::shared()?;
+        let dwrite_factory = typo.dwrite.clone();
 
         let surface = LayeredD2dSurface::new(&d2d_factory, 320, 80)?;
         let round_stroke = create_round_stroke_style(&d2d_factory);
 
-        let font_body = dwrite_factory.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.0,
-            w!("zh-CN"),
-        )?;
+        let font_body = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
         let _ = font_body.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         let _ = font_body.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         attach_ellipsis(&dwrite_factory, &font_body);
 
-        let font_card_wrap = dwrite_factory.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            12.5,
-            w!("zh-CN"),
-        )?;
+        let font_card_wrap = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 12.5)?;
         let _ = font_card_wrap.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         let _ = font_card_wrap.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         let _ = font_card_wrap.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         attach_ellipsis(&dwrite_factory, &font_card_wrap);
 
-        let font_medium = dwrite_factory.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.0,
-            w!("zh-CN"),
-        )?;
+        let font_medium = typo.create_ui_format(DWRITE_FONT_WEIGHT_MEDIUM, 13.0)?;
         let _ = font_medium.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         attach_ellipsis(&dwrite_factory, &font_medium);
 
-        let font_bold = dwrite_factory.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.5,
-            w!("zh-CN"),
-        )?;
+        let font_bold = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5)?;
         let _ = font_bold.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         attach_ellipsis(&dwrite_factory, &font_bold);
 
-        let font_small = dwrite_factory.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            12.0,
-            w!("zh-CN"),
-        )?;
+        let font_small = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 12.0)?;
         let _ = font_small.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         attach_ellipsis(&dwrite_factory, &font_small);
 
-        let font_small_center = dwrite_factory.CreateTextFormat(
-            w!("Segoe UI Variable"),
-            None,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            12.0,
-            w!("zh-CN"),
-        )?;
+        let font_small_center = typo.create_ui_format(DWRITE_FONT_WEIGHT_MEDIUM, 12.0)?;
         let _ = font_small_center.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = font_small_center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = font_small_center.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         attach_ellipsis(&dwrite_factory, &font_small_center);
 
-        let font_mono = dwrite_factory.CreateTextFormat(
-            w!("Cascadia Mono"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            12.5,
-            w!("zh-CN"),
-        )?;
+        let font_mono = typo.create_mono_format(12.5)?;
         let _ = font_mono.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
 
         Ok(D2dResources {
             d2d_factory,
             dwrite_factory,
+            typo,
             surface,
             brushes: None,
             round_stroke,
@@ -551,15 +509,87 @@ fn set_caret_timer_active(rt: &mut AppRuntime, active: bool) {
     rt.caret_timer_running = want;
 }
 
-fn finish_hidden_collapse_if_ready(rt: &AppRuntime) {
-    if rt.ui.visibility == IslandVisibility::Pill
-        && !rt.engine.config().trigger.show_icon
-        && rt.ui.anim.expand_t <= 0.005
-    {
-        unsafe {
-            let _ = ShowWindow(rt.hwnd, SW_HIDE);
-        }
+fn should_show_collapsed_surface(rt: &AppRuntime) -> bool {
+    if rt.trigger_overlay_open {
+        return false;
     }
+    let trig = &rt.engine.config().trigger;
+    if trig.show_icon {
+        true
+    } else if trig.show_edge_bar {
+        let fs = rt.engine.runtime_state().fullscreen_detected;
+        !(trig.disable_in_fullscreen && fs)
+    } else {
+        false
+    }
+}
+
+fn sync_window_visibility_and_passthrough(rt: &mut AppRuntime) {
+    let collapsed_settled =
+        rt.ui.visibility == IslandVisibility::Pill && rt.ui.anim.expand_t <= 0.005;
+    let click_through = collapsed_settled
+        && !rt.engine.config().trigger.show_icon
+        && rt.engine.config().trigger.show_edge_bar;
+    if click_through != rt.click_through_active {
+        unsafe {
+            let ex = GetWindowLongPtrW(rt.hwnd, GWL_EXSTYLE);
+            let next = if click_through {
+                ex | (WS_EX_TRANSPARENT.0 as isize)
+            } else {
+                ex & !(WS_EX_TRANSPARENT.0 as isize)
+            };
+            SetWindowLongPtrW(rt.hwnd, GWL_EXSTYLE, next);
+        }
+        rt.click_through_active = click_through;
+    }
+
+    let want_visible = if rt.trigger_overlay_open {
+        false
+    } else if rt.ui.visibility == IslandVisibility::Expanded || rt.ui.anim.expand_t > 0.005 {
+        true
+    } else {
+        should_show_collapsed_surface(rt)
+    };
+    if want_visible != rt.window_visible {
+        unsafe {
+            let _ = ShowWindow(
+                rt.hwnd,
+                if want_visible {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+        rt.window_visible = want_visible;
+    }
+}
+
+fn open_trigger_overlay_from_runtime(rt: &mut AppRuntime) {
+    let mut pt = POINT::default();
+    let monitor = unsafe {
+        if GetCursorPos(&mut pt).is_ok() {
+            monitor_for_point(pt).0
+        } else {
+            rt.active_monitor
+        }
+    };
+    rt.active_monitor = monitor;
+    if rt.ui.visibility == IslandVisibility::Expanded {
+        collapse_to_pill(rt);
+    }
+    rt.trigger_overlay_open = true;
+    sync_window_visibility_and_passthrough(rt);
+    open_trigger_overlay(
+        rt.hwnd,
+        monitor,
+        rt.engine.config().trigger.clone(),
+        rt.ui.dark_mode,
+    );
+}
+
+fn finish_hidden_collapse_if_ready(rt: &mut AppRuntime) {
+    sync_window_visibility_and_passthrough(rt);
 }
 
 fn ensure_anim_timer(rt: &mut AppRuntime) {
@@ -848,15 +878,20 @@ fn build_drag_payload(rt: &AppRuntime, item: &ClipboardItem) -> Option<DragPaylo
 }
 
 /// Briefly expands the compact 64x32 icon pill into a 156x32 macOS Live-Activity toast
-/// for 1.4s, then smoothly retracts back into the pure icon capsule.
+/// for 1.4s (or pulses the hidden-mode blue edge bar for 0.85s), then smoothly retracts.
 fn trigger_pill_toast(rt: &mut AppRuntime, message: &str) {
-    if !rt.engine.config().trigger.show_icon && rt.ui.visibility == IslandVisibility::Pill {
+    if rt.ui.visibility == IslandVisibility::Pill && !should_show_collapsed_surface(rt) {
         return;
     }
     rt.ui.toast_message = Some(message.to_string());
     rt.ui.anim.toast_target = 1.0;
+    let duration_ms = if rt.engine.config().trigger.show_icon {
+        1400
+    } else {
+        850
+    };
     unsafe {
-        let _ = SetTimer(rt.hwnd, TIMER_TOAST_HIDE, 1400, None);
+        let _ = SetTimer(rt.hwnd, TIMER_TOAST_HIDE, duration_ms, None);
     }
     ensure_anim_timer(rt);
     render_and_present(rt);
@@ -983,17 +1018,14 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
     rt.ui.anim.toast_target = 0.0;
     rt.ui.anim.pill_hover_target = 0.0;
     rt.ui.anim.cue_target = 0.0;
+    rt.ui.anim.dwell_progress = 0.0;
     rt.ui.toast_message = None;
     rt.trigger.set_visibility(IslandVisibility::Expanded);
     restart_results(rt);
     set_caret_timer_active(rt, true);
     ensure_anim_timer(rt);
     render_and_present(rt);
-    if !rt.engine.config().trigger.show_icon {
-        unsafe {
-            let _ = ShowWindow(rt.hwnd, SW_SHOWNOACTIVATE);
-        }
-    }
+    sync_window_visibility_and_passthrough(rt);
     if acquire_focus {
         unsafe {
             let _ = SetForegroundWindow(rt.hwnd);
@@ -1013,12 +1045,10 @@ fn collapse_to_pill(rt: &mut AppRuntime) {
     rt.ui.search_query.clear();
     rt.ui.preview_text = None;
     let instant = rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
-    if !rt.engine.config().trigger.show_icon && instant {
-        unsafe {
-            let _ = ShowWindow(rt.hwnd, SW_HIDE);
-        }
+    if instant {
         rt.ui.anim.expand_t = 0.0;
         rt.ui.anim.preview_t = 0.0;
+        sync_window_visibility_and_passthrough(rt);
     }
     rt.ui.preview_open = false;
     rt.ui.preview_pinned = false;
@@ -1030,6 +1060,7 @@ fn collapse_to_pill(rt: &mut AppRuntime) {
     rt.ui.anim.expand_target = 0.0;
     rt.ui.anim.preview_target = 0.0;
     rt.ui.anim.pill_hover_target = 0.0;
+    rt.ui.anim.dwell_progress = 0.0;
     rt.ui.anim.cue_target = 0.0;
     rt.trigger.set_visibility(IslandVisibility::Pill);
     rt.trigger.set_interaction_locks(false, false);
@@ -1401,15 +1432,19 @@ unsafe extern "system" fn wnd_proc(
                         set_trigger_timer_active(rt, false);
                     }
 
+                    if rt.trigger_overlay_open {
+                        return;
+                    }
                     let now = rt.boot_instant.elapsed().as_millis() as u64;
                     match rt.trigger.on_cursor_move(x - mon_rect.left, rel_y, mon_rect.right - mon_rect.left, inside, now) {
                         TriggerAction::ShowMicroCue => {
                             rt.active_monitor = mon_rect;
                             set_trigger_timer_active(rt, true);
-                            if !rt.engine.config().trigger.show_icon {
+                            if !should_show_collapsed_surface(rt) {
                                 return;
                             }
                             rt.ui.anim.cue_target = 1.0;
+                            rt.ui.anim.dwell_progress = rt.trigger.dwell_progress(now);
                             ensure_anim_timer(rt);
                         }
                         TriggerAction::HideMicroCue => {
@@ -1424,7 +1459,11 @@ unsafe extern "system" fn wnd_proc(
                             expand_island(rt, false);
                         }
                         TriggerAction::CollapseToPill => collapse_to_pill(rt),
-                        TriggerAction::None => {}
+                        TriggerAction::None => {
+                            if rt.ui.visibility == IslandVisibility::Pill && rt.ui.anim.cue_target > 0.5 {
+                                rt.ui.anim.dwell_progress = rt.trigger.dwell_progress(now);
+                            }
+                        }
                     }
                 }
             });
@@ -1435,7 +1474,6 @@ unsafe extern "system" fn wnd_proc(
                 APP.with(|slot| {
                     if let Some(ref mut rt) = *slot.borrow_mut() {
                         let protector = WindowsDpapiProtector;
-                        let was_visible = rt.engine.config().trigger.show_icon;
                         let change_autostart = next_cfg.autostart != rt.engine.config().autostart;
                         let change_hotkey = next_cfg.hotkey.open != rt.engine.config().hotkey.open
                             || next_cfg.hotkey.pause != rt.engine.config().hotkey.pause;
@@ -1454,10 +1492,8 @@ unsafe extern "system" fn wnd_proc(
                             rt.trigger.update_config(next_cfg.trigger.clone());
                             rt.ui.revealed_sensitive.clear();
                             rt.ui.anim.cue_target = 0.0;
+                            rt.ui.anim.dwell_progress = 0.0;
                             rt.ui.anim.pill_hover_target = 0.0;
-                            if rt.ui.visibility == IslandVisibility::Pill && was_visible != next_cfg.trigger.show_icon {
-                                let _ = ShowWindow(hwnd, if next_cfg.trigger.show_icon { SW_SHOWNOACTIVATE } else { SW_HIDE });
-                            }
                             rt.ui.dark_mode = resolve_dark(&next_cfg);
                             rt.ui.layout_mode = next_cfg.appearance.layout_mode;
                             rt.ui.low_power = next_cfg.performance.low_power;
@@ -1473,6 +1509,10 @@ unsafe extern "system" fn wnd_proc(
                             rt.preview_decoder.clear_in_flight();
                             refresh_list(rt);
                             render_and_present(rt);
+                            sync_window_visibility_and_passthrough(rt);
+                            if rt.trigger_overlay_open {
+                                sync_trigger_overlay(next_cfg.trigger.clone(), rt.ui.dark_mode);
+                            }
                         } else {
                             rt.engine.record_error("CONFIG_SAVE_FAILED");
                             restore_settings(rt.engine.config());
@@ -1536,6 +1576,42 @@ unsafe extern "system" fn wnd_proc(
                         _ => RELEASES_PAGE_URL,
                     };
                     let _ = open_url_in_browser(url);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    open_trigger_overlay_from_runtime(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TRIGGER_OVERLAY_CHANGED => {
+            if let Some(next_trig) = take_overlay_trigger_config() {
+                APP.with(|slot| {
+                    if let Some(ref mut rt) = *slot.borrow_mut() {
+                        let mut next_cfg = rt.engine.config().clone();
+                        next_cfg.trigger = next_trig.clone();
+                        let protector = WindowsDpapiProtector;
+                        if rt.engine.update_config(next_cfg, &protector).is_ok() {
+                            rt.trigger.update_config(next_trig.clone());
+                            sync_settings_trigger_config(next_trig);
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_TRIGGER_OVERLAY_CLOSED => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    rt.trigger_overlay_open = false;
+                    rt.ui.anim.cue_target = 0.0;
+                    rt.ui.anim.dwell_progress = 0.0;
+                    render_and_present(rt);
+                    sync_window_visibility_and_passthrough(rt);
                 }
             });
             LRESULT(0)
@@ -1691,12 +1767,31 @@ unsafe extern "system" fn wnd_proc(
                                 expand_island(rt, false);
                             }
                             TriggerAction::CollapseToPill => collapse_to_pill(rt),
-                            _ => {}
+                            _ => {
+                                if rt.ui.visibility == IslandVisibility::Pill
+                                    && should_show_collapsed_surface(rt)
+                                {
+                                    let p = rt.trigger.dwell_progress(now);
+                                    if (p - rt.ui.anim.dwell_progress).abs() > 0.01 {
+                                        rt.ui.anim.dwell_progress = p;
+                                        if !rt.anim_timer_running {
+                                            render_and_present(rt);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else if id == TIMER_FS_CHECK {
+                        let prev_fs = rt.engine.runtime_state().fullscreen_detected;
                         let (fs, rdp) = detect_fullscreen_and_rdp(hwnd);
                         rt.trigger.set_environment(fs, rdp);
                         rt.engine.set_fullscreen_detected(fs);
+                        if prev_fs != fs && rt.ui.visibility == IslandVisibility::Pill {
+                            sync_window_visibility_and_passthrough(rt);
+                            if should_show_collapsed_surface(rt) {
+                                render_and_present(rt);
+                            }
+                        }
                     } else if id == TIMER_BACKUP {
                         if rt.backup.as_ref().is_none_or(|task| task.is_finished()) {
                             let layout = StorageLayout::new(rt.engine.config().resolve_data_dir());
@@ -1771,6 +1866,7 @@ unsafe extern "system" fn wnd_proc(
                             }
                             render_and_present(rt);
                         }
+                        MENU_ID_TRIGGER_OVERLAY => open_trigger_overlay_from_runtime(rt),
                         MENU_ID_SETTINGS => open_settings_from_runtime(rt),
                         MENU_ID_DESKTOP_WIDGETS => open_desktop_settings_from_runtime(rt),
                         MENU_ID_CHECK_UPDATE => {
@@ -2621,7 +2717,11 @@ unsafe fn draw_icon_hover_pill(
 /// and commits atomically via `UpdateLayeredWindow`.
 fn render_and_present(app: &mut AppRuntime) {
     let hidden_icon_mode = !app.engine.config().trigger.show_icon;
-    if app.ui.visibility == IslandVisibility::Pill && hidden_icon_mode && app.ui.anim.expand_t <= 0.005 {
+    let show_edge_bar = hidden_icon_mode && should_show_collapsed_surface(app);
+    if app.ui.visibility == IslandVisibility::Pill
+        && !should_show_collapsed_surface(app)
+        && app.ui.anim.expand_t <= 0.005
+    {
         return;
     }
     let scale = dpi_scale(app.hwnd);
@@ -2641,7 +2741,11 @@ fn render_and_present(app: &mut AppRuntime) {
     let inset = app.ui.panel_inset();
     let window_left = panel_left - (inset * scale).round() as i32;
     let dst_x = mr.left + window_left.clamp(-pad, (mon_w - pw_px + pad).max(-pad));
-    let cue_nudge_px = (app.ui.anim.cue_t * 2.5 * scale).round() as i32;
+    let cue_nudge_px = if hidden_icon_mode {
+        0
+    } else {
+        (app.ui.anim.cue_t * 2.5 * scale).round() as i32
+    };
     let dst_y = mr.top + cue_nudge_px;
 
     let ox = IslandUiModel::SHADOW_PAD_X as f32 + inset;
@@ -2676,16 +2780,20 @@ fn render_and_present(app: &mut AppRuntime) {
             lerp(0.18, 0.24, expand_e)
         };
         let shadow_alpha = base_alpha * hidden_fade;
-        let primary = Some(ShadowSpec {
-            x: ox,
-            y: oy,
-            w: iw,
-            h: ih,
-            radius: corner_r,
-            offset_y: shadow_dy,
-            sigma: shadow_sigma,
-            max_alpha: shadow_alpha,
-        });
+        let primary = if shadow_alpha > 0.002 {
+            Some(ShadowSpec {
+                x: ox,
+                y: oy,
+                w: iw,
+                h: ih,
+                radius: corner_r,
+                offset_y: shadow_dy,
+                sigma: shadow_sigma,
+                max_alpha: shadow_alpha,
+            })
+        } else {
+            None
+        };
         let preview = if prev_e > 0.01 && expand_e > 0.5 {
             Some(ShadowSpec {
                 x: prev_draw_x,
@@ -2711,6 +2819,7 @@ fn render_and_present(app: &mut AppRuntime) {
         return;
     };
     let rt: ID2D1RenderTarget = d2d.surface.rt.clone().into();
+    d2d.typo.apply_render_target_tuning(&rt, app.ui.dark_mode);
     let d2d_factory = d2d.d2d_factory.clone();
     let dwrite_factory = d2d.dwrite_factory.clone();
     let stroke = d2d.round_stroke.as_ref();
@@ -2744,7 +2853,108 @@ fn render_and_present(app: &mut AppRuntime) {
         // NOTE: Do NOT call rt.Clear() here so Direct2D composites cleanly onto our Gaussian shadow!
         rt.BeginDraw();
 
-        // Top hot-zone micro-cue glow bar (subtle accent indicator while dwelling)
+        // Hidden-mode sleek luminous blue top-edge indicator bar with hover glow,
+        // elastic magnetic drop, dwell progress sweep, and copy pulse.
+        if show_edge_bar && expand_e < 0.35 {
+            let bar_fade = (1.0 - expand_e / 0.35).clamp(0.0, 1.0);
+            let cue_e = app.ui.anim.eased_cue();
+            let pulse_e = app.ui.anim.eased_toast();
+            let energy = cue_e.max(pulse_e * 0.80);
+            let trig = &app.engine.config().trigger;
+            let base_w = if trig.edge_width_px <= 0 {
+                66.0
+            } else {
+                ((trig.edge_width_px as f32 / scale) * 0.52).clamp(44.0, 82.0)
+            };
+            let max_bar_w = (lw as f32 - 18.0).max(48.0);
+            let bar_w = lerp(base_w, (base_w + 24.0).min(max_bar_w), energy);
+            let bar_h = lerp(3.4, 5.0, energy);
+            let bar_top = lerp(1.5, 3.6, energy);
+            let cx = ox + iw * 0.5;
+            let bl = cx - bar_w * 0.5;
+            let br = cx + bar_w * 0.5;
+            let bb = bar_top + bar_h;
+            let br_rad = bar_h * 0.5;
+
+            // Layer 1: Soft ambient electric-blue aura + hover bloom halo
+            let outer_a = lerp(0.14, 0.24, energy) * bar_fade;
+            if let Some(b_aura) = make_brush(&rt, scale_alpha(pal.accent, outer_a)) {
+                let pad_x = lerp(3.0, 7.5, energy);
+                let pad_y = lerp(1.2, 3.2, energy);
+                let aura_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: (bl - pad_x).max(1.0),
+                        top: (bar_top - pad_y).max(0.0),
+                        right: (br + pad_x).min(lw as f32 - 1.0),
+                        bottom: bb + pad_y,
+                    },
+                    radiusX: br_rad + pad_y,
+                    radiusY: br_rad + pad_y,
+                };
+                rt.FillRoundedRectangle(&aura_rr, &b_aura);
+            }
+            if energy > 0.02 {
+                if let Some(b_mid) = make_brush(&rt, scale_alpha(pal.accent, 0.30 * energy * bar_fade)) {
+                    let mid_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: (bl - 3.0).max(1.0),
+                            top: (bar_top - 1.4).max(0.0),
+                            right: (br + 3.0).min(lw as f32 - 1.0),
+                            bottom: bb + 1.4,
+                        },
+                        radiusX: br_rad + 1.4,
+                        radiusY: br_rad + 1.4,
+                    };
+                    rt.FillRoundedRectangle(&mid_rr, &b_mid);
+                }
+            }
+
+            // Layer 2: Crisp electric-blue indicator capsule
+            let idle_alpha = if trig.enabled { 0.72 } else { 0.42 };
+            let bar_alpha = lerp(idle_alpha, 0.98, energy) * bar_fade;
+            if let Some(b_bar) = make_brush(&rt, scale_alpha(pal.accent, bar_alpha)) {
+                let bar_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: bl,
+                        top: bar_top,
+                        right: br,
+                        bottom: bb,
+                    },
+                    radiusX: br_rad,
+                    radiusY: br_rad,
+                };
+                rt.FillRoundedRectangle(&bar_rr, &b_bar);
+            }
+
+            // Layer 3: Expanding cyan-white dwell progress core + liquid specular top ridge
+            if cue_e > 0.02 || pulse_e > 0.05 {
+                let sweep = if cue_e > 0.02 {
+                    app.ui.anim.dwell_progress.max(cue_e * 0.28).clamp(0.18, 1.0)
+                } else {
+                    (pulse_e * 0.85).clamp(0.15, 0.90)
+                };
+                let core_w = lerp(bar_w * 0.24, (bar_w - 4.0).max(8.0), sweep);
+                let core_h = (bar_h - 1.8).max(1.6);
+                let core_top = bar_top + (bar_h - core_h) * 0.5;
+                if let Some(b_core) =
+                    make_brush(&rt, [0.82, 0.95, 1.0, 0.88 * energy * bar_fade])
+                {
+                    let core_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - core_w * 0.5,
+                            top: core_top,
+                            right: cx + core_w * 0.5,
+                            bottom: core_top + core_h,
+                        },
+                        radiusX: core_h * 0.5,
+                        radiusY: core_h * 0.5,
+                    };
+                    rt.FillRoundedRectangle(&core_rr, &b_core);
+                }
+            }
+        }
+
+        // Top hot-zone micro-cue glow bar (subtle accent indicator above icon pill while dwelling)
         if app.ui.anim.cue_t > 0.01 && expand_e < 0.25 && !hidden_icon_mode {
             if let Some(b_cue) = make_brush(&rt, scale_alpha(pal.accent, app.ui.anim.cue_t * 0.9)) {
                 let cue_w = lerp(34.0, 56.0, app.ui.anim.cue_t);
@@ -2774,12 +2984,14 @@ fn render_and_present(app: &mut AppRuntime) {
             radiusX: corner_r,
             radiusY: corner_r,
         };
-        if hidden_fade < 0.99 {
-            if let Some(b_fade_bg) = make_brush(&rt, scale_alpha(pal.island_bg, hidden_fade)) {
-                rt.FillRoundedRectangle(&panel_rr, &b_fade_bg);
+        if hidden_fade > 0.005 {
+            if hidden_fade < 0.99 {
+                if let Some(b_fade_bg) = make_brush(&rt, scale_alpha(pal.island_bg, hidden_fade)) {
+                    rt.FillRoundedRectangle(&panel_rr, &b_fade_bg);
+                }
+            } else {
+                rt.FillRoundedRectangle(&panel_rr, &b_bg);
             }
-        } else {
-            rt.FillRoundedRectangle(&panel_rr, &b_bg);
         }
 
         // Clip all interior content cleanly to the exact rounded island geometry during morph
@@ -3946,23 +4158,25 @@ fn render_and_present(app: &mut AppRuntime) {
         }
 
         // Crisp 1px outer border + 0.7px subtle specular highlight on the single smooth curve
-        if hidden_fade < 0.99 {
-            if let Some(b_fb) = make_brush(&rt, scale_alpha(pal.island_border, hidden_fade)) {
-                rt.DrawRoundedRectangle(&panel_rr, &b_fb, 1.0, None);
+        if hidden_fade > 0.005 {
+            if hidden_fade < 0.99 {
+                if let Some(b_fb) = make_brush(&rt, scale_alpha(pal.island_border, hidden_fade)) {
+                    rt.DrawRoundedRectangle(&panel_rr, &b_fb, 1.0, None);
+                }
+            } else {
+                rt.DrawRoundedRectangle(&panel_rr, &b_border, 1.0, None);
+                let inner_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 1.0,
+                        top: oy + 1.0,
+                        right: ox + iw - 1.0,
+                        bottom: oy + ih - 1.0,
+                    },
+                    radiusX: (corner_r - 1.0).max(1.0),
+                    radiusY: (corner_r - 1.0).max(1.0),
+                };
+                rt.DrawRoundedRectangle(&inner_rr, &b_inner_hl, 0.7, None);
             }
-        } else {
-            rt.DrawRoundedRectangle(&panel_rr, &b_border, 1.0, None);
-            let inner_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: ox + 1.0,
-                    top: oy + 1.0,
-                    right: ox + iw - 1.0,
-                    bottom: oy + ih - 1.0,
-                },
-                radiusX: (corner_r - 1.0).max(1.0),
-                radiusY: (corner_r - 1.0).max(1.0),
-            };
-            rt.DrawRoundedRectangle(&inner_rr, &b_inner_hl, 0.7, None);
         }
 
         // 6. Preview Popover (right-docked in Vertical mode, bottom-centered in Horizontal mode)

@@ -15,4 +15,6 @@ pub mod ocr;
 pub mod paste;
 pub mod settings_window;
 pub mod tray;
+pub mod trigger_overlay;
+pub mod typography;
 pub mod updater;
