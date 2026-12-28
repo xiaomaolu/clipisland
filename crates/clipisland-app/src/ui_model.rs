@@ -206,64 +206,95 @@ impl ThemePalette {
     };
 }
 
-/// Interruptible, on-demand 60fps animation state for macOS Dynamic Island morphing:
-/// - `expand_t`: 0.0 (compact icon pill) <-> 1.0 (full expanded island)
-/// - `toast_t`: 0.0 (64px icon-only pill) <-> 1.0 (156px Live-Activity toast pill)
-/// - `notif_banner_t`: 0.0 <-> 1.0 Live-Activity Windows notification banner pill (316x48px)
-/// - `pill_hover_t`: 0.0 <-> 1.0 subtle breathing enlargement when hovering the icon pill
-/// - `preview_t`: 0.0 <-> 1.0 right-side preview popover slide + fade
-/// - `cue_t`: 0.0 <-> 1.0 top hot-zone dwell accent feedback
-/// - `sel_y`: silky exponential glide for list selection pill
+/// Interruptible, momentum-preserving spring physics animation state for macOS Dynamic Island:
+/// - `expand_t` + `expand_vel`: critically-damped / slightly underdamped spring (subtle 1.2% bounce on expand, crisp damped on collapse)
+/// - `toast_t` + `toast_vel`: compact icon pill <-> Live-Activity toast pill
+/// - `notif_banner_t` + `notif_banner_vel`: Live-Activity Windows notification banner pill
+/// - `pill_hover_t` + `pill_hover_vel`: subtle breathing enlargement on icon pill hover
+/// - `preview_t` + `preview_vel`: side/bottom preview popover slide + fade
+/// - `cue_t`: top hot-zone dwell accent feedback
+/// - `sel_y` / `scroll_visual`: silky exponential glide for selection highlight and pixel-smooth list/card scrolling
 #[derive(Debug, Clone)]
 pub struct IslandAnimState {
     pub expand_t: f32,
+    pub expand_vel: f32,
     pub expand_target: f32,
     pub toast_t: f32,
+    pub toast_vel: f32,
     pub toast_target: f32,
     pub notif_banner_t: f32,
+    pub notif_banner_vel: f32,
     pub notif_banner_target: f32,
     pub pill_hover_t: f32,
+    pub pill_hover_vel: f32,
     pub pill_hover_target: f32,
     pub preview_t: f32,
+    pub preview_vel: f32,
     pub preview_target: f32,
     pub cue_t: f32,
     pub cue_target: f32,
     pub dwell_progress: f32,
     pub sel_y: f32,
     pub sel_y_initialized: bool,
+    pub scroll_visual: f32,
+    pub scroll_visual_initialized: bool,
 }
 
 impl Default for IslandAnimState {
     fn default() -> Self {
         Self {
             expand_t: 0.0,
+            expand_vel: 0.0,
             expand_target: 0.0,
             toast_t: 0.0,
+            toast_vel: 0.0,
             toast_target: 0.0,
             notif_banner_t: 0.0,
+            notif_banner_vel: 0.0,
             notif_banner_target: 0.0,
             pill_hover_t: 0.0,
+            pill_hover_vel: 0.0,
             pill_hover_target: 0.0,
             preview_t: 0.0,
+            preview_vel: 0.0,
             preview_target: 0.0,
             cue_t: 0.0,
             cue_target: 0.0,
             dwell_progress: 0.0,
             sel_y: 0.0,
             sel_y_initialized: false,
+            scroll_visual: 0.0,
+            scroll_visual_initialized: false,
         }
     }
 }
 
 impl IslandAnimState {
-    /// Advances animations by `dt_secs`. Returns `true` if another 16ms frame is needed.
+    /// Advances spring physics & glide animations by `dt_secs`. Returns `true` if another frame is needed.
+    #[cfg(test)]
     pub fn step(&mut self, dt_secs: f32, sel_target_y: Option<f32>, instant: bool) -> bool {
+        self.step_with_scroll(dt_secs, sel_target_y, None, instant)
+    }
+
+    /// Advances spring physics, selection highlight, and smooth pixel scroll offset.
+    pub fn step_with_scroll(
+        &mut self,
+        dt_secs: f32,
+        sel_target_y: Option<f32>,
+        scroll_target: Option<f32>,
+        instant: bool,
+    ) -> bool {
         if instant {
             self.expand_t = self.expand_target;
+            self.expand_vel = 0.0;
             self.toast_t = self.toast_target;
+            self.toast_vel = 0.0;
             self.notif_banner_t = self.notif_banner_target;
+            self.notif_banner_vel = 0.0;
             self.pill_hover_t = self.pill_hover_target;
+            self.pill_hover_vel = 0.0;
             self.preview_t = self.preview_target;
+            self.preview_vel = 0.0;
             self.cue_t = self.cue_target;
             if self.cue_target <= 0.001 {
                 self.dwell_progress = 0.0;
@@ -272,52 +303,98 @@ impl IslandAnimState {
                 self.sel_y = y;
                 self.sel_y_initialized = true;
             }
+            if let Some(sc) = scroll_target {
+                self.scroll_visual = sc;
+                self.scroll_visual_initialized = true;
+            }
             return false;
         }
 
         let dt = dt_secs.clamp(0.001, 0.05);
         let mut active = false;
 
-        // macOS Dynamic Island rhythm: crisp expand (250ms), snappy collapse (165ms)
-        let expand_speed = if self.expand_target > self.expand_t {
-            1.0 / 0.25
+        // macOS Dynamic Island spring: slight 1.2% organic bounce on expand (zeta ~ 0.89),
+        // crisp critically-damped retract on collapse (zeta ~ 1.0, zero bounce).
+        let (exp_k, exp_d) = if self.expand_target > 0.5 {
+            (310.0, 31.8)
         } else {
-            1.0 / 0.165
+            (480.0, 44.0)
         };
-        active |= move_towards(&mut self.expand_t, self.expand_target, expand_speed * dt);
-
-        // Live-Activity transient toast pill stretch/shrink (200ms / 160ms)
-        let toast_speed = if self.toast_target > self.toast_t {
-            1.0 / 0.20
-        } else {
-            1.0 / 0.16
-        };
-        active |= move_towards(&mut self.toast_t, self.toast_target, toast_speed * dt);
-
-        // Live-Activity Windows notification banner pill stretch/retract (220ms / 170ms)
-        let notif_speed = if self.notif_banner_target > self.notif_banner_t {
-            1.0 / 0.22
-        } else {
-            1.0 / 0.17
-        };
-        active |= move_towards(
-            &mut self.notif_banner_t,
-            self.notif_banner_target,
-            notif_speed * dt,
+        active |= step_spring(
+            &mut self.expand_t,
+            &mut self.expand_vel,
+            self.expand_target,
+            dt,
+            exp_k,
+            exp_d,
+            -0.01,
+            1.025,
         );
 
-        // Subtle hover breathing on the compact icon pill (140ms)
-        active |= move_towards(&mut self.pill_hover_t, self.pill_hover_target, (1.0 / 0.14) * dt);
-
-        // Preview popover slide + fade
-        let prev_speed = if self.preview_target > self.preview_t {
-            1.0 / 0.19
+        // Live-Activity transient toast pill spring
+        let (toast_k, toast_d) = if self.toast_target > 0.5 {
+            (360.0, 35.0)
         } else {
-            1.0 / 0.13
+            (460.0, 43.0)
         };
-        active |= move_towards(&mut self.preview_t, self.preview_target, prev_speed * dt);
+        active |= step_spring(
+            &mut self.toast_t,
+            &mut self.toast_vel,
+            self.toast_target,
+            dt,
+            toast_k,
+            toast_d,
+            0.0,
+            1.02,
+        );
 
-        // Top hot-zone micro-cue (snappy elastic bloom on enter, gentle settle on leave)
+        // Live-Activity Windows notification banner pill spring
+        let (notif_k, notif_d) = if self.notif_banner_target > 0.5 {
+            (340.0, 33.5)
+        } else {
+            (440.0, 42.0)
+        };
+        active |= step_spring(
+            &mut self.notif_banner_t,
+            &mut self.notif_banner_vel,
+            self.notif_banner_target,
+            dt,
+            notif_k,
+            notif_d,
+            0.0,
+            1.02,
+        );
+
+        // Subtle hover breathing on compact icon pill
+        active |= step_spring(
+            &mut self.pill_hover_t,
+            &mut self.pill_hover_vel,
+            self.pill_hover_target,
+            dt,
+            420.0,
+            40.0,
+            0.0,
+            1.015,
+        );
+
+        // Preview popover slide + fade spring
+        let (prev_k, prev_d) = if self.preview_target > 0.5 {
+            (380.0, 38.0)
+        } else {
+            (500.0, 45.0)
+        };
+        active |= step_spring(
+            &mut self.preview_t,
+            &mut self.preview_vel,
+            self.preview_target,
+            dt,
+            prev_k,
+            prev_d,
+            0.0,
+            1.01,
+        );
+
+        // Top hot-zone micro-cue
         let cue_speed = if self.cue_target > self.cue_t {
             1.0 / 0.13
         } else {
@@ -335,11 +412,28 @@ impl IslandAnimState {
                 self.sel_y_initialized = true;
             } else {
                 let diff = target_y - self.sel_y;
-                if diff.abs() < 0.4 {
+                if diff.abs() < 0.35 {
                     self.sel_y = target_y;
                 } else {
-                    let factor = 1.0 - (-24.0 * dt).exp();
+                    let factor = 1.0 - (-26.0 * dt).exp();
                     self.sel_y += diff * factor;
+                    active = true;
+                }
+            }
+        }
+
+        // Smooth pixel scroll interpolation
+        if let Some(target_sc) = scroll_target {
+            if !self.scroll_visual_initialized {
+                self.scroll_visual = target_sc;
+                self.scroll_visual_initialized = true;
+            } else {
+                let diff = target_sc - self.scroll_visual;
+                if diff.abs() < 0.004 {
+                    self.scroll_visual = target_sc;
+                } else {
+                    let factor = 1.0 - (-24.0 * dt).exp();
+                    self.scroll_visual += diff * factor;
                     active = true;
                 }
             }
@@ -348,36 +442,54 @@ impl IslandAnimState {
         active
     }
 
+    #[cfg(test)]
     pub fn is_animating(&self, sel_target_y: Option<f32>) -> bool {
+        self.is_animating_with_scroll(sel_target_y, None)
+    }
+
+    pub fn is_animating_with_scroll(
+        &self,
+        sel_target_y: Option<f32>,
+        scroll_target: Option<f32>,
+    ) -> bool {
         let sel_moving = match sel_target_y {
-            Some(y) if self.sel_y_initialized => (y - self.sel_y).abs() >= 0.4,
+            Some(y) if self.sel_y_initialized => (y - self.sel_y).abs() >= 0.35,
             _ => false,
         };
-        (self.expand_t - self.expand_target).abs() > 0.001
-            || (self.toast_t - self.toast_target).abs() > 0.001
-            || (self.notif_banner_t - self.notif_banner_target).abs() > 0.001
-            || (self.pill_hover_t - self.pill_hover_target).abs() > 0.001
-            || (self.preview_t - self.preview_target).abs() > 0.001
+        let scroll_moving = match scroll_target {
+            Some(sc) if self.scroll_visual_initialized => (sc - self.scroll_visual).abs() >= 0.004,
+            _ => false,
+        };
+        spring_active(self.expand_t, self.expand_vel, self.expand_target)
+            || spring_active(self.toast_t, self.toast_vel, self.toast_target)
+            || spring_active(
+                self.notif_banner_t,
+                self.notif_banner_vel,
+                self.notif_banner_target,
+            )
+            || spring_active(self.pill_hover_t, self.pill_hover_vel, self.pill_hover_target)
+            || spring_active(self.preview_t, self.preview_vel, self.preview_target)
             || (self.cue_t - self.cue_target).abs() > 0.001
             || (self.cue_target <= 0.001 && self.dwell_progress > 0.001)
             || sel_moving
+            || scroll_moving
     }
 
-    /// Smooth macOS Dynamic Island curve (quintic ease-out with ultra-gentle settling).
+    /// Physical spring progress for geometry morphing (allows subtle ~1.2% overshoot on expand).
     pub fn eased_expand(&self) -> f32 {
-        ease_out_quint(self.expand_t)
+        self.expand_t.clamp(0.0, 1.025)
     }
 
     pub fn eased_toast(&self) -> f32 {
-        ease_out_cubic(self.toast_t)
+        self.toast_t.clamp(0.0, 1.02)
     }
 
     pub fn eased_notif_banner(&self) -> f32 {
-        ease_out_cubic(self.notif_banner_t)
+        self.notif_banner_t.clamp(0.0, 1.02)
     }
 
     pub fn eased_pill_hover(&self) -> f32 {
-        ease_out_cubic(self.pill_hover_t)
+        self.pill_hover_t.clamp(0.0, 1.015)
     }
 
     pub fn eased_cue(&self) -> f32 {
@@ -385,7 +497,45 @@ impl IslandAnimState {
     }
 
     pub fn eased_preview(&self) -> f32 {
-        ease_out_cubic(self.preview_t)
+        self.preview_t.clamp(0.0, 1.01)
+    }
+}
+
+#[inline]
+fn spring_active(pos: f32, vel: f32, target: f32) -> bool {
+    (target - pos).abs() > 0.0015 || vel.abs() > 0.012
+}
+
+/// Unconditionally stable substepped semi-implicit Euler damped spring.
+#[allow(clippy::too_many_arguments)]
+fn step_spring(
+    pos: &mut f32,
+    vel: &mut f32,
+    target: f32,
+    dt: f32,
+    stiffness: f32,
+    damping: f32,
+    min_val: f32,
+    max_val: f32,
+) -> bool {
+    if !spring_active(*pos, *vel, target) {
+        *pos = target;
+        *vel = 0.0;
+        return false;
+    }
+    let steps = if dt > 0.012 { 2 } else { 1 };
+    let h = dt / steps as f32;
+    for _ in 0..steps {
+        let acc = stiffness * (target - *pos) - damping * *vel;
+        *vel += acc * h;
+        *pos = (*pos + *vel * h).clamp(min_val, max_val);
+    }
+    if !spring_active(*pos, *vel, target) {
+        *pos = target;
+        *vel = 0.0;
+        false
+    } else {
+        true
     }
 }
 
@@ -404,12 +554,6 @@ fn move_towards(val: &mut f32, target: f32, max_delta: f32) -> bool {
 pub fn ease_out_cubic(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     1.0 - (1.0 - x).powi(3)
-}
-
-#[inline]
-pub fn ease_out_quint(t: f32) -> f32 {
-    let x = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - x).powi(5)
 }
 
 #[inline]
@@ -453,6 +597,10 @@ pub struct IslandUiModel {
     pub notif_filter: NotifFilter,
     pub sort_order: SortOrder,
     pub search_query: String,
+    pub search_cursor: usize,
+    pub search_select_all: bool,
+    pub active_tooltip: Option<HoverTarget>,
+    pub wheel_accum: i32,
     pub items: Vec<ClipboardItem>,
     pub total_items: usize,
     pub selected_index: usize,
@@ -498,6 +646,10 @@ impl Default for IslandUiModel {
             notif_filter: NotifFilter::All,
             sort_order: SortOrder::Newest,
             search_query: String::new(),
+            search_cursor: 0,
+            search_select_all: false,
+            active_tooltip: None,
+            wheel_accum: 0,
             items: Vec::new(),
             total_items: 0,
             selected_index: 0,
@@ -1024,6 +1176,160 @@ impl IslandUiModel {
             }
         }
     }
+
+    /// Returns the active view's integer target scroll offset for smooth visual scroll interpolation.
+    pub fn active_scroll_offset(&self) -> usize {
+        match self.active_view {
+            IslandView::Clipboard => self.scroll_offset,
+            IslandView::Notifications => self.notif_scroll_offset,
+            IslandView::Shelf => self.shelf_scroll_offset,
+        }
+    }
+
+    /// Clamps `search_cursor` to a valid UTF-8 char boundary in `search_query`.
+    pub fn clamp_search_cursor(&mut self) {
+        let len = self.search_query.len();
+        if self.search_cursor > len {
+            self.search_cursor = len;
+        }
+        while self.search_cursor > 0 && !self.search_query.is_char_boundary(self.search_cursor) {
+            self.search_cursor -= 1;
+        }
+    }
+
+    pub fn search_clear(&mut self) {
+        self.search_query.clear();
+        self.search_cursor = 0;
+        self.search_select_all = false;
+    }
+
+    pub fn search_select_all(&mut self) {
+        if !self.search_query.is_empty() {
+            self.search_select_all = true;
+            self.search_cursor = self.search_query.len();
+        }
+    }
+
+    pub fn search_insert_str(&mut self, text: &str) -> bool {
+        let clean: String = text
+            .chars()
+            .filter(|c| !c.is_control() && *c != '\r' && *c != '\n')
+            .take(128)
+            .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        if self.search_select_all {
+            self.search_query.clear();
+            self.search_cursor = 0;
+            self.search_select_all = false;
+        }
+        self.clamp_search_cursor();
+        let remaining = 128usize.saturating_sub(self.search_query.chars().count());
+        if remaining == 0 {
+            return false;
+        }
+        let to_insert: String = clean.chars().take(remaining).collect();
+        self.search_query.insert_str(self.search_cursor, &to_insert);
+        self.search_cursor += to_insert.len();
+        true
+    }
+
+    pub fn search_backspace(&mut self) -> bool {
+        if self.search_select_all {
+            self.search_clear();
+            return true;
+        }
+        self.clamp_search_cursor();
+        if self.search_cursor == 0 {
+            return false;
+        }
+        let prev = self.search_query[..self.search_cursor]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.search_query.drain(prev..self.search_cursor);
+        self.search_cursor = prev;
+        true
+    }
+
+    pub fn search_delete_forward(&mut self) -> bool {
+        if self.search_select_all {
+            self.search_clear();
+            return true;
+        }
+        self.clamp_search_cursor();
+        if self.search_cursor >= self.search_query.len() {
+            return false;
+        }
+        let next = self.search_query[self.search_cursor..]
+            .chars()
+            .next()
+            .map(|c| self.search_cursor + c.len_utf8())
+            .unwrap_or(self.search_query.len());
+        self.search_query.drain(self.search_cursor..next);
+        true
+    }
+
+    pub fn search_move_cursor(&mut self, delta: isize) {
+        self.clamp_search_cursor();
+        if self.search_select_all {
+            self.search_select_all = false;
+            self.search_cursor = if delta < 0 { 0 } else { self.search_query.len() };
+            return;
+        }
+        if delta < 0 {
+            for _ in 0..delta.unsigned_abs() {
+                if self.search_cursor == 0 {
+                    break;
+                }
+                self.search_cursor = self.search_query[..self.search_cursor]
+                    .char_indices()
+                    .next_back()
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+            }
+        } else if delta > 0 {
+            for _ in 0..delta.unsigned_abs() {
+                if self.search_cursor >= self.search_query.len() {
+                    break;
+                }
+                if let Some(ch) = self.search_query[self.search_cursor..].chars().next() {
+                    self.search_cursor += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn search_home(&mut self) {
+        self.search_select_all = false;
+        self.search_cursor = 0;
+    }
+
+    pub fn search_end(&mut self) {
+        self.search_select_all = false;
+        self.search_cursor = self.search_query.len();
+    }
+
+    /// Returns a concise Chinese tooltip label for hoverable header toolbar buttons.
+    pub fn header_tooltip_text(target: HoverTarget, paused: bool) -> Option<&'static str> {
+        match target {
+            HoverTarget::HeaderShelf => Some("临时文件中转站 · 拖入文件暂存"),
+            HoverTarget::HeaderNotifications => Some("系统消息通知中心"),
+            HoverTarget::HeaderPause => Some(if paused {
+                "恢复剪贴板记录"
+            } else {
+                "暂停剪贴板记录"
+            }),
+            HoverTarget::HeaderBatch => Some("批量多选操作"),
+            HoverTarget::HeaderSettings => Some("设置与性能诊断 (Ctrl+,)"),
+            HoverTarget::HeaderCollapse => Some("收起灵动岛 (Esc)"),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1308,5 +1614,45 @@ mod tests {
         assert_eq!(ui.selected_shelf_item().unwrap().name, "file_7.txt");
         ui.move_shelf_selection(-8);
         assert_eq!(ui.shelf_selected_index, 9);
+    }
+
+    #[test]
+    fn search_cursor_editing_and_select_all() {
+        let mut ui = IslandUiModel::default();
+        assert!(ui.search_insert_str("你好世界"));
+        assert_eq!(ui.search_query, "你好世界");
+        assert_eq!(ui.search_cursor, "你好世界".len());
+
+        ui.search_move_cursor(-2);
+        assert!(ui.search_insert_str("布吉岛"));
+        assert_eq!(ui.search_query, "你好布吉岛世界");
+
+        assert!(ui.search_backspace());
+        assert_eq!(ui.search_query, "你好布吉世界");
+
+        assert!(ui.search_delete_forward());
+        assert_eq!(ui.search_query, "你好布吉界");
+
+        ui.search_select_all();
+        assert!(ui.search_select_all);
+        assert!(ui.search_insert_str("clip"));
+        assert_eq!(ui.search_query, "clip");
+        assert!(!ui.search_select_all);
+
+        assert!(IslandUiModel::header_tooltip_text(HoverTarget::HeaderShelf, false).is_some());
+    }
+
+    #[test]
+    fn smooth_scroll_interpolation_settles() {
+        let mut anim = IslandAnimState::default();
+        anim.step_with_scroll(0.016, None, Some(0.0), true);
+        assert_eq!(anim.scroll_visual, 0.0);
+
+        let mut steps = 0;
+        while anim.step_with_scroll(0.016, None, Some(4.0), false) && steps < 60 {
+            steps += 1;
+        }
+        assert!((anim.scroll_visual - 4.0).abs() < 0.01);
+        assert!(!anim.is_animating_with_scroll(None, Some(4.0)));
     }
 }

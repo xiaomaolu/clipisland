@@ -16,6 +16,7 @@ pub mod notifications;
 pub mod ocr;
 pub mod paste;
 pub mod settings_window;
+pub mod shell_icons;
 pub mod tray;
 pub mod trigger_overlay;
 pub mod typography;
