@@ -37,7 +37,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -54,8 +54,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, GetStockObject, MonitorFromPoint, ScreenToClient, DEFAULT_GUI_FONT,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromPoint, ScreenToClient,
+    DEFAULT_GUI_FONT, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
@@ -80,18 +80,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, HWND_BOTTOM, HWND_NOTOPMOST, IDC_ARROW, IDC_HAND,
-    IDC_SIZEALL, IDC_SIZENWSE, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MA_NOACTIVATE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HWND_BOTTOM, HWND_NOTOPMOST,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENWSE, IsWindowVisible, KillTimer, LoadCursorW,
+    LoadIconW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, MSG, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFONT, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
 };
 
 pub const WM_DESKTOP_ZONES_UPDATED: u32 = WM_APP + 27;
@@ -135,6 +136,8 @@ const MENU_ZONE_TOGGLE_MINIMAL: usize = 0x22C;
 const MENU_ZONE_RENAME: usize = 0x22D;
 const MENU_ZONE_ADD_CUSTOM: usize = 0x22E;
 const MENU_ZONE_DELETE: usize = 0x22F;
+const MENU_ZONE_ROLLUP_ALL: usize = 0x230;
+const MENU_ZONE_EXPAND_ALL: usize = 0x231;
 
 static NATIVE_ICONS_HIDDEN_BY_US: AtomicBool = AtomicBool::new(false);
 
@@ -583,58 +586,80 @@ pub fn resolve_desktop_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
     (user, public)
 }
 
-unsafe fn find_desktop_defview_and_listview() -> Option<(HWND, HWND)> {
-    if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
-        if let Ok(defview) =
-            FindWindowExW(Some(&progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
-        {
-            if !defview.is_invalid() {
-                if let Ok(lv) =
-                    FindWindowExW(Some(&defview), None, w!("SysListView32"), PCWSTR::null())
-                {
-                    if !lv.is_invalid() {
-                        return Some((defview, lv));
-                    }
+unsafe fn child_defview_listview(parent: HWND) -> Option<(HWND, HWND)> {
+    if let Ok(defview) = FindWindowExW(Some(&parent), None, w!("SHELLDLL_DefView"), PCWSTR::null()) {
+        if !defview.is_invalid() {
+            if let Ok(lv) =
+                FindWindowExW(Some(&defview), None, w!("SysListView32"), PCWSTR::null())
+            {
+                if !lv.is_invalid() {
+                    return Some((defview, lv));
                 }
             }
-        }
-    }
-    let mut worker = HWND::default();
-    loop {
-        match FindWindowExW(None, Some(&worker), w!("WorkerW"), PCWSTR::null()) {
-            Ok(next) if !next.is_invalid() => {
-                worker = next;
-                if let Ok(defview) =
-                    FindWindowExW(Some(&worker), None, w!("SHELLDLL_DefView"), PCWSTR::null())
-                {
-                    if !defview.is_invalid() {
-                        if let Ok(lv) =
-                            FindWindowExW(Some(&defview), None, w!("SysListView32"), PCWSTR::null())
-                        {
-                            if !lv.is_invalid() {
-                                return Some((defview, lv));
-                            }
-                        }
-                    }
-                }
-            }
-            _ => break,
         }
     }
     None
 }
 
+unsafe extern "system" fn enum_find_desktop_defview(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let slot = &mut *(lparam.0 as *mut Option<(HWND, HWND)>);
+    if let Some(found) = child_defview_listview(hwnd) {
+        *slot = Some(found);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+unsafe fn find_desktop_defview_and_listview() -> Option<(HWND, HWND)> {
+    if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
+        if let Some(found) = child_defview_listview(progman) {
+            return Some(found);
+        }
+    }
+    let mut found: Option<(HWND, HWND)> = None;
+    let _ = EnumWindows(
+        Some(enum_find_desktop_defview),
+        LPARAM(&mut found as *mut _ as isize),
+    );
+    found
+}
+
 /// Safely and idempotently toggles Windows' built-in desktop icons without DLL injection.
+/// First uses Explorer's native toggle command (`0x7402`), then verifies `IsWindowVisible`
+/// and applies `ShowWindow(SW_HIDE / SW_SHOW)` fallback on Windows 11 builds where the
+/// command alone does not update the ListView visibility immediately.
 pub fn set_native_desktop_icons_visible(visible: bool) {
     unsafe {
         if let Some((defview, listview)) = find_desktop_defview_and_listview() {
             let currently_visible = IsWindowVisible(listview).as_bool();
             if currently_visible != visible {
                 let _ = SendMessageW(defview, WM_COMMAND, WPARAM(0x7402), LPARAM(0));
+                // Verify visibility actually changed (some Win11 23H2/24H2 builds ignore 0x7402
+                // when Progman/WorkerW is split or when invoked from non-Explorer processes).
+                if IsWindowVisible(listview).as_bool() != visible {
+                    let _ = ShowWindow(listview, if visible { SW_SHOW } else { SW_HIDE });
+                    let _ = InvalidateRect(defview, None, true);
+                }
             }
             NATIVE_ICONS_HIDDEN_BY_US.store(!visible, Ordering::SeqCst);
         }
     }
+}
+
+/// Returns the primary monitor work area `(left, top, right, bottom)` in logical screen pixels.
+pub fn primary_work_area() -> (i32, i32, i32, i32) {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let r = mi.rcWork;
+            return (r.left, r.top, r.right, r.bottom);
+        }
+    }
+    (0, 0, 1920, 1040)
 }
 
 /// Emergency/explicit restore of Windows native desktop icons.
@@ -2105,6 +2130,8 @@ impl ZoneCtx {
                 self.cfg.minimal_bg,
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            add_item(MENU_ZONE_ROLLUP_ALL, "一键全部卷帘折叠", false);
+            add_item(MENU_ZONE_EXPAND_ALL, "一键全部展开", false);
             add_item(MENU_ZONE_REFRESH, "立即刷新桌面文件", false);
             add_item(MENU_ZONE_RESET_LAYOUT, "重置默认 4 分区布局", false);
             add_item(MENU_ZONE_RESTORE_ICONS, "恢复系统原生桌面图标", false);
@@ -2129,6 +2156,8 @@ impl ZoneCtx {
                     self.set_rollup_target(self.want_expanded());
                     island_window::update_desktop_zone_config(self.cfg.clone());
                 }
+                MENU_ZONE_ROLLUP_ALL => island_window::set_all_desktop_zones_rolled_up(true),
+                MENU_ZONE_EXPAND_ALL => island_window::set_all_desktop_zones_rolled_up(false),
                 MENU_ZONE_RENAME => {
                     if let Some(new_title) = prompt_rename_zone(self.hwnd, &self.cfg.title) {
                         self.cfg.title = new_title;

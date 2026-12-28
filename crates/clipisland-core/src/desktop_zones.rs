@@ -298,6 +298,7 @@ pub struct DesktopZonesConfig {
     pub enabled: bool,
     /// When true (and `enabled == true`), hides Windows' native desktop icons so zones
     /// take over cleanly; always automatically restored on disable or graceful app exit.
+    #[serde(default = "default_true")]
     pub hide_native_icons: bool,
     /// Hovering a rolled-up ("卷帘折叠") zone header smoothly peeks its contents.
     #[serde(default = "default_true")]
@@ -314,7 +315,7 @@ impl Default for DesktopZonesConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            hide_native_icons: false,
+            hide_native_icons: true,
             hover_peek_rolled_up: true,
             zones: default_desktop_zones(),
             manual_overrides: HashMap::new(),
@@ -356,6 +357,42 @@ impl DesktopZonesConfig {
             }
         }
         self.normalize();
+    }
+
+    /// Arranges all zones in a clean non-overlapping grid fitted to the monitor work area.
+    pub fn layout_for_work_area(&mut self, left: i32, top: i32, right: i32, bottom: i32) {
+        if self.zones.is_empty() {
+            self.zones = default_desktop_zones();
+        }
+        let work_w = (right - left).max(640);
+        let work_h = (bottom - top).max(480);
+        let margin_x = 24;
+        let margin_top = 56;
+        let margin_bot = 24;
+        let gap = 14;
+        let cols = if self.zones.len() <= 2 { 1 } else { 2 };
+        let rows = self.zones.len().div_ceil(cols).max(1) as i32;
+        let zone_w = ((work_w - margin_x * 2 - gap * (cols as i32 - 1)) / 4).clamp(248, 300);
+        let avail_h = (work_h - margin_top - margin_bot - gap * (rows - 1)).max(rows * ZONE_MIN_HEIGHT);
+        let zone_h = (avail_h / rows).clamp(210, 310);
+
+        for (idx, z) in self.zones.iter_mut().enumerate() {
+            let col = (idx % cols) as i32;
+            let row = (idx / cols) as i32;
+            z.x = left + margin_x + col * (zone_w + gap);
+            z.y = top + margin_top + row * (zone_h + gap);
+            z.width = zone_w;
+            z.height = zone_h;
+            z.rolled_up = false;
+        }
+        self.normalize();
+    }
+
+    /// Sets roll-up ("卷帘折叠") state on every configured zone at once.
+    pub fn set_all_rolled_up(&mut self, rolled_up: bool) {
+        for z in &mut self.zones {
+            z.rolled_up = rolled_up;
+        }
     }
 
     pub fn add_custom_zone(&mut self, title: String) -> Option<String> {

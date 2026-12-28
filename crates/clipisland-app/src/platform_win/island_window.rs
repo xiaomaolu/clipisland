@@ -47,6 +47,7 @@ use crate::platform_win::settings_window::{
     WM_SETTINGS_APPLIED, WM_SETTINGS_HOTKEY_RECORDING, WidgetLaunch,
 };
 use crate::platform_win::shell_icons::{self, WM_SHELL_ICON_READY};
+use crate::platform_win::sys_monitor::{self, WM_SYS_SAMPLE};
 use crate::platform_win::tray::{
     TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_DESKTOP_WIDGETS, MENU_ID_DESKTOP_ZONES,
     MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON, MENU_ID_OPEN, MENU_ID_PAUSE,
@@ -61,11 +62,12 @@ use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
 use crate::platform_win::updater::{
     apply_staged_update, UpdateEvent, UpdateWorker, WM_UPDATE_EVENT,
 };
+use crate::platform_win::weather_monitor::{self, WM_WEATHER_UPDATED};
 use crate::ui_model::{
     format_bytes, format_relative_time, lerp, FilterTab, HoverTarget, IslandUiModel, IslandView,
     NotifFilter, RowAction, ThemePalette, UiRadius,
 };
-use clipisland_core::config::AppConfig;
+use clipisland_core::config::{AppConfig, IslandPillMode};
 use clipisland_core::desktop_zones::DesktopZoneConfig;
 use clipisland_core::model::{ClipboardItem, ItemType};
 use clipisland_core::notifications::{
@@ -78,7 +80,9 @@ use clipisland_core::smart::{
 use clipisland_core::storage::{SqliteStorage, StorageLayout};
 use clipisland_core::trigger::{EdgeTriggerStateMachine, IslandVisibility, TriggerAction};
 use clipisland_core::updater::{UpdateState, RELEASES_PAGE_URL};
-use clipisland_core::widgets::{DesktopWidgetConfig, WidgetElement, WidgetKind};
+use clipisland_core::widgets::{
+    format_speed_rate, DesktopWidgetConfig, SpeedUnit, WidgetElement, WidgetKind,
+};
 use clipisland_core::ClipIslandEngine;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -493,6 +497,9 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         APP.with(|slot| {
             if let Some(rt) = slot.borrow_mut().as_mut() {
                 configure_net_monitor(rt);
+                if refresh_pill_live_telemetry(rt) {
+                    render_and_present(rt);
+                }
             }
         });
         // Zero idle polling timers: fullscreen/RDP is driven by WinEventHook and animations by DwmFlush VSync!
@@ -507,6 +514,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             DispatchMessageW(&msg);
         }
 
+        sys_monitor::configure(false, HWND::default(), 1_000);
         close_trigger_overlay();
         close_settings_window();
         desktop_widgets::shutdown();
@@ -799,7 +807,8 @@ fn refresh_notifications_view(rt: &mut AppRuntime) {
     } else {
         ""
     };
-    rt.ui.notifications = rt.notif_feed.filtered(unread_only, query);
+    let group_dups = rt.engine.config().notifications.group_duplicates;
+    rt.ui.notifications = rt.notif_feed.filtered_grouped(unread_only, query, group_dups);
     rt.ui.unread_notifications = rt.notif_feed.unread_count();
     rt.ui.clamp_notif_selection();
 }
@@ -859,7 +868,7 @@ fn dismiss_notif_banner(rt: &mut AppRuntime) {
 }
 
 fn copy_notification_item(rt: &mut AppRuntime, notif: &SystemNotification, prefer_otp: bool) {
-    rt.notif_feed.mark_read(notif.id);
+    rt.notif_feed.mark_read_ids(&notif.effective_ids());
     refresh_notifications_view(rt);
     let (payload, toast) = if prefer_otp {
         if let Some(ref otp) = notif.otp_code {
@@ -1473,8 +1482,9 @@ fn open_desktop_settings_from_runtime(_rt: &AppRuntime) {
 
 /// Saves a desktop-card detail edit back to its rightful target (fixed network card or user card).
 pub(super) fn open_new_widget_detail_by_kind(kind: WidgetKind) {
-    if kind == WidgetKind::Text {
-        launch_desktop_settings(WidgetLaunch::NewText);
+    match kind {
+        WidgetKind::Network => launch_desktop_settings(WidgetLaunch::EditNetwork),
+        other => launch_desktop_settings(WidgetLaunch::NewCard(other)),
     }
 }
 
@@ -1519,13 +1529,12 @@ pub(super) fn open_widget_detail_by_id(id: &str) {
 
 thread_local! {
     static PREVIEW_NET_IF: std::cell::RefCell<Option<i32>> = const { std::cell::RefCell::new(None) };
+    static PREVIEW_SYS_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While the settings detail view previews a network module, keeps the sampler running for it.
 pub(super) fn set_widget_preview_net_demand(scope: Option<i32>) {
     PREVIEW_NET_IF.with(|s| *s.borrow_mut() = scope);
-    // `try_borrow` guards against re-entrant calls made while a main-window handler already
-    // holds `APP` mutably (next WM_WIDGET_NET_SAMPLE tick converges via configure_net_monitor).
     APP.with(|slot| {
         if let Ok(slot_ref) = slot.try_borrow() {
             if let Some(ref rt) = *slot_ref {
@@ -1535,43 +1544,155 @@ pub(super) fn set_widget_preview_net_demand(scope: Option<i32>) {
     });
 }
 
-/// Computes sampling demand from the fixed network card + active settings preview.
-fn configure_net_monitor(rt: &AppRuntime) {
-    let Some(ref mon) = rt.net_monitor else {
-        return;
+/// While the settings detail view previews a SystemMonitor card, keeps sys_monitor active.
+pub(super) fn set_widget_preview_sys_demand(active: bool) {
+    PREVIEW_SYS_ACTIVE.with(|c| c.set(active));
+    APP.with(|slot| {
+        if let Ok(slot_ref) = slot.try_borrow() {
+            if let Some(ref rt) = *slot_ref {
+                configure_net_monitor(rt);
+            }
+        }
+    });
+}
+
+/// Forces an immediate async weather refresh for `city` (empty = auto IP locate).
+pub(super) fn refresh_weather_city(city: &str) {
+    APP.with(|slot| {
+        if let Ok(slot_ref) = slot.try_borrow() {
+            if let Some(ref rt) = *slot_ref {
+                weather_monitor::refresh(city, rt.hwnd);
+            }
+        }
+    });
+}
+
+fn compact_speed_short(bps: f64) -> String {
+    let s = format_speed_rate(bps, SpeedUnit::Auto);
+    s.replace(" MB/s", "M")
+        .replace(" KB/s", "K")
+        .replace(" GB/s", "G")
+        .replace(" B/s", "B")
+}
+
+/// Formats the collapsed Dynamic Island pill's live telemetry readout according to `trigger.pill_mode`.
+fn refresh_pill_live_telemetry(rt: &mut AppRuntime) -> bool {
+    let trig = &rt.engine.config().trigger;
+    if !trig.show_icon {
+        return rt.ui.set_pill_live_text(None);
+    }
+    let effective_mode = match trig.pill_mode {
+        IslandPillMode::Cycle => {
+            let secs = chrono::Utc::now().timestamp().max(0) as u64;
+            match (secs / 6) % 3 {
+                0 => IslandPillMode::SysMonitor,
+                1 => IslandPillMode::NetSpeed,
+                _ => IslandPillMode::Weather,
+            }
+        }
+        other => other,
     };
+
+    let text = match effective_mode {
+        IslandPillMode::Icon => None,
+        IslandPillMode::SysMonitor => {
+            let s = sys_monitor::snapshot();
+            if s.has_sample {
+                Some(format!("CPU {:.0}% · 内存 {:.0}%", s.cpu_percent.round(), s.mem_percent.round()))
+            } else {
+                Some("CPU — · 内存 —".to_string())
+            }
+        }
+        IslandPillMode::NetSpeed => {
+            let st = net_monitor::scope_stats(0);
+            if st.has_sample {
+                Some(format!("↓ {}  ↑ {}", compact_speed_short(st.rx_bps), compact_speed_short(st.tx_bps)))
+            } else {
+                Some("↓ 0B  ↑ 0B".to_string())
+            }
+        }
+        IslandPillMode::Weather => {
+            let city = rt
+                .engine
+                .config()
+                .desktop_widgets
+                .visible_weather_cities()
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let w = weather_monitor::snapshot(&city, rt.hwnd);
+            if w.ready {
+                let loc = if w.city.is_empty() { "本地" } else { w.city.as_str() };
+                Some(format!("{} {} {}", loc, w.condition_label, w.format_temp(false)))
+            } else {
+                Some("天气获取中…".to_string())
+            }
+        }
+        IslandPillMode::Cycle => None,
+    };
+    rt.ui.set_pill_live_text(text)
+}
+
+/// Computes sampling demand across Network, SystemMonitor, and Weather monitors from
+/// visible desktop cards, active settings preview, and the collapsed Dynamic Island pill mode.
+fn configure_net_monitor(rt: &AppRuntime) {
     let cfg = rt.engine.config();
     let dw = &cfg.desktop_widgets;
     let nc = &dw.network_card;
-    let mut scopes: Vec<i32> = Vec::new();
-    let mut min_interval_ms: u32 = 60_000;
-    if dw.enabled && nc.visible {
-        scopes.push(nc.net_if_index);
-        min_interval_ms = nc.refresh_interval_ms;
-    }
-    if let Some(preview_scope) = PREVIEW_NET_IF.with(|s| *s.borrow()) {
-        if !scopes.contains(&preview_scope) {
-            scopes.push(preview_scope);
+    let pill_visible = cfg.trigger.show_icon;
+    let pill_mode = cfg.trigger.pill_mode;
+
+    if let Some(ref mon) = rt.net_monitor {
+        let mut scopes: Vec<i32> = Vec::new();
+        let mut min_interval_ms: u32 = 60_000;
+        if dw.enabled && nc.visible {
+            scopes.push(nc.net_if_index);
+            min_interval_ms = nc.refresh_interval_ms;
         }
-        min_interval_ms = min_interval_ms.min(1_000);
-    }
-    let interval_ms = if scopes.is_empty() { 1_000 } else { min_interval_ms.clamp(500, 60_000) };
-    let traffic = net_monitor::TrafficRule {
-        mode: nc.traffic_mode,
-        cycle_hours: nc.cycle_hours,
-        reset_at: nc.traffic_reset_at,
-    };
-    // Latency / adapter-info probing only runs when visible or previewed.
-    let mut probe_scopes: Vec<i32> = Vec::new();
-    if dw.enabled && nc.visible && (nc.show_info() || nc.show_probe()) {
-        probe_scopes.push(nc.net_if_index);
-    }
-    if let Some(preview_scope) = PREVIEW_NET_IF.with(|s| *s.borrow()) {
-        if !probe_scopes.contains(&preview_scope) {
-            probe_scopes.push(preview_scope);
+        if pill_visible && pill_mode.needs_net() {
+            if !scopes.contains(&0) {
+                scopes.push(0);
+            }
+            min_interval_ms = min_interval_ms.min(1_000);
         }
+        if let Some(preview_scope) = PREVIEW_NET_IF.with(|s| *s.borrow()) {
+            if !scopes.contains(&preview_scope) {
+                scopes.push(preview_scope);
+            }
+            min_interval_ms = min_interval_ms.min(1_000);
+        }
+        let interval_ms = if scopes.is_empty() { 1_000 } else { min_interval_ms.clamp(500, 60_000) };
+        let traffic = net_monitor::TrafficRule {
+            mode: nc.traffic_mode,
+            cycle_hours: nc.cycle_hours,
+            reset_at: nc.traffic_reset_at,
+        };
+        let mut probe_scopes: Vec<i32> = Vec::new();
+        if dw.enabled && nc.visible && (nc.show_info() || nc.show_probe()) {
+            probe_scopes.push(nc.net_if_index);
+        }
+        if let Some(preview_scope) = PREVIEW_NET_IF.with(|s| *s.borrow()) {
+            if !probe_scopes.contains(&preview_scope) {
+                probe_scopes.push(preview_scope);
+            }
+        }
+        mon.configure(scopes, probe_scopes, interval_ms, cfg.resolve_data_dir(), traffic);
     }
-    mon.configure(scopes, probe_scopes, interval_ms, cfg.resolve_data_dir(), traffic);
+
+    // On-demand SystemMonitor (CPU / RAM / Disk / Uptime)
+    let need_sys = dw.any_visible_system_monitor()
+        || (pill_visible && pill_mode.needs_sys())
+        || PREVIEW_SYS_ACTIVE.with(|c| c.get());
+    sys_monitor::configure(need_sys, rt.hwnd, 1_000);
+
+    // On-demand Weather cache hydration (20-min TTL, 0% idle CPU)
+    let mut weather_cities = dw.visible_weather_cities();
+    if pill_visible && pill_mode.needs_weather() && weather_cities.is_empty() {
+        weather_cities.push(String::new());
+    }
+    for city in weather_cities {
+        let _ = weather_monitor::snapshot(&city, rt.hwnd);
+    }
 }
 
 /// Immediate "重新小计" action triggered from the card button or context menu.
@@ -1709,8 +1830,16 @@ pub(super) fn clear_desktop_zone_override(key: &str) {
 }
 
 pub(super) fn reset_desktop_zones_layout() {
+    let (l, t, r, b) = desktop_zones::primary_work_area();
     let _ = apply_app_config_change(|cfg| {
         cfg.desktop_zones.reset_default_layout();
+        cfg.desktop_zones.layout_for_work_area(l, t, r, b);
+    });
+}
+
+pub(super) fn set_all_desktop_zones_rolled_up(rolled_up: bool) {
+    let _ = apply_app_config_change(|cfg| {
+        cfg.desktop_zones.set_all_rolled_up(rolled_up);
     });
 }
 
@@ -2151,6 +2280,7 @@ unsafe extern "system" fn wnd_proc(
                             refresh_list(rt);
                             refresh_notifications_view(rt);
                             refresh_shelf_view(rt);
+                            let _ = refresh_pill_live_telemetry(rt);
                             render_and_present(rt);
                             sync_window_visibility_and_passthrough(rt);
                             if rt.trigger_overlay_open {
@@ -2348,9 +2478,48 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     configure_net_monitor(rt);
+                    if refresh_pill_live_telemetry(rt)
+                        && rt.ui.visibility == IslandVisibility::Pill
+                        && rt.ui.anim.toast_t < 0.05
+                        && !rt.ui.has_active_notif_banner()
+                    {
+                        render_and_present(rt);
+                    }
                 }
             });
             desktop_widgets::refresh_network_cards();
+            widget_detail_view::invalidate_preview();
+            LRESULT(0)
+        }
+        WM_SYS_SAMPLE => {
+            APP.with(|slot| {
+                if let Some(rt) = slot.borrow_mut().as_mut() {
+                    if refresh_pill_live_telemetry(rt)
+                        && rt.ui.visibility == IslandVisibility::Pill
+                        && rt.ui.anim.toast_t < 0.05
+                        && !rt.ui.has_active_notif_banner()
+                    {
+                        render_and_present(rt);
+                    }
+                }
+            });
+            desktop_widgets::refresh_system_monitor_cards();
+            widget_detail_view::invalidate_preview();
+            LRESULT(0)
+        }
+        WM_WEATHER_UPDATED => {
+            APP.with(|slot| {
+                if let Some(rt) = slot.borrow_mut().as_mut() {
+                    if refresh_pill_live_telemetry(rt)
+                        && rt.ui.visibility == IslandVisibility::Pill
+                        && rt.ui.anim.toast_t < 0.05
+                        && !rt.ui.has_active_notif_banner()
+                    {
+                        render_and_present(rt);
+                    }
+                }
+            });
+            desktop_widgets::refresh_weather_cards();
             widget_detail_view::invalidate_preview();
             LRESULT(0)
         }
@@ -3214,7 +3383,7 @@ unsafe extern "system" fn wnd_proc(
                             }
                         } else if vk == VK_DELETE.0 && rt.ui.search_query.is_empty() {
                             if let Some(notif) = rt.ui.selected_notification().cloned() {
-                                rt.notif_feed.dismiss(notif.id);
+                                rt.notif_feed.dismiss_ids(&notif.effective_ids());
                                 refresh_notifications_view(rt);
                                 render_and_present(rt);
                             }
@@ -3930,7 +4099,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                         let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                         if y >= cy_bot - 34.0 && y <= cy_bot - 6.0 {
                             if in_card_x >= cw - 30.0 && in_card_x <= cw - 6.0 {
-                                rt.notif_feed.dismiss(notif.id);
+                                rt.notif_feed.dismiss_ids(&notif.effective_ids());
                                 refresh_notifications_view(rt);
                                 render_and_present(rt);
                                 return;
@@ -3950,7 +4119,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
             if let Some(notif) = rt.ui.notifications.get(idx).cloned() {
                 rt.ui.notif_selected_index = idx;
                 if x >= ew - 40.0 && x <= ew - 14.0 {
-                    rt.notif_feed.dismiss(notif.id);
+                    rt.notif_feed.dismiss_ids(&notif.effective_ids());
                     refresh_notifications_view(rt);
                     render_and_present(rt);
                 } else if notif.otp_code.is_some() && x >= ew - 124.0 && x <= ew - 46.0 {
@@ -4558,8 +4727,14 @@ fn render_and_present(app: &mut AppRuntime) {
             )
             .unwrap_or_else(|| b_ok.clone());
 
-            // Dead-center ClipIsland signature mark inside 64x32 capsule; glides left on toast
-            let icon_x = lerp(ox + iw * 0.5 - 8.0, ox + 14.0, toast_e);
+            // Dead-center ClipIsland signature mark in icon-only mode; sits on the left when
+            // live telemetry data or a transient toast is displayed.
+            let has_live = app.ui.pill_live_text.is_some();
+            let icon_x = if has_live {
+                ox + 12.0
+            } else {
+                lerp(ox + iw * 0.5 - 8.0, ox + 14.0, toast_e)
+            };
             let icon_y = oy + (ih - 16.0) * 0.5;
             draw_brand_mark(&rt, icon_x, icon_y, &b_p_icon, &b_p_clasp, &b_p_lines, stroke);
 
@@ -4583,7 +4758,30 @@ fn render_and_present(app: &mut AppRuntime) {
                 &b_p_dot,
             );
 
-            // Live-Activity transient toast label ONLY while toast is active (never when idle!)
+            // Live telemetry readout on the collapsed island pill (cross-fades smoothly under toast)
+            if toast_e < 0.85 {
+                if let Some(ref live_txt) = app.ui.pill_live_text {
+                    let live_alpha = (1.0 - toast_e * 1.25).clamp(0.0, 1.0) * pill_alpha;
+                    if live_alpha > 0.02 {
+                        let b_live = make_brush(&rt, scale_alpha(pal.ink_primary, live_alpha))
+                            .unwrap_or_else(|| b_ink1.clone());
+                        draw_text(
+                            &rt,
+                            &d2d.font_small,
+                            live_txt,
+                            D2D_RECT_F {
+                                left: ox + 36.0,
+                                top: oy + (ih - 16.0) * 0.5 + 0.5,
+                                right: ox + iw - 12.0,
+                                bottom: oy + ih - 4.0,
+                            },
+                            &b_live,
+                        );
+                    }
+                }
+            }
+
+            // Live-Activity transient toast label while toast is active
             if toast_e > 0.05 {
                 if let Some(ref msg) = app.ui.toast_message {
                     let toast_alpha = ((toast_e - 0.15) / 0.85).clamp(0.0, 1.0) * pill_alpha;
@@ -5703,9 +5901,24 @@ fn render_and_present(app: &mut AppRuntime) {
                         } else {
                             &b_card_bg
                         };
+                        // Subtle stacked under-card layer when repetitive notifications are folded
+                        if notif.repeat_count > 1 {
+                            let stack_rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: cx + 7.0,
+                                    top: card_bot - 6.0,
+                                    right: cx + cw - 7.0,
+                                    bottom: card_bot + 4.0,
+                                },
+                                radiusX: UiRadius::CONTROL,
+                                radiusY: UiRadius::CONTROL,
+                            };
+                            rt.FillRoundedRectangle(&stack_rr, &b_hover);
+                            rt.DrawRoundedRectangle(&stack_rr, &b_card_border, 0.7, None);
+                        }
                         rt.FillRoundedRectangle(&card_rr, fill_brush);
 
-                        // Top meta: unread indicator + app name + relative time
+                        // Top meta: unread indicator + app name + stack badge + relative time
                         let mut app_left = cx + 12.0;
                         if !notif.read {
                             rt.FillEllipse(
@@ -5722,10 +5935,15 @@ fn render_and_present(app: &mut AppRuntime) {
                             app_left = cx + 25.0;
                         }
                         let rel_time = format_relative_time(notif.arrived_at_ms, now_ms);
+                        let app_label = if notif.repeat_count > 1 {
+                            format!("{} ×{}", notif.app_name, notif.repeat_count)
+                        } else {
+                            notif.app_name.clone()
+                        };
                         draw_text(
                             &rt,
                             &d2d.font_small,
-                            &notif.app_name,
+                            &app_label,
                             D2D_RECT_F {
                                 left: app_left,
                                 top: card_top + 10.0,
@@ -5957,13 +6175,18 @@ fn render_and_present(app: &mut AppRuntime) {
                             ox + ew - 18.0
                         };
 
-                        // Row 1: Title (or app name) + source app tag
-                        let title_line = if notif.title.is_empty() {
+                        // Row 1: Title (or app name) + source app tag + repeat stack count
+                        let base_title = if notif.title.is_empty() {
                             notif.app_name.clone()
                         } else if notif.title == notif.app_name {
                             notif.title.clone()
                         } else {
                             format!("{} · {}", notif.app_name, notif.title)
+                        };
+                        let title_line = if notif.repeat_count > 1 {
+                            format!("{base_title}  ×{}", notif.repeat_count)
+                        } else {
+                            base_title
                         };
                         draw_text(
                             &rt,
@@ -5980,10 +6203,15 @@ fn render_and_present(app: &mut AppRuntime) {
 
                         // Row 2: Body preview + relative time
                         let rel_time = format_relative_time(notif.arrived_at_ms, now_ms);
-                        let sub_line = if notif.body.is_empty() {
-                            format!("{rel_time}   点击复制")
+                        let stack_prefix = if notif.repeat_count > 1 {
+                            format!("已聚合 {} 条 · ", notif.repeat_count)
                         } else {
-                            format!("{}   ·   {rel_time}", notif.body)
+                            String::new()
+                        };
+                        let sub_line = if notif.body.is_empty() {
+                            format!("{stack_prefix}{rel_time}   点击复制")
+                        } else {
+                            format!("{stack_prefix}{}   ·   {rel_time}", notif.body)
                         };
                         draw_text(
                             &rt,

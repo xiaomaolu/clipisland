@@ -28,9 +28,34 @@ pub struct SystemNotification {
     pub arrived_at_ms: i64,
     /// Whether the user has read this notification inside ClipIsland.
     pub read: bool,
+    /// Number of repetitive notifications folded into this stack card (`1` = ungrouped).
+    pub repeat_count: usize,
+    /// All underlying notification IDs belonging to this card (for group read/dismiss).
+    pub grouped_ids: Vec<i64>,
 }
 
 impl SystemNotification {
+    /// Stable grouping key used to stack repetitive notifications from the same app + topic.
+    pub fn dedup_key(&self) -> String {
+        let app = self.app_name.trim().to_ascii_lowercase();
+        let title = flatten_whitespace(&self.title).to_ascii_lowercase();
+        if !title.is_empty() {
+            format!("{app}\x1f{title}")
+        } else {
+            let body = flatten_whitespace(&self.body).to_ascii_lowercase();
+            format!("{app}\x1f{body}")
+        }
+    }
+
+    /// Returns all IDs represented by this notification card (always non-empty).
+    pub fn effective_ids(&self) -> Vec<i64> {
+        if self.grouped_ids.is_empty() {
+            vec![self.id]
+        } else {
+            self.grouped_ids.clone()
+        }
+    }
+
     /// Text placed on the clipboard when the user clicks to copy the full notification.
     pub fn copyable_text(&self) -> String {
         match (self.title.trim().is_empty(), self.body.trim().is_empty()) {
@@ -503,6 +528,8 @@ pub fn read_wpn_notifications(
             otp_code,
             arrived_at_ms: filetime_to_unix_ms(arrival_ft),
             read: false,
+            repeat_count: 1,
+            grouped_ids: vec![id],
         });
     }
     Ok(out)
@@ -576,7 +603,16 @@ impl NotificationFeed {
                 existing.read = was_read || self.read_ids.contains(&existing.id);
             } else {
                 if !initial_pass && is_new {
-                    newly_arrived.push(item.clone());
+                    // Suppress duplicate live-banner popups when identical app+title+body arrives within 30s.
+                    let is_recent_exact_dup = self.items.iter().any(|prev| {
+                        (item.arrived_at_ms - prev.arrived_at_ms).abs() <= 30_000
+                            && prev.app_name.eq_ignore_ascii_case(&item.app_name)
+                            && prev.title.trim() == item.title.trim()
+                            && prev.body.trim() == item.body.trim()
+                    });
+                    if !is_recent_exact_dup {
+                        newly_arrived.push(item.clone());
+                    }
                 }
                 self.items.push(item);
             }
@@ -621,8 +657,12 @@ impl NotificationFeed {
             otp_code,
             arrived_at_ms,
             read: false,
+            repeat_count: 1,
+            grouped_ids: vec![id],
         };
         self.items.insert(0, item.clone());
+        self.items
+            .sort_by(|a, b| b.arrived_at_ms.cmp(&a.arrived_at_ms));
         if self.items.len() > self.max_items {
             self.items.truncate(self.max_items);
         }
@@ -655,6 +695,45 @@ impl NotificationFeed {
             .collect()
     }
 
+    /// Returns filtered notifications, optionally stacking/collapsing repetitive messages
+    /// sharing the same app + topic (`dedup_key`) into a single card with `repeat_count` and
+    /// `grouped_ids` pointing to all folded items.
+    pub fn filtered_grouped(
+        &self,
+        unread_only: bool,
+        query: &str,
+        group_duplicates: bool,
+    ) -> Vec<SystemNotification> {
+        let raw = self.filtered(unread_only, query);
+        if !group_duplicates {
+            return raw;
+        }
+        let mut out: Vec<SystemNotification> = Vec::with_capacity(raw.len());
+        let mut index_by_key: HashMap<String, usize> = HashMap::new();
+        for item in raw {
+            let key = item.dedup_key();
+            if let Some(&idx) = index_by_key.get(&key) {
+                let rep = &mut out[idx];
+                rep.repeat_count = rep.repeat_count.saturating_add(1);
+                rep.grouped_ids.push(item.id);
+                if !item.read {
+                    rep.read = false;
+                }
+                if rep.otp_code.is_none() && item.otp_code.is_some() {
+                    rep.otp_code = item.otp_code;
+                }
+            } else {
+                let idx = out.len();
+                let mut rep = item;
+                rep.repeat_count = 1;
+                rep.grouped_ids = vec![rep.id];
+                out.push(rep);
+                index_by_key.insert(key, idx);
+            }
+        }
+        out
+    }
+
     pub fn unread_count(&self) -> usize {
         self.items.iter().filter(|n| !n.read).count()
     }
@@ -668,6 +747,16 @@ impl NotificationFeed {
             }
         }
         false
+    }
+
+    pub fn mark_read_ids(&mut self, ids: &[i64]) -> bool {
+        let mut changed = false;
+        for &id in ids {
+            if self.mark_read(id) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn mark_all_read(&mut self) -> bool {
@@ -687,6 +776,22 @@ impl NotificationFeed {
         let before = self.items.len();
         self.items.retain(|n| n.id != id);
         self.items.len() != before
+    }
+
+    pub fn dismiss_ids(&mut self, ids: &[i64]) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
+        let mut removed = false;
+        for &id in ids {
+            self.dismissed_ids.insert(id);
+            let before = self.items.len();
+            self.items.retain(|n| n.id != id);
+            if self.items.len() != before {
+                removed = true;
+            }
+        }
+        removed
     }
 
     pub fn clear_all(&mut self) -> bool {
@@ -801,5 +906,35 @@ mod tests {
         let snap3 = read_wpn_notifications(&db_path, 50).unwrap();
         assert!(feed.ingest_wpn_snapshot(snap3).is_empty());
         assert_eq!(feed.items().len(), 1);
+    }
+
+    #[test]
+    fn collapses_repetitive_notifications_and_dismisses_group() {
+        let mut feed = NotificationFeed::new(60);
+        feed.push_local("微信", "工作群", "收到 1", 1_000);
+        feed.push_local("微信", "工作群", "收到 2", 2_000);
+        feed.push_local("微信", "工作群", "最新消息 3", 3_000);
+        feed.push_local("飞书", "项目通知", "构建成功", 2_500);
+
+        // Ungrouped preserves all 4 items
+        assert_eq!(feed.filtered_grouped(false, "", false).len(), 4);
+
+        // Grouped collapses the 3 WeChat "工作群" notifications into 1 stacked card
+        let grouped = feed.filtered_grouped(false, "", true);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].app_name, "微信");
+        assert_eq!(grouped[0].body, "最新消息 3");
+        assert_eq!(grouped[0].repeat_count, 3);
+        assert_eq!(grouped[0].grouped_ids.len(), 3);
+        assert!(!grouped[0].read);
+
+        // Marking the grouped card read marks all 3 underlying notifications read
+        assert!(feed.mark_read_ids(&grouped[0].grouped_ids));
+        assert_eq!(feed.unread_count(), 1);
+
+        // Dismissing the grouped card removes all 3 underlying notifications
+        assert!(feed.dismiss_ids(&grouped[0].grouped_ids));
+        assert_eq!(feed.items().len(), 1);
+        assert_eq!(feed.items()[0].app_name, "飞书");
     }
 }
