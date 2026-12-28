@@ -632,6 +632,12 @@ impl IslandUiModel {
         }
         self.preview_override_idx = self.preview_override_idx.and_then(relocate);
         self.hover_preview_candidate = None;
+        if matches!(
+            self.hover,
+            HoverTarget::Row(_) | HoverTarget::RowAction(_, _)
+        ) {
+            self.hover = HoverTarget::None;
+        }
         self.items = items;
         self.total_items = total;
         self.clamp_selection();
@@ -927,5 +933,61 @@ mod tests {
         ui.selected_index = 199;
         ui.move_selection(1);
         assert_eq!(ui.selected_item().unwrap().id, "id-200");
+    }
+
+    #[test]
+    fn horizontal_delete_refills_right_slot_and_clears_hover() {
+        let mut ui = IslandUiModel::default();
+        ui.layout_mode = LayoutMode::Horizontal;
+        ui.replace_results((0..6).map(mock_item).collect(), 6);
+        assert_eq!(ui.visible_rows(), 4);
+
+        // Scroll to the rightmost end: visible cards are [2, 3, 4, 5]
+        ui.scroll_offset = 2;
+        ui.selected_index = 5;
+        ui.hover = HoverTarget::RowAction(5, RowAction::Delete);
+
+        // Delete the rightmost card (id-5): scroll_offset must shift left to 1 so 4 cards [1, 2, 3, 4] stay filled
+        let after_tail_del: Vec<_> = (0..5).map(mock_item).collect();
+        ui.replace_results(after_tail_del, 5);
+        assert_eq!(ui.scroll_offset, 1);
+        assert_eq!(ui.selected_index, 4);
+        assert_eq!(ui.hover, HoverTarget::None);
+        let visible_ids: Vec<_> = ui
+            .items
+            .iter()
+            .skip(ui.scroll_offset)
+            .take(ui.visible_rows())
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(visible_ids, vec!["id-1", "id-2", "id-3", "id-4"]);
+
+        // Delete the leftmost visible card (id-1) while at the end: scroll_offset clamps to 0 -> [0, 2, 3, 4]
+        let after_head_del: Vec<_> = [0, 2, 3, 4].into_iter().map(mock_item).collect();
+        ui.replace_results(after_head_del, 4);
+        assert_eq!(ui.scroll_offset, 0);
+        let visible_ids: Vec<_> = ui
+            .items
+            .iter()
+            .skip(ui.scroll_offset)
+            .take(ui.visible_rows())
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(visible_ids, vec!["id-0", "id-2", "id-3", "id-4"]);
+
+        // Deleting from the middle while not at end pulls following card in from the right
+        ui.replace_results((0..6).map(mock_item).collect(), 6);
+        ui.scroll_offset = 0;
+        let after_mid_del: Vec<_> = [0, 2, 3, 4, 5].into_iter().map(mock_item).collect();
+        ui.replace_results(after_mid_del, 5);
+        assert_eq!(ui.scroll_offset, 0);
+        let visible_ids: Vec<_> = ui
+            .items
+            .iter()
+            .skip(ui.scroll_offset)
+            .take(ui.visible_rows())
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(visible_ids, vec!["id-0", "id-2", "id-3", "id-4"]);
     }
 }
