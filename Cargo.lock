@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "clipisland-app"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
  "clipisland-core",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "clipisland-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes-gcm",
  "chrono",

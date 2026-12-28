@@ -1,5 +1,7 @@
+use crate::kubai_icons::KubaiIcon;
 use crate::platform_win::dwm::{apply_window_material, is_system_dark_mode};
 use crate::platform_win::hotkey::HotkeyRegistrationStatus;
+use crate::platform_win::icons;
 use crate::ui_model::{format_bytes, ThemePalette};
 use clipisland_core::config::{AppConfig, LayoutMode, ThemeMode, TriggerConfig};
 use clipisland_core::model::PerfSnapshot;
@@ -11,8 +13,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -80,6 +82,18 @@ impl SettingsTab {
             SettingsTab::Privacy => "隐私与安全",
             SettingsTab::Perf => "性能诊断",
             SettingsTab::About => "关于与更新",
+        }
+    }
+
+    fn icon(&self) -> KubaiIcon {
+        match self {
+            SettingsTab::Trigger => KubaiIcon::LayoutPanelTop,
+            SettingsTab::Shortcuts => KubaiIcon::Keyboard,
+            SettingsTab::Appearance => KubaiIcon::Palette,
+            SettingsTab::Storage => KubaiIcon::HardDrive,
+            SettingsTab::Privacy => KubaiIcon::ShieldCheck,
+            SettingsTab::Perf => KubaiIcon::Activity,
+            SettingsTab::About => KubaiIcon::CloudDownload,
         }
     }
 }
@@ -194,6 +208,7 @@ struct SettingsD2d {
     _d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
     rt: ID2D1HwndRenderTarget,
+    round_stroke: Option<ID2D1StrokeStyle>,
     font_body: IDWriteTextFormat,
     font_bold: IDWriteTextFormat,
     font_val_right: IDWriteTextFormat,
@@ -489,10 +504,12 @@ fn init_settings_d2d(hwnd: HWND) -> windows::core::Result<SettingsD2d> {
         )?;
         let _ = font_small.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
+        let round_stroke = icons::create_round_stroke_style(&d2d);
         Ok(SettingsD2d {
             _d2d: d2d,
             _dwrite: dwrite,
             rt,
+            round_stroke,
             font_body,
             font_bold,
             font_val_right,
@@ -833,7 +850,13 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            SETTINGS_WIN.with(|slot| *slot.borrow_mut() = None);
+            SETTINGS_WIN.with(|slot| {
+                if let Some(st) = slot.borrow_mut().take() {
+                    if let Some(ref d2d) = st.d2d {
+                        icons::release_factory_cache(&d2d._d2d);
+                    }
+                }
+            });
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -912,17 +935,20 @@ fn paint_settings(st: &SettingsState) {
             None,
         );
 
+        let stroke = d2d.round_stroke.as_ref();
+        icons::draw_brand_mark_sized(rt, 18.0, 18.5, 14.5, &b_ink1, &b_accent, &b_ink2, stroke);
         draw_str(
             rt,
             &d2d.font_small,
             "ClipIsland 设置",
-            D2D_RECT_F { left: 18.0, top: 18.0, right: SIDEBAR_W - 10.0, bottom: 38.0 },
+            D2D_RECT_F { left: 38.0, top: 18.0, right: SIDEBAR_W - 10.0, bottom: 38.0 },
             &b_ink3,
         );
 
         for (i, tab) in SettingsTab::ALL.iter().enumerate() {
             let ty = 46.0 + i as f32 * 36.0;
-            if *tab == st.tab {
+            let active = *tab == st.tab;
+            if active {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: 10.0,
@@ -935,17 +961,27 @@ fn paint_settings(st: &SettingsState) {
                 };
                 rt.FillRoundedRectangle(&rr, &b_sel);
             }
+            icons::draw_kubai_icon(
+                rt,
+                tab.icon(),
+                19.0,
+                ty + 7.5,
+                15.0,
+                if active { &b_accent } else { &b_ink2 },
+                stroke,
+                false,
+            );
             draw_str(
                 rt,
-                if *tab == st.tab { &d2d.font_bold } else { &d2d.font_body },
+                if active { &d2d.font_bold } else { &d2d.font_body },
                 tab.label(),
                 D2D_RECT_F {
-                    left: 20.0,
+                    left: 41.0,
                     top: ty + 6.0,
-                    right: SIDEBAR_W - 20.0,
+                    right: SIDEBAR_W - 18.0,
                     bottom: ty + 28.0,
                 },
-                if *tab == st.tab { &b_ink1 } else { &b_ink2 },
+                if active { &b_ink1 } else { &b_ink2 },
             );
             if *tab == SettingsTab::About && st.update_state.has_available_update() {
                 rt.FillEllipse(

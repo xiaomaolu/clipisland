@@ -137,7 +137,9 @@ pub fn parse_github_release(json_body: &str) -> Result<ReleaseInfo, String> {
         }
         let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
         let lower = name.to_ascii_lowercase();
-        if lower == "clipisland.exe" {
+        if lower == "clipisland.exe"
+            || (lower.starts_with("clipisland") && lower.ends_with(".exe"))
+        {
             exe_asset = Some((name, url, size));
         } else if lower.ends_with("-win-x64-portable.zip")
             || (lower.contains("clipisland") && lower.ends_with(".zip"))
@@ -343,6 +345,32 @@ mod tests {
         assert!(info.is_zip);
         assert_eq!(info.asset_size, 2_800_000);
         assert!(info.release_notes.contains("支持应用内热更新"));
+    }
+
+    #[test]
+    fn parses_github_release_prefers_standalone_exe_over_zip() {
+        let json = r###"{
+            "tag_name": "v0.5.1",
+            "html_url": "https://github.com/xiaomaolu/clipisland/releases/tag/v0.5.1",
+            "body": "Kubai Icons + standalone exe",
+            "assets": [
+                {
+                    "name": "ClipIsland-0.5.1-win-x64-portable.zip",
+                    "browser_download_url": "https://github.com/xiaomaolu/clipisland/releases/download/v0.5.1/ClipIsland-0.5.1-win-x64-portable.zip",
+                    "size": 1500000
+                },
+                {
+                    "name": "ClipIsland-0.5.1-win-x64.exe",
+                    "browser_download_url": "https://github.com/xiaomaolu/clipisland/releases/download/v0.5.1/ClipIsland-0.5.1-win-x64.exe",
+                    "size": 2850000
+                }
+            ]
+        }"###;
+        let info = parse_github_release(json).unwrap();
+        assert_eq!(info.version, "0.5.1");
+        assert!(!info.is_zip);
+        assert_eq!(info.asset_name, "ClipIsland-0.5.1-win-x64.exe");
+        assert_eq!(info.asset_size, 2_850_000);
     }
 
     #[test]

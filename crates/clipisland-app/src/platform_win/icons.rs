@@ -1,12 +1,50 @@
+use crate::kubai_icons::{parse_svg_path, KubaiIcon, LayerRole, PathCmd};
 use clipisland_core::model::{ClipboardItem, ItemType};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use clipisland_core::smart::try_pretty_json;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use windows::core::Interface;
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+    D2D_POINT_2F, D2D_SIZE_F,
+};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_CAP_STYLE_ROUND,
-    D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
+    D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 
-/// Creates a shared Direct2D stroke style with smooth rounded caps & joins so every
-/// 16px vector icon looks crisp and minimalist (no jagged miter corners).
+/// Canonical stroke width in Kubai Icons' 24×24 coordinate space (~1.37 DIP at 16×16).
+const KUBAI_STROKE_WIDTH: f32 = 2.05;
+
+struct CompiledLayer {
+    role: LayerRole,
+    key: &'static str,
+    geom: ID2D1PathGeometry,
+}
+
+struct CachedIcon {
+    _factory: ID2D1Factory,
+    layers: Vec<CompiledLayer>,
+}
+
+thread_local! {
+    static ICON_CACHE: RefCell<HashMap<(usize, KubaiIcon), CachedIcon>> = RefCell::new(HashMap::new());
+}
+
+/// Releases cached Direct2D icon geometries associated with a specific `ID2D1Factory`
+/// (call on secondary window teardown such as `WM_DESTROY` of Settings).
+pub fn release_factory_cache(factory: &ID2D1Factory) {
+    let key_ptr = factory.as_raw() as usize;
+    ICON_CACHE.with(|cache| {
+        cache.borrow_mut().retain(|(fptr, _), _| *fptr != key_ptr);
+    });
+}
+
+/// Creates a shared Direct2D stroke style with smooth rounded caps & joins matching
+/// Kubai Icons' Line style (`stroke-linecap="round"`, `stroke-linejoin="round"`).
 pub fn create_round_stroke_style(factory: &ID2D1Factory) -> Option<ID2D1StrokeStyle> {
     let props = D2D1_STROKE_STYLE_PROPERTIES {
         startCap: D2D1_CAP_STYLE_ROUND,
@@ -19,8 +57,180 @@ pub fn create_round_stroke_style(factory: &ID2D1Factory) -> Option<ID2D1StrokeSt
     unsafe { factory.CreateStrokeStyle(&props, None).ok() }
 }
 
-/// Draws a 16x16 ClipIsland signature brand mark inside the collapsed Dynamic Island pill:
-/// crisp floating clipboard card + luminous accent top-clasp pill + minimal content strokes.
+unsafe fn compile_svg_path(factory: &ID2D1Factory, d: &str) -> Option<ID2D1PathGeometry> {
+    let cmds = parse_svg_path(d).ok()?;
+    let geom = factory.CreatePathGeometry().ok()?;
+    let sink = geom.Open().ok()?;
+    let mut figure_open = false;
+
+    for cmd in cmds {
+        match cmd {
+            PathCmd::MoveTo(x, y) => {
+                if figure_open {
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                sink.BeginFigure(D2D_POINT_2F { x, y }, D2D1_FIGURE_BEGIN_FILLED);
+                figure_open = true;
+            }
+            PathCmd::LineTo(x, y) => {
+                if figure_open {
+                    sink.AddLine(D2D_POINT_2F { x, y });
+                }
+            }
+            PathCmd::CubicTo {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            } => {
+                if figure_open {
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: D2D_POINT_2F { x: c1x, y: c1y },
+                        point2: D2D_POINT_2F { x: c2x, y: c2y },
+                        point3: D2D_POINT_2F { x, y },
+                    });
+                }
+            }
+            PathCmd::ArcTo {
+                rx,
+                ry,
+                x_rot,
+                large_arc,
+                sweep,
+                x,
+                y,
+            } => {
+                if figure_open {
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: D2D_POINT_2F { x, y },
+                        size: D2D_SIZE_F {
+                            width: rx,
+                            height: ry,
+                        },
+                        rotationAngle: x_rot,
+                        sweepDirection: if sweep {
+                            D2D1_SWEEP_DIRECTION_CLOCKWISE
+                        } else {
+                            D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+                        },
+                        arcSize: if large_arc {
+                            D2D1_ARC_SIZE_LARGE
+                        } else {
+                            D2D1_ARC_SIZE_SMALL
+                        },
+                    });
+                }
+            }
+            PathCmd::Close => {
+                if figure_open {
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    figure_open = false;
+                }
+            }
+        }
+    }
+
+    if figure_open {
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    }
+    sink.Close().ok()?;
+    Some(geom)
+}
+
+#[inline]
+fn mul_matrix3x2(a: Matrix3x2, b: Matrix3x2) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: a.M11 * b.M11 + a.M12 * b.M21,
+        M12: a.M11 * b.M12 + a.M12 * b.M22,
+        M21: a.M21 * b.M11 + a.M22 * b.M21,
+        M22: a.M21 * b.M12 + a.M22 * b.M22,
+        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
+        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
+    }
+}
+
+unsafe fn with_cached_layers<F>(rt: &ID2D1RenderTarget, icon: KubaiIcon, f: F)
+where
+    F: FnOnce(&[CompiledLayer]),
+{
+    let Some(factory) = rt.GetFactory().ok() else {
+        return;
+    };
+    let fptr = factory.as_raw() as usize;
+    ICON_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let entry = map.entry((fptr, icon)).or_insert_with(|| {
+            let mut layers = Vec::with_capacity(icon.layers().len());
+            for layer in icon.layers() {
+                if let Some(geom) = compile_svg_path(&factory, layer.path) {
+                    layers.push(CompiledLayer {
+                        role: layer.role,
+                        key: layer.key,
+                        geom,
+                    });
+                }
+            }
+            CachedIcon {
+                _factory: factory.clone(),
+                layers,
+            }
+        });
+        f(&entry.layers);
+    });
+}
+
+/// Renders an authentic Kubai Icons (`icons.kubai.design`) 24×24 Line icon at `(x, y)` scaled
+/// to `size × size` DIPs via cached native Direct2D `ID2D1PathGeometry`.
+pub unsafe fn draw_kubai_icon(
+    rt: &ID2D1RenderTarget,
+    icon: KubaiIcon,
+    x: f32,
+    y: f32,
+    size: f32,
+    brush: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+    fill_shells: bool,
+) {
+    let scale = size / 24.0;
+    let mut prev = Matrix3x2::default();
+    rt.GetTransform(&mut prev);
+    let local = Matrix3x2 {
+        M11: scale,
+        M12: 0.0,
+        M21: 0.0,
+        M22: scale,
+        M31: x,
+        M32: y,
+    };
+    let combined = mul_matrix3x2(local, prev);
+    rt.SetTransform(&combined);
+
+    with_cached_layers(rt, icon, |layers| {
+        for layer in layers {
+            match layer.role {
+                LayerRole::Solid => {
+                    rt.FillGeometry(&layer.geom, brush, None);
+                }
+                LayerRole::Line => {
+                    rt.DrawGeometry(&layer.geom, brush, KUBAI_STROKE_WIDTH, stroke);
+                }
+                LayerRole::Shell => {
+                    if fill_shells {
+                        rt.FillGeometry(&layer.geom, brush, None);
+                    }
+                    rt.DrawGeometry(&layer.geom, brush, KUBAI_STROKE_WIDTH, stroke);
+                }
+            }
+        }
+    });
+
+    rt.SetTransform(&prev);
+}
+
+/// Draws a 16x16 ClipIsland signature brand mark based on Kubai Icons `clipboard`:
+/// continuous superellipse board + luminous accent clasp + crisp content strokes.
 pub unsafe fn draw_brand_mark(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -30,83 +240,55 @@ pub unsafe fn draw_brand_mark(
     line_brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    // Floating card body
-    let body = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: x + 2.0,
-            top: y + 4.0,
-            right: x + 14.0,
-            bottom: y + 15.2,
-        },
-        radiusX: 2.6,
-        radiusY: 2.6,
-    };
-    rt.DrawRoundedRectangle(&body, card_brush, 1.45, stroke);
-
-    // Subtle content lines inside the card
-    rt.DrawLine(
-        D2D_POINT_2F { x: x + 5.0, y: y + 8.6 },
-        D2D_POINT_2F { x: x + 11.0, y: y + 8.6 },
-        line_brush,
-        1.35,
-        stroke,
-    );
-    rt.DrawLine(
-        D2D_POINT_2F { x: x + 5.0, y: y + 11.6 },
-        D2D_POINT_2F { x: x + 8.8, y: y + 11.6 },
-        line_brush,
-        1.35,
-        stroke,
-    );
-
-    // Signature electric-blue Dynamic Island clasp capsule on top
-    let clasp = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: x + 4.4,
-            top: y + 1.4,
-            right: x + 11.6,
-            bottom: y + 5.0,
-        },
-        radiusX: 1.8,
-        radiusY: 1.8,
-    };
-    rt.FillRoundedRectangle(&clasp, clasp_brush);
+    draw_brand_mark_sized(rt, x, y, 16.0, card_brush, clasp_brush, line_brush, stroke);
 }
 
-/// Draws a 16x16 clipboard icon.
-#[allow(dead_code)]
-pub unsafe fn draw_clipboard(
+/// Draws the ClipIsland signature Kubai `clipboard` brand mark at an arbitrary square `size`.
+pub unsafe fn draw_brand_mark_sized(
     rt: &ID2D1RenderTarget,
     x: f32,
     y: f32,
-    brush: &ID2D1SolidColorBrush,
+    size: f32,
+    card_brush: &ID2D1SolidColorBrush,
+    clasp_brush: &ID2D1SolidColorBrush,
+    line_brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    let body = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: x + 2.0,
-            top: y + 3.2,
-            right: x + 13.5,
-            bottom: y + 15.2,
-        },
-        radiusX: 2.2,
-        radiusY: 2.2,
+    let scale = size / 24.0;
+    let mut prev = Matrix3x2::default();
+    rt.GetTransform(&mut prev);
+    let local = Matrix3x2 {
+        M11: scale,
+        M12: 0.0,
+        M21: 0.0,
+        M22: scale,
+        M31: x,
+        M32: y,
     };
-    let clip = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: x + 5.0,
-            top: y + 1.4,
-            right: x + 10.5,
-            bottom: y + 4.4,
-        },
-        radiusX: 1.2,
-        radiusY: 1.2,
-    };
-    rt.DrawRoundedRectangle(&body, brush, 1.45, stroke);
-    rt.DrawRoundedRectangle(&clip, brush, 1.45, stroke);
+    let combined = mul_matrix3x2(local, prev);
+    rt.SetTransform(&combined);
+
+    with_cached_layers(rt, KubaiIcon::Clipboard, |layers| {
+        for layer in layers {
+            match layer.key {
+                "clip" => {
+                    rt.FillGeometry(&layer.geom, clasp_brush, None);
+                    rt.DrawGeometry(&layer.geom, clasp_brush, KUBAI_STROKE_WIDTH * 0.85, stroke);
+                }
+                "l1" | "l2" => {
+                    rt.DrawGeometry(&layer.geom, line_brush, KUBAI_STROKE_WIDTH, stroke);
+                }
+                _ => {
+                    rt.DrawGeometry(&layer.geom, card_brush, KUBAI_STROKE_WIDTH, stroke);
+                }
+            }
+        }
+    });
+
+    rt.SetTransform(&prev);
 }
 
-/// Draws a 16x16 magnifying glass search icon.
+/// Draws a 16x16 Kubai `search` magnifying glass icon.
 pub unsafe fn draw_search(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -114,26 +296,10 @@ pub unsafe fn draw_search(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    rt.DrawEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: x + 7.2, y: y + 7.2 },
-            radiusX: 4.8,
-            radiusY: 4.8,
-        },
-        brush,
-        1.5,
-        stroke,
-    );
-    rt.DrawLine(
-        D2D_POINT_2F { x: x + 10.8, y: y + 10.8 },
-        D2D_POINT_2F { x: x + 14.2, y: y + 14.2 },
-        brush,
-        1.6,
-        stroke,
-    );
+    draw_kubai_icon(rt, KubaiIcon::Search, x, y, 16.0, brush, stroke, false);
 }
 
-/// Draws a 16x16 Pause or Play icon.
+/// Draws a 16x16 Kubai `pause` or `play` icon.
 pub unsafe fn draw_pause_or_play(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -142,28 +308,15 @@ pub unsafe fn draw_pause_or_play(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    if paused {
-        // Play triangle
-        rt.DrawLine(D2D_POINT_2F { x: x + 5.0, y: y + 3.0 }, D2D_POINT_2F { x: x + 13.0, y: y + 8.0 }, brush, 1.55, stroke);
-        rt.DrawLine(D2D_POINT_2F { x: x + 13.0, y: y + 8.0 }, D2D_POINT_2F { x: x + 5.0, y: y + 13.0 }, brush, 1.55, stroke);
-        rt.DrawLine(D2D_POINT_2F { x: x + 5.0, y: y + 13.0 }, D2D_POINT_2F { x: x + 5.0, y: y + 3.0 }, brush, 1.55, stroke);
+    let icon = if paused {
+        KubaiIcon::Play
     } else {
-        let left_bar = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: x + 4.2, top: y + 3.0, right: x + 6.8, bottom: y + 13.0 },
-            radiusX: 1.0,
-            radiusY: 1.0,
-        };
-        let right_bar = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: x + 9.2, top: y + 3.0, right: x + 11.8, bottom: y + 13.0 },
-            radiusX: 1.0,
-            radiusY: 1.0,
-        };
-        rt.DrawRoundedRectangle(&left_bar, brush, 1.4, stroke);
-        rt.DrawRoundedRectangle(&right_bar, brush, 1.4, stroke);
-    }
+        KubaiIcon::Pause
+    };
+    draw_kubai_icon(rt, icon, x, y, 16.0, brush, stroke, false);
 }
 
-/// Draws a 16x16 multi-select checklist icon.
+/// Draws a 16x16 Kubai `list-checks` multi-select batch icon.
 pub unsafe fn draw_batch(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -171,17 +324,10 @@ pub unsafe fn draw_batch(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    let box_rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F { left: x + 2.5, top: y + 2.5, right: x + 13.5, bottom: y + 13.5 },
-        radiusX: 2.5,
-        radiusY: 2.5,
-    };
-    rt.DrawRoundedRectangle(&box_rr, brush, 1.45, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 5.2, y: y + 8.2 }, D2D_POINT_2F { x: x + 7.2, y: y + 10.2 }, brush, 1.5, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 7.2, y: y + 10.2 }, D2D_POINT_2F { x: x + 11.0, y: y + 6.0 }, brush, 1.5, stroke);
+    draw_kubai_icon(rt, KubaiIcon::ListChecks, x, y, 16.0, brush, stroke, false);
 }
 
-/// Draws a 16x16 minimalist Settings sliders icon (crisper than jagged gear teeth at 16px).
+/// Draws a 16x16 Kubai `settings` icon.
 pub unsafe fn draw_settings(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -189,17 +335,10 @@ pub unsafe fn draw_settings(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    // Top slider
-    rt.DrawLine(D2D_POINT_2F { x: x + 2.2, y: y + 5.0 }, D2D_POINT_2F { x: x + 5.0, y: y + 5.0 }, brush, 1.45, stroke);
-    rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: x + 7.2, y: y + 5.0 }, radiusX: 2.0, radiusY: 2.0 }, brush, 1.45, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 9.4, y: y + 5.0 }, D2D_POINT_2F { x: x + 13.8, y: y + 5.0 }, brush, 1.45, stroke);
-    // Bottom slider
-    rt.DrawLine(D2D_POINT_2F { x: x + 2.2, y: y + 11.0 }, D2D_POINT_2F { x: x + 8.0, y: y + 11.0 }, brush, 1.45, stroke);
-    rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: x + 10.2, y: y + 11.0 }, radiusX: 2.0, radiusY: 2.0 }, brush, 1.45, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 12.4, y: y + 11.0 }, D2D_POINT_2F { x: x + 13.8, y: y + 11.0 }, brush, 1.45, stroke);
+    draw_kubai_icon(rt, KubaiIcon::Settings, x, y, 16.0, brush, stroke, false);
 }
 
-/// Draws a 16x16 chevron-up collapse icon.
+/// Draws a 16x16 Kubai `chevron-up` collapse icon.
 pub unsafe fn draw_chevron_up(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -207,11 +346,10 @@ pub unsafe fn draw_chevron_up(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    rt.DrawLine(D2D_POINT_2F { x: x + 4.0, y: y + 10.0 }, D2D_POINT_2F { x: x + 8.0, y: y + 6.0 }, brush, 1.55, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 8.0, y: y + 6.0 }, D2D_POINT_2F { x: x + 12.0, y: y + 10.0 }, brush, 1.55, stroke);
+    draw_kubai_icon(rt, KubaiIcon::ChevronUp, x, y, 16.0, brush, stroke, false);
 }
 
-/// Draws a 16x16 close (X) icon.
+/// Draws a 16x16 Kubai `x` close/clear icon.
 pub unsafe fn draw_close(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -219,11 +357,10 @@ pub unsafe fn draw_close(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    rt.DrawLine(D2D_POINT_2F { x: x + 4.2, y: y + 4.2 }, D2D_POINT_2F { x: x + 11.8, y: y + 11.8 }, brush, 1.55, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 11.8, y: y + 4.2 }, D2D_POINT_2F { x: x + 4.2, y: y + 11.8 }, brush, 1.55, stroke);
+    draw_kubai_icon(rt, KubaiIcon::Close, x, y, 16.0, brush, stroke, false);
 }
 
-/// Draws a 16x16 eye preview icon.
+/// Draws a 16x16 Kubai `eye` preview icon.
 pub unsafe fn draw_eye(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -231,27 +368,10 @@ pub unsafe fn draw_eye(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    rt.DrawEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: x + 8.0, y: y + 8.0 },
-            radiusX: 6.0,
-            radiusY: 3.6,
-        },
-        brush,
-        1.45,
-        stroke,
-    );
-    rt.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: x + 8.0, y: y + 8.0 },
-            radiusX: 1.9,
-            radiusY: 1.9,
-        },
-        brush,
-    );
+    draw_kubai_icon(rt, KubaiIcon::Eye, x, y, 16.0, brush, stroke, false);
 }
 
-/// Draws a 16x16 pin icon (filled head when active).
+/// Draws a 16x16 Kubai `pin` icon (solid head when active).
 pub unsafe fn draw_pin(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -260,21 +380,10 @@ pub unsafe fn draw_pin(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    let head = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F { left: x + 4.8, top: y + 2.4, right: x + 11.2, bottom: y + 8.8 },
-        radiusX: 2.0,
-        radiusY: 2.0,
-    };
-    if active {
-        rt.FillRoundedRectangle(&head, brush);
-    } else {
-        rt.DrawRoundedRectangle(&head, brush, 1.45, stroke);
-    }
-    rt.DrawLine(D2D_POINT_2F { x: x + 3.6, y: y + 9.2 }, D2D_POINT_2F { x: x + 12.4, y: y + 9.2 }, brush, 1.45, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 8.0, y: y + 9.2 }, D2D_POINT_2F { x: x + 8.0, y: y + 14.0 }, brush, 1.5, stroke);
+    draw_kubai_icon(rt, KubaiIcon::Pin, x, y, 16.0, brush, stroke, active);
 }
 
-/// Draws a 16x16 minimalist star/diamond favorite icon.
+/// Draws a 16x16 Kubai `star` favorite icon (solid when favorited).
 pub unsafe fn draw_star(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -283,36 +392,10 @@ pub unsafe fn draw_star(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    let pts = [
-        D2D_POINT_2F { x: x + 8.0, y: y + 2.2 },
-        D2D_POINT_2F { x: x + 9.8, y: y + 6.0 },
-        D2D_POINT_2F { x: x + 13.8, y: y + 6.5 },
-        D2D_POINT_2F { x: x + 10.9, y: y + 9.3 },
-        D2D_POINT_2F { x: x + 11.6, y: y + 13.4 },
-        D2D_POINT_2F { x: x + 8.0, y: y + 11.4 },
-        D2D_POINT_2F { x: x + 4.4, y: y + 13.4 },
-        D2D_POINT_2F { x: x + 5.1, y: y + 9.3 },
-        D2D_POINT_2F { x: x + 2.2, y: y + 6.5 },
-        D2D_POINT_2F { x: x + 6.2, y: y + 6.0 },
-    ];
-    for i in 0..pts.len() {
-        let a = pts[i];
-        let b = pts[(i + 1) % pts.len()];
-        rt.DrawLine(a, b, brush, 1.35, stroke);
-    }
-    if filled {
-        rt.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: x + 8.0, y: y + 8.3 },
-                radiusX: 2.6,
-                radiusY: 2.6,
-            },
-            brush,
-        );
-    }
+    draw_kubai_icon(rt, KubaiIcon::Star, x, y, 16.0, brush, stroke, filled);
 }
 
-/// Draws a 16x16 trash delete icon.
+/// Draws a 16x16 Kubai `trash` delete icon.
 pub unsafe fn draw_trash(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -320,19 +403,10 @@ pub unsafe fn draw_trash(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    rt.DrawLine(D2D_POINT_2F { x: x + 3.0, y: y + 4.4 }, D2D_POINT_2F { x: x + 13.0, y: y + 4.4 }, brush, 1.45, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 6.2, y: y + 2.4 }, D2D_POINT_2F { x: x + 9.8, y: y + 2.4 }, brush, 1.45, stroke);
-    let bin = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F { left: x + 4.2, top: y + 4.4, right: x + 11.8, bottom: y + 13.6 },
-        radiusX: 1.5,
-        radiusY: 1.5,
-    };
-    rt.DrawRoundedRectangle(&bin, brush, 1.45, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 6.8, y: y + 7.2 }, D2D_POINT_2F { x: x + 6.8, y: y + 11.0 }, brush, 1.3, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 9.2, y: y + 7.2 }, D2D_POINT_2F { x: x + 9.2, y: y + 11.0 }, brush, 1.3, stroke);
+    draw_kubai_icon(rt, KubaiIcon::Trash, x, y, 16.0, brush, stroke, false);
 }
 
-/// Draws a 16x16 zoom-out, zoom-in, or rotate icon for the image preview toolbar.
+/// Draws a 16x16 Kubai `zoom-out` or `zoom-in` icon for the image preview toolbar.
 pub unsafe fn draw_zoom(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -341,12 +415,15 @@ pub unsafe fn draw_zoom(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    rt.DrawLine(D2D_POINT_2F { x: x + 4.2, y: y + 8.0 }, D2D_POINT_2F { x: x + 11.8, y: y + 8.0 }, brush, 1.55, stroke);
-    if zoom_in {
-        rt.DrawLine(D2D_POINT_2F { x: x + 8.0, y: y + 4.2 }, D2D_POINT_2F { x: x + 8.0, y: y + 11.8 }, brush, 1.55, stroke);
-    }
+    let icon = if zoom_in {
+        KubaiIcon::ZoomIn
+    } else {
+        KubaiIcon::ZoomOut
+    };
+    draw_kubai_icon(rt, icon, x, y, 16.0, brush, stroke, false);
 }
 
+/// Draws a 16x16 Kubai `rotate-cw` icon for the image preview toolbar.
 pub unsafe fn draw_rotate(
     rt: &ID2D1RenderTarget,
     x: f32,
@@ -354,21 +431,10 @@ pub unsafe fn draw_rotate(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    rt.DrawEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: x + 8.0, y: y + 8.2 },
-            radiusX: 4.6,
-            radiusY: 4.6,
-        },
-        brush,
-        1.45,
-        stroke,
-    );
-    rt.DrawLine(D2D_POINT_2F { x: x + 10.8, y: y + 2.6 }, D2D_POINT_2F { x: x + 12.6, y: y + 5.6 }, brush, 1.5, stroke);
-    rt.DrawLine(D2D_POINT_2F { x: x + 12.6, y: y + 5.6 }, D2D_POINT_2F { x: x + 9.4, y: y + 5.8 }, brush, 1.5, stroke);
+    draw_kubai_icon(rt, KubaiIcon::RotateCw, x, y, 16.0, brush, stroke, false);
 }
 
-/// Draws clean bare 16x16 item type icons (ZERO background box, round caps/joins).
+/// Draws clean bare 16x16 Kubai Icons item type marks (ZERO background box, round caps/joins).
 pub unsafe fn draw_item_bare_icon(
     rt: &ID2D1RenderTarget,
     item: &ClipboardItem,
@@ -377,82 +443,25 @@ pub unsafe fn draw_item_bare_icon(
     brush: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
 ) {
-    if item.sensitive {
-        let lock_body = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: x + 2.5,
-                top: y + 7.2,
-                right: x + 13.5,
-                bottom: y + 14.4,
-            },
-            radiusX: 2.2,
-            radiusY: 2.2,
-        };
-        rt.DrawRoundedRectangle(&lock_body, brush, 1.5, stroke);
-        rt.DrawLine(D2D_POINT_2F { x: x + 5.2, y: y + 7.2 }, D2D_POINT_2F { x: x + 5.2, y: y + 4.4 }, brush, 1.5, stroke);
-        rt.DrawLine(D2D_POINT_2F { x: x + 10.8, y: y + 7.2 }, D2D_POINT_2F { x: x + 10.8, y: y + 4.4 }, brush, 1.5, stroke);
-        rt.DrawLine(D2D_POINT_2F { x: x + 5.2, y: y + 4.4 }, D2D_POINT_2F { x: x + 10.8, y: y + 4.4 }, brush, 1.5, stroke);
-        return;
-    }
-
-    match item.item_type {
-        ItemType::Image => {
-            let frame = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: x + 1.8,
-                    top: y + 2.6,
-                    right: x + 14.2,
-                    bottom: y + 13.4,
-                },
-                radiusX: 2.4,
-                radiusY: 2.4,
-            };
-            rt.DrawRoundedRectangle(&frame, brush, 1.45, stroke);
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: x + 5.4, y: y + 6.0 },
-                    radiusX: 1.15,
-                    radiusY: 1.15,
-                },
-                brush,
-            );
-            rt.DrawLine(D2D_POINT_2F { x: x + 3.2, y: y + 12.2 }, D2D_POINT_2F { x: x + 9.2, y: y + 7.6 }, brush, 1.4, stroke);
-            rt.DrawLine(D2D_POINT_2F { x: x + 9.2, y: y + 7.6 }, D2D_POINT_2F { x: x + 13.2, y: y + 11.4 }, brush, 1.4, stroke);
+    let icon = if item.sensitive {
+        KubaiIcon::Lock
+    } else {
+        match item.item_type {
+            ItemType::Image => KubaiIcon::Image,
+            ItemType::Link => KubaiIcon::Link,
+            ItemType::File => KubaiIcon::FileText,
+            ItemType::Rich => KubaiIcon::Code,
+            ItemType::Text => {
+                let trimmed = item.preview.trim_start();
+                if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                    && try_pretty_json(trimmed).is_some()
+                {
+                    KubaiIcon::Braces
+                } else {
+                    KubaiIcon::AlignLeft
+                }
+            }
         }
-        ItemType::Link => {
-            let r1 = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: x + 1.4, top: y + 5.4, right: x + 9.4, bottom: y + 10.8 },
-                radiusX: 2.7,
-                radiusY: 2.7,
-            };
-            let r2 = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: x + 6.6, top: y + 5.4, right: x + 14.6, bottom: y + 10.8 },
-                radiusX: 2.7,
-                radiusY: 2.7,
-            };
-            rt.DrawRoundedRectangle(&r1, brush, 1.45, stroke);
-            rt.DrawRoundedRectangle(&r2, brush, 1.45, stroke);
-        }
-        ItemType::File => {
-            let doc = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: x + 2.8, top: y + 1.8, right: x + 13.2, bottom: y + 14.2 },
-                radiusX: 2.2,
-                radiusY: 2.2,
-            };
-            rt.DrawRoundedRectangle(&doc, brush, 1.45, stroke);
-            rt.DrawLine(D2D_POINT_2F { x: x + 8.8, y: y + 2.0 }, D2D_POINT_2F { x: x + 13.0, y: y + 6.2 }, brush, 1.4, stroke);
-        }
-        ItemType::Rich => {
-            // Crisp `< >` code brackets
-            rt.DrawLine(D2D_POINT_2F { x: x + 6.0, y: y + 4.4 }, D2D_POINT_2F { x: x + 2.4, y: y + 8.0 }, brush, 1.5, stroke);
-            rt.DrawLine(D2D_POINT_2F { x: x + 2.4, y: y + 8.0 }, D2D_POINT_2F { x: x + 6.0, y: y + 11.6 }, brush, 1.5, stroke);
-            rt.DrawLine(D2D_POINT_2F { x: x + 10.0, y: y + 4.4 }, D2D_POINT_2F { x: x + 13.6, y: y + 8.0 }, brush, 1.5, stroke);
-            rt.DrawLine(D2D_POINT_2F { x: x + 13.6, y: y + 8.0 }, D2D_POINT_2F { x: x + 10.0, y: y + 11.6 }, brush, 1.5, stroke);
-        }
-        ItemType::Text => {
-            rt.DrawLine(D2D_POINT_2F { x: x + 2.4, y: y + 4.2 }, D2D_POINT_2F { x: x + 13.6, y: y + 4.2 }, brush, 1.5, stroke);
-            rt.DrawLine(D2D_POINT_2F { x: x + 2.4, y: y + 8.0 }, D2D_POINT_2F { x: x + 13.6, y: y + 8.0 }, brush, 1.5, stroke);
-            rt.DrawLine(D2D_POINT_2F { x: x + 2.4, y: y + 11.8 }, D2D_POINT_2F { x: x + 9.6, y: y + 11.8 }, brush, 1.5, stroke);
-        }
-    }
+    };
+    draw_kubai_icon(rt, icon, x, y, 16.0, brush, stroke, false);
 }
