@@ -193,20 +193,13 @@ impl LayeredD2dSurface {
         let needed = w * h * 4;
 
         if self.shadow_cache_key != Some(key) {
-            if self.shadow_cache_rgba.len() != needed {
-                self.shadow_cache_rgba.resize(needed, 0);
-            } else {
-                self.shadow_cache_rgba.fill(0);
-            }
-            for spec in shadows.into_iter().flatten() {
-                paint_gaussian_shadow_into(
-                    &mut self.shadow_cache_rgba,
-                    self.width,
-                    self.height,
-                    self.dpi_scale,
-                    spec,
-                );
-            }
+            paint_shadow_cache(
+                &mut self.shadow_cache_rgba,
+                self.width,
+                self.height,
+                self.dpi_scale,
+                shadows,
+            );
             self.shadow_cache_key = Some(key);
         }
 
@@ -254,6 +247,28 @@ impl LayeredD2dSurface {
                 ULW_ALPHA,
             );
         }
+    }
+}
+
+/// Rebuilds the tightly packed RGBA shadow cache for a `width x height` surface.
+///
+/// The cache must always start from transparent black: `Vec::resize` only zero-fills newly
+/// grown bytes and keeps the old prefix, so after the surface changes size (expand/collapse
+/// to the persistent icon pill, hover width change, preview toggle) stale shadow rows from the
+/// previous, differently strided frame would otherwise survive and show up as banded smears.
+fn paint_shadow_cache(
+    cache: &mut Vec<u8>,
+    width: i32,
+    height: i32,
+    dpi_scale: f32,
+    shadows: [Option<ShadowSpec>; 2],
+) {
+    let needed = width as usize * height as usize * 4;
+    cache.resize(needed, 0);
+    // `resize` only zero-fills newly grown bytes; always clear the retained prefix too.
+    cache.fill(0);
+    for spec in shadows.into_iter().flatten() {
+        paint_gaussian_shadow_into(cache, width, height, dpi_scale, spec);
     }
 }
 
@@ -435,4 +450,95 @@ unsafe fn alloc_dib(dc: HDC, width: i32, height: i32) -> (HBITMAP, HGDIOBJ, *mut
     let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
     let old = SelectObject(dc, bmp);
     (bmp, old, bits as *mut u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expanded_shadow() -> ShadowSpec {
+        ShadowSpec {
+            x: 34.0,
+            y: 14.0,
+            w: 424.0,
+            h: 528.0,
+            radius: 26.0,
+            offset_y: 9.0,
+            sigma: 12.0,
+            max_alpha: 0.38,
+        }
+    }
+
+    fn pill_shadow(width: f32) -> ShadowSpec {
+        ShadowSpec {
+            x: 34.0,
+            y: 14.0,
+            w: width,
+            h: 32.0,
+            radius: 16.0,
+            offset_y: 3.5,
+            sigma: 5.5,
+            max_alpha: 0.32,
+        }
+    }
+
+    fn alpha_at(cache: &[u8], width: i32, x: i32, y: i32) -> u8 {
+        cache[((y * width + x) * 4 + 3) as usize]
+    }
+
+    /// Expanded panel -> persistent icon pill: shrinking the cache must not keep the old
+    /// large-surface shadow rows. Shadow of the 64x32 pill at 150% spans x 25..173, y 0..101.
+    #[test]
+    fn collapsed_pill_shadow_ignores_stale_bytes_from_expanded_surface() {
+        let mut cache = Vec::new();
+        paint_shadow_cache(&mut cache, 738, 879, 1.5, [Some(expanded_shadow()), None]);
+        assert!(
+            cache.iter().skip(3).step_by(4).any(|&a| a > 0),
+            "expanded shadow should be painted"
+        );
+
+        paint_shadow_cache(&mut cache, 198, 135, 1.5, [Some(pill_shadow(64.0)), None]);
+        assert_eq!(cache.len(), 198 * 135 * 4);
+
+        // The pill shadow itself is still rendered...
+        assert!(alpha_at(&cache, 198, 99, 70) > 0, "pill shadow below the pill must be present");
+        assert!(alpha_at(&cache, 198, 99, 70) < 255, "shadow must stay translucent");
+        // ...but everything outside its blur bounds is fully transparent, with no old rows.
+        for y in 0..135 {
+            for x in 0..198 {
+                let outside = x < 25 || x >= 173 || y >= 101;
+                if outside {
+                    assert_eq!(alpha_at(&cache, 198, x, y), 0, "stale pixel at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    /// Hovering the pill widens it (64 -> 76 DIPs): same bug class, different dimensions.
+    #[test]
+    fn hovered_pill_shadow_is_clean_after_width_change() {
+        let mut cache = Vec::new();
+        paint_shadow_cache(&mut cache, 492, 620, 1.5, [Some(expanded_shadow()), None]);
+        paint_shadow_cache(&mut cache, 216, 135, 1.5, [Some(pill_shadow(76.0)), None]);
+
+        // Hover pill shadow spans x 25..191, y 0..100; the bottom strip must be clear.
+        for y in 0..135 {
+            for x in 0..216 {
+                let outside = x < 25 || x >= 191 || y >= 101;
+                if outside {
+                    assert_eq!(alpha_at(&cache, 216, x, y), 0, "stale pixel at ({x},{y})");
+                }
+            }
+        }
+        assert!(alpha_at(&cache, 216, 107, 72) > 0, "hover pill shadow must be present");
+    }
+
+    /// Low-power mode renders no shadow at all: every byte must be transparent.
+    #[test]
+    fn shadow_cache_is_fully_transparent_when_shadows_are_disabled() {
+        let mut cache = Vec::new();
+        paint_shadow_cache(&mut cache, 738, 879, 1.5, [Some(expanded_shadow()), None]);
+        paint_shadow_cache(&mut cache, 198, 135, 1.5, [None, None]);
+        assert!(cache.iter().all(|&b| b == 0), "low-power frame must be transparent");
+    }
 }
