@@ -5,6 +5,7 @@ pub mod normalizer;
 pub mod preview;
 pub mod privacy;
 pub mod search;
+pub mod smart;
 pub mod storage;
 pub mod trigger;
 
@@ -390,6 +391,10 @@ impl ClipIslandEngine {
 
     pub fn clear_thumb_cache(&self) -> Result<usize> {
         self.storage.clear_thumb_cache()
+    }
+
+    pub fn update_item_ocr_text(&mut self, id: &str, ocr_text: &str) -> Result<bool> {
+        self.storage.update_item_ocr_text(id, ocr_text)
     }
 
     pub fn preview_text(&self, id: &str) -> Result<TextPreview> {
@@ -881,5 +886,48 @@ mod tests {
             "FTS5 search took {}ms (> 300ms budget)",
             page.query_ms
         );
+    }
+
+    #[test]
+    fn image_ocr_text_is_indexed_and_survives_fts_rebuild() {
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 255, 255, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let item = engine
+            .ingest(ClipboardPayload {
+                image_bytes: Some(png),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+
+        assert!(engine
+            .update_item_ocr_text(&item.id, "电子增值税发票 Figma 设计稿")
+            .unwrap());
+
+        let found = engine
+            .list(&ListQuery {
+                keyword: Some("发票".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(found.total, 1);
+        assert_eq!(found.items[0].id, item.id);
+        assert_eq!(
+            crate::smart::extract_ocr_text(&found.items[0].metadata_json).as_deref(),
+            Some("电子增值税发票 Figma 设计稿")
+        );
+
+        engine.rebuild_index().unwrap();
+        let found_after_rebuild = engine
+            .list(&ListQuery {
+                keyword: Some("Figma".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(found_after_rebuild.total, 1);
     }
 }

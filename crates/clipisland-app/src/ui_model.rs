@@ -53,6 +53,7 @@ pub enum HoverTarget {
     HeaderBatch,
     HeaderSettings,
     HeaderCollapse,
+    SearchClear,
     FilterTab(usize),
     SortBtn,
     Row(usize),
@@ -371,6 +372,7 @@ pub struct IslandUiModel {
     pub batch_selected: Vec<String>,
     pub undo_banner_active: bool,
     pub toast_message: Option<String>,
+    pub caret_visible: bool,
     pub dark_mode: bool,
     pub low_power: bool,
 }
@@ -403,6 +405,7 @@ impl Default for IslandUiModel {
             batch_selected: Vec::new(),
             undo_banner_active: false,
             toast_message: None,
+            caret_visible: true,
             dark_mode: true, // Default macOS obsidian Dynamic Island
             low_power: false,
         }
@@ -683,6 +686,16 @@ impl IslandUiModel {
     pub fn clear_batch(&mut self) {
         self.batch_mode = false;
         self.batch_selected.clear();
+    }
+
+    pub fn cycle_filter(&mut self, delta: isize) {
+        let len = FilterTab::ALL.len() as isize;
+        let cur = FilterTab::ALL
+            .iter()
+            .position(|t| *t == self.active_filter)
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.active_filter = FilterTab::ALL[next];
     }
 
     pub fn cycle_sort(&mut self) {

@@ -177,6 +177,7 @@ impl SqliteStorage {
             fs::rename(&staged, &layout.db_path)
         })();
         if let Err(err) = replace {
+            let _ = fs::remove_file(&staged);
             for (from, to) in moved {
                 fs::rename(to, from)?;
             }
@@ -265,6 +266,7 @@ impl SqliteStorage {
     pub fn backup_database(layout: &StorageLayout) -> Result<PathBuf> {
         let source = Connection::open_with_flags(&layout.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(Self::classify_error)?;
+        let _ = source.busy_timeout(std::time::Duration::from_secs(2));
         let ts = Utc::now().format("%Y%m%d-%H%M%S-%3f");
         let dest = layout.backups_dir.join(format!("clip-backup-{ts}-{}.db", Uuid::new_v4()));
         let staged = dest.with_extension("part");
@@ -847,6 +849,60 @@ impl SqliteStorage {
     }
 
     /// Rebuilds the entire FTS5 bigram index from stored records (TC-09).
+    /// Stores offline OCR text inside an image item's `metadata_json` and indexes it into FTS5
+    /// so screenshots are searchable by Chinese/English words inside them.
+    pub fn update_item_ocr_text(&mut self, id: &str, ocr_text: &str) -> Result<bool> {
+        let cleaned: String = ocr_text.trim().chars().take(8192).collect();
+        if cleaned.is_empty() {
+            return Ok(false);
+        }
+        let item = match self.get_by_id(id) {
+            Ok(it) => it,
+            Err(_) => return Ok(false),
+        };
+        if item.sensitive {
+            return Ok(false);
+        }
+
+        let mut meta: serde_json::Value = serde_json::from_str(&item.metadata_json)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("ocr_text".to_string(), serde_json::Value::String(cleaned.clone()));
+        } else {
+            meta = serde_json::json!({ "ocr_text": cleaned.clone() });
+        }
+        let meta_str = serde_json::to_string(&meta)?;
+
+        let combined = format!(
+            "{} {} {}",
+            item.source_app.as_deref().unwrap_or(""),
+            item.preview,
+            cleaned
+        );
+        let tokenized = tokenize_for_index(&combined);
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.execute(
+            "UPDATE items SET metadata_json = ?1 WHERE id = ?2",
+            params![meta_str, id],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM fts_items WHERE item_id = ?1", params![id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if !tokenized.is_empty() {
+            tx.execute(
+                "INSERT INTO fts_items (item_id, content) VALUES (?1, ?2)",
+                params![id, tokenized],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(true)
+    }
+
     pub fn rebuild_fts_index(&mut self, privacy: &PrivacyService) -> Result<usize> {
         let all = self.list(&ListQuery {
             limit: 100_000,
@@ -873,11 +929,16 @@ impl SqliteStorage {
                     .map(|f| format!("{} {}", f.name, f.path))
                     .collect::<Vec<_>>()
                     .join(" "),
-                ItemType::Image => format!(
-                    "{} {}",
-                    item.source_app.as_deref().unwrap_or(""),
-                    item.preview
-                ),
+                ItemType::Image => {
+                    let ocr = crate::smart::extract_ocr_text(&item.metadata_json)
+                        .unwrap_or_default();
+                    format!(
+                        "{} {} {}",
+                        item.source_app.as_deref().unwrap_or(""),
+                        item.preview,
+                        ocr
+                    )
+                }
             };
             let tokenized = tokenize_for_index(&raw_text);
             if !tokenized.is_empty() {

@@ -1,4 +1,5 @@
 use crate::platform_win::dwm::{apply_window_material, is_system_dark_mode};
+use crate::platform_win::hotkey::HotkeyRegistrationStatus;
 use crate::ui_model::ThemePalette;
 use clipisland_core::config::{AppConfig, LayoutMode, ThemeMode, TriggerConfig};
 use clipisland_core::model::PerfSnapshot;
@@ -47,6 +48,7 @@ const SIDEBAR_W: f32 = 166.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Trigger,
+    Shortcuts,
     Appearance,
     Storage,
     Privacy,
@@ -54,8 +56,9 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 5] = [
+    const ALL: [SettingsTab; 6] = [
         SettingsTab::Trigger,
+        SettingsTab::Shortcuts,
         SettingsTab::Appearance,
         SettingsTab::Storage,
         SettingsTab::Privacy,
@@ -65,6 +68,7 @@ impl SettingsTab {
     fn label(&self) -> &'static str {
         match self {
             SettingsTab::Trigger => "顶部触发",
+            SettingsTab::Shortcuts => "快捷键与粘贴",
             SettingsTab::Appearance => "外观与启动",
             SettingsTab::Storage => "存储与限额",
             SettingsTab::Privacy => "隐私与安全",
@@ -74,6 +78,19 @@ impl SettingsTab {
 }
 
 const CHOICES_WIDTH: f32 = 312.0;
+
+const OPEN_HOTKEY_CHOICES: [(&str, &str); 4] = [
+    ("Alt+V", "Alt+V"),
+    ("Ctrl+Alt+V", "Ctrl+Alt+V"),
+    ("Ctrl+Shift+V", "Ctrl+Shift+V"),
+    ("Win+Shift+V", "Win+Shift+V"),
+];
+
+const PAUSE_HOTKEY_CHOICES: [(&str, &str); 3] = [
+    ("Ctrl+Shift+Alt+V", "Ctrl+Shift+Alt+V"),
+    ("Ctrl+Alt+P", "Ctrl+Alt+P"),
+    ("禁用", "Off"),
+];
 
 struct TriggerRow {
     title: &'static str,
@@ -184,6 +201,7 @@ struct SettingsState {
     tab: SettingsTab,
     config: AppConfig,
     save_failed: bool,
+    hotkey_status: HotkeyRegistrationStatus,
     perf: PerfSnapshot,
     d2d: Option<SettingsD2d>,
 }
@@ -197,14 +215,31 @@ pub fn take_updated_config() -> Option<AppConfig> {
     LAST_UPDATED_CONFIG.with(|slot| slot.borrow_mut().take())
 }
 
+pub fn update_hotkey_status(status: HotkeyRegistrationStatus) {
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            st.hotkey_status = status;
+            unsafe {
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
+}
+
 /// Opens (or brings to front) the native Win32 + Direct2D Settings & Diagnostics window (FR-008).
-pub fn open_settings_window(owner_hwnd: HWND, config: AppConfig, perf: PerfSnapshot) {
+pub fn open_settings_window(
+    owner_hwnd: HWND,
+    config: AppConfig,
+    perf: PerfSnapshot,
+    hotkey_status: HotkeyRegistrationStatus,
+) {
     let existing = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
     if let Some(hwnd) = existing {
         SETTINGS_WIN.with(|slot| {
             if let Some(ref mut st) = *slot.borrow_mut() {
                 st.config = config;
                 st.perf = perf;
+                st.hotkey_status = hotkey_status;
             }
         });
         unsafe {
@@ -303,6 +338,7 @@ pub fn open_settings_window(owner_hwnd: HWND, config: AppConfig, perf: PerfSnaps
                 tab: SettingsTab::Trigger,
                 config,
                 save_failed: false,
+                hotkey_status,
                 perf,
                 d2d,
             });
@@ -545,6 +581,40 @@ unsafe extern "system" fn settings_wnd_proc(
                                 changed = true;
                             }
                         }
+                        SettingsTab::Shortcuts => match row {
+                            0 => {
+                                let left = cr - CHOICES_WIDTH;
+                                if x >= left && x <= cr {
+                                    let cell_w = CHOICES_WIDTH / OPEN_HOTKEY_CHOICES.len() as f32;
+                                    let idx = ((x - left) / cell_w).floor() as usize;
+                                    if let Some((_, spec)) = OPEN_HOTKEY_CHOICES.get(idx) {
+                                        st.config.hotkey.open = (*spec).to_string();
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            1 => {
+                                let left = cr - CHOICES_WIDTH;
+                                if x >= left && x <= cr {
+                                    let cell_w = CHOICES_WIDTH / PAUSE_HOTKEY_CHOICES.len() as f32;
+                                    let idx = ((x - left) / cell_w).floor() as usize;
+                                    if let Some((_, spec)) = PAUSE_HOTKEY_CHOICES.get(idx) {
+                                        st.config.hotkey.pause = (*spec).to_string();
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            2 => {
+                                st.config.hotkey.auto_paste = !st.config.hotkey.auto_paste;
+                                changed = true;
+                            }
+                            3 => {
+                                st.config.performance.ocr_enabled =
+                                    !st.config.performance.ocr_enabled;
+                                changed = true;
+                            }
+                            _ => {}
+                        },
                         SettingsTab::Appearance => match row {
                             0 => {
                                 // Segmented control [竖版列表 | 横版卡片] at [cr - 168 .. cr]
@@ -834,6 +904,59 @@ fn paint_settings(st: &SettingsState) {
                     }
                 }
             }
+            SettingsTab::Shortcuts => {
+                let open_note = if st.hotkey_status.open_registered {
+                    "已生效 · 推荐 Alt+V 避免占用纯文本粘贴"
+                } else {
+                    "当前组合已被其他软件占用，请点击切换"
+                };
+                draw_choice_row(
+                    rt, d2d, cx, cr, 62.0,
+                    "呼出灵动岛",
+                    open_note,
+                    &OPEN_HOTKEY_CHOICES,
+                    &st.config.hotkey.open,
+                    &b_ink1, &b_ink2, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+
+                let pause_note = if st.hotkey_status.pause_registered {
+                    "已生效 · 一键暂停或恢复剪贴板记录"
+                } else {
+                    "当前组合已被占用，请点击切换或禁用"
+                };
+                draw_choice_row(
+                    rt, d2d, cx, cr, 118.0,
+                    "暂停 / 恢复记录",
+                    pause_note,
+                    &PAUSE_HOTKEY_CHOICES,
+                    &st.config.hotkey.pause,
+                    &b_ink1, &b_ink2, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+
+                draw_switch_row(
+                    rt, d2d, cx, cr, 174.0,
+                    "选中后直接粘贴",
+                    "点击或回车后切回原窗口并自动发送 Ctrl+V",
+                    st.config.hotkey.auto_paste,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+
+                draw_switch_row(
+                    rt, d2d, cx, cr, 230.0,
+                    "截图离线 OCR 搜图",
+                    "使用 Windows 原生 OCR 后台识别截图文字并建索引",
+                    st.config.performance.ocr_enabled,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+
+                draw_value_row(
+                    rt, d2d, cx, cr, 286.0,
+                    "面板内效率快捷键",
+                    "1~9/Alt+1~9 直选 · Tab 切分类 · Ctrl+P 固定 · Ctrl+D 收藏",
+                    "已内置",
+                    &b_ink1, &b_ink3, &b_hair, &b_ink2,
+                );
+            }
             SettingsTab::Appearance => {
                 draw_segment_row(
                     rt, d2d, cx, cr, 62.0,
@@ -979,6 +1102,74 @@ fn paint_settings(st: &SettingsState) {
 
         let _ = rt.EndDraw(None, None);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_choice_row(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    x: f32,
+    r: f32,
+    y: f32,
+    title: &str,
+    desc: &str,
+    choices: &[(&str, &str)],
+    current: &str,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_ink2: &ID2D1SolidColorBrush,
+    b_ink3: &ID2D1SolidColorBrush,
+    b_hair: &ID2D1SolidColorBrush,
+    b_track: &ID2D1SolidColorBrush,
+    b_accent: &ID2D1SolidColorBrush,
+    b_white: &ID2D1SolidColorBrush,
+) {
+    let left = r - CHOICES_WIDTH;
+    draw_str(rt, &d2d.font_bold, title, D2D_RECT_F { left: x, top: y + 6.0, right: left - 8.0, bottom: y + 26.0 }, b_ink1);
+    draw_str(rt, &d2d.font_small, desc, D2D_RECT_F { left: x, top: y + 28.0, right: left - 8.0, bottom: y + 48.0 }, b_ink3);
+
+    let track = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F { left, top: y + 11.0, right: r, bottom: y + 45.0 },
+        radiusX: 8.0,
+        radiusY: 8.0,
+    };
+    rt.FillRoundedRectangle(&track, b_track);
+
+    let cell_w = CHOICES_WIDTH / choices.len().max(1) as f32;
+    for (i, (label, spec)) in choices.iter().enumerate() {
+        let start = left + i as f32 * cell_w;
+        let rect = D2D_RECT_F {
+            left: start + 2.0,
+            top: y + 13.0,
+            right: start + cell_w - 2.0,
+            bottom: y + 43.0,
+        };
+        let selected = current.eq_ignore_ascii_case(spec);
+        if selected {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                b_accent,
+            );
+        }
+        draw_str(
+            rt,
+            &d2d.font_seg_center,
+            label,
+            rect,
+            if selected { b_white } else { b_ink2 },
+        );
+    }
+
+    rt.DrawLine(
+        D2D_POINT_2F { x, y: y + 55.0 },
+        D2D_POINT_2F { x: r, y: y + 55.0 },
+        b_hair,
+        1.0,
+        None,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
