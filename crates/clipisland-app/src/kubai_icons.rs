@@ -47,6 +47,8 @@ pub enum KubaiIcon {
     Settings,
     /// Kubai Icons `chevron-up`
     ChevronUp,
+    /// Kubai Icons `chevron-down`
+    ChevronDown,
     /// Kubai Icons `eye`
     Eye,
     /// Kubai Icons `pin`
@@ -89,11 +91,13 @@ pub enum KubaiIcon {
     Activity,
     /// Kubai Icons `cloud-download`
     CloudDownload,
+    /// Kubai Icons `bell`
+    Bell,
 }
 
 impl KubaiIcon {
     #[allow(dead_code)]
-    pub const ALL: [KubaiIcon; 29] = [
+    pub const ALL: [KubaiIcon; 31] = [
         KubaiIcon::Clipboard,
         KubaiIcon::Search,
         KubaiIcon::Close,
@@ -102,6 +106,7 @@ impl KubaiIcon {
         KubaiIcon::ListChecks,
         KubaiIcon::Settings,
         KubaiIcon::ChevronUp,
+        KubaiIcon::ChevronDown,
         KubaiIcon::Eye,
         KubaiIcon::Pin,
         KubaiIcon::Star,
@@ -123,6 +128,7 @@ impl KubaiIcon {
         KubaiIcon::ShieldCheck,
         KubaiIcon::Activity,
         KubaiIcon::CloudDownload,
+        KubaiIcon::Bell,
     ];
 
     #[allow(dead_code)]
@@ -136,6 +142,7 @@ impl KubaiIcon {
             KubaiIcon::ListChecks => "list-checks",
             KubaiIcon::Settings => "settings",
             KubaiIcon::ChevronUp => "chevron-up",
+            KubaiIcon::ChevronDown => "chevron-down",
             KubaiIcon::Eye => "eye",
             KubaiIcon::Pin => "pin",
             KubaiIcon::Star => "star",
@@ -157,6 +164,7 @@ impl KubaiIcon {
             KubaiIcon::ShieldCheck => "shield-check",
             KubaiIcon::Activity => "activity",
             KubaiIcon::CloudDownload => "cloud-download",
+            KubaiIcon::Bell => "bell",
         }
     }
 
@@ -196,6 +204,9 @@ impl KubaiIcon {
             ],
             KubaiIcon::ChevronUp => &[
                 IconLayer { role: LayerRole::Line, key: "chev", path: "M20 16L12 8L4 16" },
+            ],
+            KubaiIcon::ChevronDown => &[
+                IconLayer { role: LayerRole::Line, key: "chev", path: "M4 8L12 16L20 8" },
             ],
             KubaiIcon::Eye => &[
                 IconLayer { role: LayerRole::Shell, key: "eye", path: "M2 12A10.522 10.522 0 0 1 22 12A10.522 10.522 0 0 1 2 12Z" },
@@ -298,6 +309,10 @@ impl KubaiIcon {
             KubaiIcon::CloudDownload => &[
                 IconLayer { role: LayerRole::Line, key: "cloud", path: "M5.226 15.6A6.425 6.425 0 1 1 15.296 8H16.5A4.625 4.625 0 0 1 18.951 16.547" },
                 IconLayer { role: LayerRole::Line, key: "mark", path: "M12 14L12 20M8.8 16.8L12 20L15.2 16.8" },
+            ],
+            KubaiIcon::Bell => &[
+                IconLayer { role: LayerRole::Shell, key: "body", path: "M6 8A6 6 0 0 1 18 8C18 15 21 17 21 17L3 17C3 17 6 15 6 8Z" },
+                IconLayer { role: LayerRole::Line, key: "clapper", path: "M10.3 21A1.94 1.94 0 0 0 13.7 21" },
             ],
         }
     }

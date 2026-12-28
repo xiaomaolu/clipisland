@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -25,6 +26,9 @@ pub struct ShadowSpec {
     pub offset_y: f32,
     pub sigma: f32,
     pub max_alpha: f32,
+    /// When true (translucent panel background), cuts out the panel interior from the shadow
+    /// so dark shadow pixels never muddy a semi-transparent white or tinted surface.
+    pub cutout_interior: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +41,7 @@ struct ShadowKey {
     dy10: i32,
     sig10: i32,
     a1000: i32,
+    cutout: bool,
 }
 
 impl ShadowSpec {
@@ -50,6 +55,7 @@ impl ShadowSpec {
             dy10: (self.offset_y * 10.0).round() as i32,
             sig10: (self.sigma * 10.0).round() as i32,
             a1000: (self.max_alpha * 1000.0).round() as i32,
+            cutout: self.cutout_interior,
         }
     }
 }
@@ -181,15 +187,33 @@ impl LayeredD2dSurface {
         if self.bits.is_null() {
             return;
         }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let cap_stride = (self.cap_w as usize) * 4;
+        let row_bytes = w * 4;
+        let total_cap_bytes = cap_stride * (self.cap_h as usize);
+        let dib = unsafe { std::slice::from_raw_parts_mut(self.bits, total_cap_bytes) };
+
+        // Zero-overhead fast path when shadows are disabled (low-power or hidden blue-bar mode):
+        // clear the active DIB region directly without allocating or blitting a shadow cache.
+        if shadows[0].is_none() && shadows[1].is_none() {
+            if cap_stride == row_bytes {
+                dib[..w * h * 4].fill(0);
+            } else {
+                for y in 0..h {
+                    let dst_off = y * cap_stride;
+                    dib[dst_off..dst_off + row_bytes].fill(0);
+                }
+            }
+            return;
+        }
+
         let key: FrameShadowKey = (
             self.width,
             self.height,
             self.dpi_scale.to_bits(),
             [shadows[0].map(ShadowSpec::to_key), shadows[1].map(ShadowSpec::to_key)],
         );
-
-        let w = self.width as usize;
-        let h = self.height as usize;
         let needed = w * h * 4;
 
         if self.shadow_cache_key != Some(key) {
@@ -204,10 +228,6 @@ impl LayeredD2dSurface {
         }
 
         // Fast row-wise blit from tightly packed shadow cache into the high-water-mark DIB
-        let cap_stride = (self.cap_w as usize) * 4;
-        let row_bytes = w * 4;
-        let total_cap_bytes = cap_stride * (self.cap_h as usize);
-        let dib = unsafe { std::slice::from_raw_parts_mut(self.bits, total_cap_bytes) };
         if cap_stride == row_bytes {
             dib[..needed].copy_from_slice(&self.shadow_cache_rgba);
         } else {
@@ -270,6 +290,81 @@ fn paint_shadow_cache(
     for spec in shadows.into_iter().flatten() {
         paint_gaussian_shadow_into(cache, width, height, dpi_scale, spec);
     }
+    for spec in shadows.into_iter().flatten() {
+        if spec.cutout_interior {
+            cutout_panel_interior(cache, width, height, dpi_scale, spec);
+        }
+    }
+}
+
+fn cutout_panel_interior(
+    buf: &mut [u8],
+    surf_w: i32,
+    surf_h: i32,
+    dpi_scale: f32,
+    spec: ShadowSpec,
+) {
+    let s = dpi_scale;
+    let x = spec.x * s;
+    let y = spec.y * s;
+    let w = spec.w * s;
+    let h = spec.h * s;
+    let r = (spec.radius * s).min(w * 0.5).min(h * 0.5);
+
+    let min_x = ((x - 1.0).floor() as i32).clamp(0, surf_w);
+    let max_x = ((x + w + 1.0).ceil() as i32).clamp(0, surf_w);
+    let min_y = ((y - 1.0).floor() as i32).clamp(0, surf_h);
+    let max_y = ((y + h + 1.0).ceil() as i32).clamp(0, surf_h);
+
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let bx = (w * 0.5 - r).max(0.0);
+    let by = (h * 0.5 - r).max(0.0);
+    let stride = surf_w as usize;
+
+    // Straight interior span where dist <= -0.5 is guaranteed without evaluating sqrt
+    let fast_x0 = ((x + r + 1.0).ceil() as i32).clamp(min_x, max_x);
+    let fast_x1 = ((x + w - r - 1.0).floor() as i32).clamp(fast_x0, max_x);
+    let mid_y0 = ((y + r + 1.0).ceil() as i32).clamp(min_y, max_y);
+    let mid_y1 = ((y + h - r - 1.0).floor() as i32).clamp(mid_y0, max_y);
+    let body_x0 = ((x + 1.0).ceil() as i32).clamp(min_x, max_x);
+    let body_x1 = ((x + w - 1.0).floor() as i32).clamp(body_x0, max_x);
+
+    for py in min_y..max_y {
+        let qy = (py as f32 + 0.5 - cy).abs() - by;
+        let row_off = (py as usize) * stride * 4;
+        let (skip_x0, skip_x1) = if py >= mid_y0 && py < mid_y1 {
+            (body_x0, body_x1)
+        } else if qy - r <= -0.5 {
+            (fast_x0, fast_x1)
+        } else {
+            (max_x, max_x)
+        };
+
+        let mut px = min_x;
+        while px < max_x {
+            if px == skip_x0 && skip_x0 < skip_x1 {
+                let start = row_off + (skip_x0 as usize) * 4;
+                let end = row_off + (skip_x1 as usize) * 4;
+                buf[start..end].fill(0);
+                px = skip_x1;
+                continue;
+            }
+            let idx = row_off + (px as usize) * 4;
+            let a = buf[idx + 3];
+            if a != 0 {
+                let qx = (px as f32 + 0.5 - cx).abs() - bx;
+                let dist = sdf_rounded_box(qx, qy, r);
+                if dist <= -0.5 {
+                    buf[idx + 3] = 0;
+                } else if dist < 0.5 {
+                    let cov = (dist + 0.5).clamp(0.0, 1.0);
+                    buf[idx + 3] = (a as f32 * cov).round() as u8;
+                }
+            }
+            px += 1;
+        }
+    }
 }
 
 fn paint_gaussian_shadow_into(
@@ -282,6 +377,7 @@ fn paint_gaussian_shadow_into(
     if spec.max_alpha <= 0.002 || spec.sigma <= 0.25 {
         return;
     }
+    let lut = erfc_lut_table();
     let s = dpi_scale;
     let x = spec.x * s;
     let y = spec.y * s;
@@ -293,11 +389,13 @@ fn paint_gaussian_shadow_into(
     let amb_sig = (spec.sigma * s).max(1.0);
     let amb_inv_s2 = 1.0 / (amb_sig * std::f32::consts::SQRT_2);
     let amb_alpha = spec.max_alpha * 0.72;
+    let amb_cut = amb_sig * 3.2;
 
     let con_dy = (spec.offset_y * 0.28) * s;
     let con_sig = (spec.sigma * 0.34 * s).max(0.8);
     let con_inv_s2 = 1.0 / (con_sig * std::f32::consts::SQRT_2);
     let con_alpha = spec.max_alpha * 0.34;
+    let con_cut = con_sig * 3.2;
     let peak_alpha = (amb_alpha + con_alpha * (1.0 - amb_alpha)).clamp(0.0, 1.0);
     let peak_q = (peak_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
 
@@ -313,13 +411,24 @@ fn paint_gaussian_shadow_into(
     let bx = (w * 0.5 - r).max(0.0);
     let by = (h * 0.5 - r).max(0.0);
 
+    // Horizontal straight-edge span where qx <= 0.0: SDF depends ONLY on py (constant across span!).
+    let mid_x0 = ((cx - bx).ceil() as i32).clamp(min_x, max_x);
+    let mid_x1 = ((cx + bx).floor() as i32).clamp(mid_x0, max_x);
+
     // Interior rectangle strictly deeper than 3*sigma inside BOTH ambient and contact boxes:
-    // here erfc == 2.0 (constant peak shadow), so we skip sqrt/exp/erfc for ~80% of pixels!
+    // here erfc == 2.0 (constant peak shadow), so we skip SDF/LUT for ~80% of pixels!
     let inner_inset = r + amb_sig * 3.0;
     let inner_x0 = ((x + inner_inset).ceil() as i32).clamp(min_x, max_x);
     let inner_x1 = ((x + w - inner_inset).floor() as i32).clamp(inner_x0, max_x);
     let inner_y0 = ((y + amb_dy.max(con_dy) + inner_inset).ceil() as i32).clamp(min_y, max_y);
     let inner_y1 = ((y + amb_dy.min(con_dy) + h - inner_inset).floor() as i32).clamp(inner_y0, max_y);
+
+    // When cutout_interior is enabled, skip painting any pixel strictly inside the panel rect
+    // (cutout_panel_interior would erase it immediately afterward anyway!).
+    let skip_cut_x0 = ((x + r + 1.0).ceil() as i32).clamp(min_x, max_x);
+    let skip_cut_x1 = ((x + w - r - 1.0).floor() as i32).clamp(skip_cut_x0, max_x);
+    let skip_cut_y0 = ((y + r + 1.0).ceil() as i32).clamp(min_y, max_y);
+    let skip_cut_y1 = ((y + h - r - 1.0).floor() as i32).clamp(skip_cut_y0, max_y);
 
     const BAYER4: [[f32; 4]; 4] = [
         [-0.46875, 0.03125, -0.34375, 0.15625],
@@ -337,11 +446,18 @@ fn paint_gaussian_shadow_into(
         let bayer_row = &BAYER4[(py & 3) as usize];
         let row_off = (py as usize) * stride * 4;
         let in_inner_y = py >= inner_y0 && py < inner_y1 && inner_x0 < inner_x1;
+        let in_cut_y = spec.cutout_interior && py >= skip_cut_y0 && py < skip_cut_y1 && skip_cut_x0 < skip_cut_x1;
 
         let mut px = min_x;
         while px < max_x {
+            // Fast path 1: skip interior cutout band entirely when translucent panel will erase it
+            if in_cut_y && px == skip_cut_x0 {
+                px = skip_cut_x1;
+                continue;
+            }
+
+            // Fast path 2: solid peak interior span (opaque panels)
             if in_inner_y && px == inner_x0 {
-                // Fast-path solid interior span (no sqrt/exp/erfc!)
                 for ix in inner_x0..inner_x1 {
                     let idx = row_off + (ix as usize) * 4;
                     let old_a = buf[idx + 3];
@@ -357,34 +473,95 @@ fn paint_gaussian_shadow_into(
                 continue;
             }
 
+            // Fast path 3: top/bottom straight-edge horizontal span where qx <= 0.0 and qy >= 0.0
+            // (SDF == qy - r is exact & constant for the entire span -> evaluate erfc ONCE per row!)
+            if !in_inner_y
+                && !in_cut_y
+                && qy_amb >= 0.0
+                && qy_con >= 0.0
+                && px == mid_x0
+                && mid_x0 < mid_x1
+            {
+                let dist_amb = qy_amb - r;
+                let a_amb = if dist_amb > amb_cut {
+                    0.0
+                } else {
+                    amb_alpha * 0.5 * erfc_from_lut(lut, dist_amb * amb_inv_s2)
+                };
+                let dist_con = qy_con - r;
+                let a_con = if dist_con > con_cut {
+                    0.0
+                } else {
+                    con_alpha * 0.5 * erfc_from_lut(lut, dist_con * con_inv_s2)
+                };
+                let a_new = a_amb + a_con * (1.0 - a_amb);
+                if a_new > 0.0005 {
+                    let base = a_new * 255.0;
+                    let q4 = [
+                        (base + bayer_row[0]).round().clamp(0.0, 255.0) as u8,
+                        (base + bayer_row[1]).round().clamp(0.0, 255.0) as u8,
+                        (base + bayer_row[2]).round().clamp(0.0, 255.0) as u8,
+                        (base + bayer_row[3]).round().clamp(0.0, 255.0) as u8,
+                    ];
+                    for ix in mid_x0..mid_x1 {
+                        let idx = row_off + (ix as usize) * 4;
+                        let old_a = buf[idx + 3];
+                        if old_a == 0 {
+                            buf[idx + 3] = q4[(ix & 3) as usize];
+                        } else {
+                            let oa = old_a as f32 * (1.0 / 255.0);
+                            let out_a = (a_new + oa * (1.0 - a_new)).clamp(0.0, 1.0);
+                            buf[idx + 3] = (out_a * 255.0 + bayer_row[(ix & 3) as usize])
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+                px = mid_x1;
+                continue;
+            }
+
             let px_f = px as f32 + 0.5;
             let qx = (px_f - cx).abs() - bx;
 
-            let dist_amb = sdf_rounded_box(qx, qy_amb, r);
-            let a_amb = if dist_amb > amb_sig * 3.2 {
+            // Zero-sqrt fast path on vertical straight edges (qy <= 0.0)
+            let dist_amb = if qy_amb <= 0.0 {
+                qx.max(qy_amb) - r
+            } else {
+                sdf_rounded_box(qx, qy_amb, r)
+            };
+            let a_amb = if dist_amb > amb_cut {
                 0.0
             } else {
-                amb_alpha * 0.5 * erfc_approx(dist_amb * amb_inv_s2)
+                amb_alpha * 0.5 * erfc_from_lut(lut, dist_amb * amb_inv_s2)
             };
 
-            let dist_con = sdf_rounded_box(qx, qy_con, r);
-            let a_con = if dist_con > con_sig * 3.2 {
+            let dist_con = if qy_con <= 0.0 {
+                qx.max(qy_con) - r
+            } else {
+                sdf_rounded_box(qx, qy_con, r)
+            };
+            let a_con = if dist_con > con_cut {
                 0.0
             } else {
-                con_alpha * 0.5 * erfc_approx(dist_con * con_inv_s2)
+                con_alpha * 0.5 * erfc_from_lut(lut, dist_con * con_inv_s2)
             };
 
             let a_new = a_amb + a_con * (1.0 - a_amb);
             if a_new > 0.0005 {
                 let idx = row_off + (px as usize) * 4;
-                let old_a = buf[idx + 3] as f32 * (1.0 / 255.0);
-                let out_a = (a_new + old_a * (1.0 - a_new)).clamp(0.0, 1.0);
-                let q = (out_a * 255.0 + bayer_row[(px & 3) as usize])
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                buf[idx] = 0;
-                buf[idx + 1] = 0;
-                buf[idx + 2] = 0;
+                let old_a = buf[idx + 3];
+                let q = if old_a == 0 {
+                    (a_new * 255.0 + bayer_row[(px & 3) as usize])
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                } else {
+                    let oa = old_a as f32 * (1.0 / 255.0);
+                    let out_a = (a_new + oa * (1.0 - a_new)).clamp(0.0, 1.0);
+                    (out_a * 255.0 + bayer_row[(px & 3) as usize])
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
                 buf[idx + 3] = q;
             }
             px += 1;
@@ -402,6 +579,38 @@ fn sdf_rounded_box(qx: f32, qy: f32, r: f32) -> f32 {
     let ox = qx.max(0.0);
     let oy = qy.max(0.0);
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+const ERFC_LUT_MAX: f32 = 3.6;
+const ERFC_LUT_LEN: usize = 512;
+
+fn erfc_lut_table() -> &'static [f32; ERFC_LUT_LEN + 1] {
+    static LUT: OnceLock<[f32; ERFC_LUT_LEN + 1]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; ERFC_LUT_LEN + 1];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let x = -ERFC_LUT_MAX + (i as f32) * (2.0 * ERFC_LUT_MAX / ERFC_LUT_LEN as f32);
+            *slot = erfc_approx(x);
+        }
+        table
+    })
+}
+
+/// Branchless-friendly L1-cached linear-interpolated `erfc(x)` lookup (zero `exp()` in pixel loops).
+#[inline]
+fn erfc_from_lut(lut: &[f32; ERFC_LUT_LEN + 1], x: f32) -> f32 {
+    if x >= ERFC_LUT_MAX {
+        return 0.0;
+    }
+    if x <= -ERFC_LUT_MAX {
+        return 2.0;
+    }
+    let pos = (x + ERFC_LUT_MAX) * (ERFC_LUT_LEN as f32 / (2.0 * ERFC_LUT_MAX));
+    let idx = pos as usize;
+    let frac = pos - idx as f32;
+    let a = lut[idx];
+    let b = lut[idx + 1];
+    a + (b - a) * frac
 }
 
 /// Fast Abramowitz & Stegun 7.1.26 complementary error function approximation (max error 1.5e-7).
@@ -466,6 +675,7 @@ mod tests {
             offset_y: 9.0,
             sigma: 12.0,
             max_alpha: 0.38,
+            cutout_interior: false,
         }
     }
 
@@ -479,6 +689,7 @@ mod tests {
             offset_y: 3.5,
             sigma: 5.5,
             max_alpha: 0.32,
+            cutout_interior: false,
         }
     }
 
@@ -540,5 +751,28 @@ mod tests {
         paint_shadow_cache(&mut cache, 738, 879, 1.5, [Some(expanded_shadow()), None]);
         paint_shadow_cache(&mut cache, 198, 135, 1.5, [None, None]);
         assert!(cache.iter().all(|&b| b == 0), "low-power frame must be transparent");
+    }
+
+    /// Translucent panels request interior shadow cutout so drop shadow stays strictly outside.
+    #[test]
+    fn cutout_interior_clears_shadow_inside_translucent_panel() {
+        let mut spec = expanded_shadow();
+        spec.cutout_interior = true;
+        let mut cache = Vec::new();
+        paint_shadow_cache(&mut cache, 492, 586, 1.0, [Some(spec), None]);
+        // Center of panel must be completely clear (0 alpha)
+        assert_eq!(alpha_at(&cache, 492, 246, 280), 0);
+        // Drop shadow directly below the bottom edge (y = 14 + 528 + 8 = 550) remains visible
+        assert!(alpha_at(&cache, 492, 246, 550) > 0);
+    }
+
+    #[test]
+    fn erfc_lut_matches_exact_approximation() {
+        let lut = erfc_lut_table();
+        for step in -360..=360 {
+            let x = step as f32 * 0.01;
+            let diff = (erfc_from_lut(lut, x) - erfc_approx(x)).abs();
+            assert!(diff < 2e-4, "LUT diff too large at x={x}: {diff}");
+        }
     }
 }

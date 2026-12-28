@@ -31,7 +31,7 @@ pub const WIDGET_DEFAULT_TITLE_SIZE: f32 = 13.0;
 pub const WIDGET_DEFAULT_BODY_SIZE: f32 = 30.0;
 pub const WIDGET_DEFAULT_WIDTH: i32 = 360;
 pub const WIDGET_DEFAULT_HEIGHT: i32 = 160;
-pub const WIDGET_DEFAULT_CORNER: i32 = 20;
+pub const WIDGET_DEFAULT_CORNER: i32 = 14;
 pub const WIDGET_DEFAULT_TITLE: &str = "自定义文本";
 pub const WIDGET_DEFAULT_BODY: &str = "在这里输入你想放在桌面上的文字";
 

@@ -2,6 +2,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod model;
 pub mod normalizer;
+pub mod notifications;
 pub mod preview;
 pub mod privacy;
 pub mod search;

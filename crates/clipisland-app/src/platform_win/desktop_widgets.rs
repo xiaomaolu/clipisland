@@ -360,6 +360,7 @@ impl WidgetCtx {
                     offset_y: 6.0,
                     sigma: 10.0,
                     max_alpha: 0.36 * opacity,
+                    cutout_interior: opacity < 0.995,
                 }),
                 None,
             ]

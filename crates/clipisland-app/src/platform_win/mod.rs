@@ -11,6 +11,7 @@ pub mod hotkey;
 pub mod icons;
 pub mod island_window;
 pub mod layered_surface;
+pub mod notifications;
 pub mod ocr;
 pub mod paste;
 pub mod settings_window;

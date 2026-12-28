@@ -111,6 +111,12 @@ impl SqliteStorage {
         conn.pragma_update(None, "journal_mode", "WAL").map_err(Self::classify_error)?;
         conn.pragma_update(None, "synchronous", "NORMAL").map_err(Self::classify_error)?;
         conn.pragma_update(None, "foreign_keys", "ON").map_err(Self::classify_error)?;
+        // Performance tuning: keep temp B-trees/FTS sorts in RAM, 16 MB page cache,
+        // and 64 MB memory-mapped I/O for near-zero-syscall hot reads.
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        let _ = conn.pragma_update(None, "cache_size", -16_000i64);
+        let _ = conn.pragma_update(None, "mmap_size", 67_108_864i64);
+        let _ = conn.pragma_update(None, "busy_timeout", 3_000i64);
         Self::verify(&conn)?;
         Ok(conn)
     }

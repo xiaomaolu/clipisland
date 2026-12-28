@@ -4,19 +4,18 @@ use crate::platform_win::desktop_widget_editor::{
     open_editor as open_widget_editor, take_result as take_widget_editor_result,
     WM_WIDGET_EDITOR_DONE,
 };
-use crate::platform_win::hotkey::HotkeyRegistrationStatus;
+use crate::platform_win::hotkey::{format_hotkey_from_vk, HotkeyRegistrationStatus};
 use crate::platform_win::icons;
-use crate::platform_win::typography::TypographyContext;
-use crate::ui_model::{format_bytes, ThemePalette};
+use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
+use crate::ui_model::{format_bytes, ThemePalette, UiRadius};
 use clipisland_core::config::{AppConfig, LayoutMode, ThemeMode, TriggerConfig};
 use clipisland_core::model::PerfSnapshot;
+use clipisland_core::notifications::NotificationListenerStatus;
 use clipisland_core::updater::{UpdateState, CURRENT_VERSION};
 use clipisland_core::widgets::{
     default_new_widget_position, DesktopWidgetConfig, WidgetLayer, MAX_DESKTOP_WIDGETS,
 };
 use std::cell::RefCell;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
@@ -36,13 +35,19 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, LoadCursorW,
     LoadIconW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, ICON_BIG, ICON_SMALL, IDC_ARROW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_LBUTTONDOWN, WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_OVERLAPPED,
-    WS_SYSMENU,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, ICON_BIG, ICON_SMALL, IDC_ARROW, MINMAXINFO,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
+    WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 pub const WM_SETTINGS_APPLIED: u32 = WM_APP + 30;
@@ -53,10 +58,14 @@ pub const WM_SETTINGS_ACTION_CHECK_UPDATE: u32 = WM_APP + 34;
 pub const WM_SETTINGS_ACTION_APPLY_UPDATE: u32 = WM_APP + 35;
 pub const WM_SETTINGS_ACTION_OPEN_RELEASES: u32 = WM_APP + 36;
 pub const WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY: u32 = WM_APP + 37;
+pub const WM_SETTINGS_HOTKEY_RECORDING: u32 = WM_APP + 38;
+pub const WM_SETTINGS_ACTION_TEST_NOTIFICATION: u32 = WM_APP + 39;
 
-/// Logical DIP client dimensions (automatically scaled by Per-Monitor V2 DPI so zero clipping!).
-const CLIENT_W_DIP: i32 = 700;
-const CLIENT_H_DIP: i32 = 460;
+/// Logical DIP client dimensions (automatically scaled by Per-Monitor V2 DPI and user-resizable).
+const CLIENT_W_DIP: i32 = 760;
+const CLIENT_H_DIP: i32 = 520;
+const MIN_CLIENT_W_DIP: i32 = 660;
+const MIN_CLIENT_H_DIP: i32 = 460;
 const SIDEBAR_W: f32 = 166.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +74,7 @@ enum SettingsTab {
     Shortcuts,
     Appearance,
     DesktopWidgets,
+    Notifications,
     Storage,
     Privacy,
     Perf,
@@ -72,11 +82,12 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 8] = [
+    const ALL: [SettingsTab; 9] = [
         SettingsTab::Trigger,
         SettingsTab::Shortcuts,
         SettingsTab::Appearance,
         SettingsTab::DesktopWidgets,
+        SettingsTab::Notifications,
         SettingsTab::Storage,
         SettingsTab::Privacy,
         SettingsTab::Perf,
@@ -89,6 +100,7 @@ impl SettingsTab {
             SettingsTab::Shortcuts => "快捷键与粘贴",
             SettingsTab::Appearance => "外观与启动",
             SettingsTab::DesktopWidgets => "桌面页签",
+            SettingsTab::Notifications => "消息通知",
             SettingsTab::Storage => "存储与限额",
             SettingsTab::Privacy => "隐私与安全",
             SettingsTab::Perf => "性能诊断",
@@ -102,6 +114,7 @@ impl SettingsTab {
             SettingsTab::Shortcuts => KubaiIcon::Keyboard,
             SettingsTab::Appearance => KubaiIcon::Palette,
             SettingsTab::DesktopWidgets => KubaiIcon::ListChecks,
+            SettingsTab::Notifications => KubaiIcon::Bell,
             SettingsTab::Storage => KubaiIcon::HardDrive,
             SettingsTab::Privacy => KubaiIcon::ShieldCheck,
             SettingsTab::Perf => KubaiIcon::Activity,
@@ -110,26 +123,161 @@ impl SettingsTab {
     }
 }
 
+const NOTIF_DURATION_SEGMENT_W: f32 = 248.0;
+const NOTIF_DURATION_OPTIONS: [(&str, u64); 4] = [
+    ("3 秒", 3000),
+    ("4.5 秒", 4500),
+    ("6 秒", 6000),
+    ("8 秒", 8000),
+];
+
 const CHOICES_WIDTH: f32 = 312.0;
 /// Desktop-widget list layout inside the settings page (logical DIPs).
 const WIDGET_LIST_Y: f32 = 204.0;
 const WIDGET_ROW_H: f32 = 46.0;
-const WIDGET_ROWS_PER_PAGE: usize = 5;
 const WIDGET_BTN_W: f32 = 58.0;
 const WIDGET_BTN_GAP: f32 = 8.0;
 
-const OPEN_HOTKEY_CHOICES: [(&str, &str); 4] = [
-    ("Alt+V", "Alt+V"),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HotkeyField {
+    Open,
+    Pause,
+}
+
+const HOTKEY_CUSTOM_SENTINEL: &str = "__CUSTOM__";
+const HOTKEY_DROPDOWN_W: f32 = 180.0;
+const HOTKEY_CUSTOM_W: f32 = 76.0;
+const HOTKEY_CTRL_GAP: f32 = 8.0;
+const HOTKEY_MENU_ITEM_H: f32 = 30.0;
+const HOTKEY_MENU_PAD_Y: f32 = 4.0;
+
+const OPEN_HOTKEY_PRESETS: [(&str, &str); 7] = [
+    ("Alt+V（推荐）", "Alt+V"),
     ("Ctrl+Alt+V", "Ctrl+Alt+V"),
     ("Ctrl+Shift+V", "Ctrl+Shift+V"),
     ("Win+Shift+V", "Win+Shift+V"),
+    ("Alt+Space", "Alt+Space"),
+    ("Ctrl+Q", "Ctrl+Q"),
+    ("自定义按键…", HOTKEY_CUSTOM_SENTINEL),
 ];
 
-const PAUSE_HOTKEY_CHOICES: [(&str, &str); 3] = [
+const PAUSE_HOTKEY_PRESETS: [(&str, &str); 5] = [
     ("Ctrl+Shift+Alt+V", "Ctrl+Shift+Alt+V"),
     ("Ctrl+Alt+P", "Ctrl+Alt+P"),
+    ("Ctrl+Shift+P", "Ctrl+Shift+P"),
     ("禁用", "Off"),
+    ("自定义按键…", HOTKEY_CUSTOM_SENTINEL),
 ];
+
+const THEME_SEGMENT_W: f32 = 228.0;
+const OPACITY_SLIDER_W: f32 = 176.0;
+const OPACITY_VAL_W: f32 = 46.0;
+const OPACITY_MIN: u8 = 40;
+const OPACITY_MAX: u8 = 100;
+
+fn hotkey_presets(field: HotkeyField) -> &'static [(&'static str, &'static str)] {
+    match field {
+        HotkeyField::Open => &OPEN_HOTKEY_PRESETS,
+        HotkeyField::Pause => &PAUSE_HOTKEY_PRESETS,
+    }
+}
+
+fn hotkey_row_y(field: HotkeyField) -> f32 {
+    match field {
+        HotkeyField::Open => 62.0,
+        HotkeyField::Pause => 118.0,
+    }
+}
+
+fn hotkey_display_label(spec: &str) -> String {
+    let t = spec.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("off") || t == "禁用" {
+        "禁用".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn hotkey_dropdown_rect(cr: f32, row_y: f32) -> D2D_RECT_F {
+    let left = cr - (HOTKEY_DROPDOWN_W + HOTKEY_CTRL_GAP + HOTKEY_CUSTOM_W);
+    D2D_RECT_F {
+        left,
+        top: row_y + 11.0,
+        right: left + HOTKEY_DROPDOWN_W,
+        bottom: row_y + 45.0,
+    }
+}
+
+fn hotkey_custom_btn_rect(cr: f32, row_y: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: cr - HOTKEY_CUSTOM_W,
+        top: row_y + 11.0,
+        right: cr,
+        bottom: row_y + 45.0,
+    }
+}
+
+fn hotkey_menu_rect(cr: f32, field: HotkeyField) -> D2D_RECT_F {
+    let anchor = hotkey_dropdown_rect(cr, hotkey_row_y(field));
+    let count = hotkey_presets(field).len() as f32;
+    let h = HOTKEY_MENU_PAD_Y * 2.0 + count * HOTKEY_MENU_ITEM_H;
+    D2D_RECT_F {
+        left: anchor.left,
+        top: anchor.bottom + 4.0,
+        right: anchor.right,
+        bottom: anchor.bottom + 4.0 + h,
+    }
+}
+
+fn hotkey_menu_item_at(cr: f32, field: HotkeyField, x: f32, y: f32) -> Option<usize> {
+    let menu = hotkey_menu_rect(cr, field);
+    if x < menu.left || x > menu.right || y < menu.top + HOTKEY_MENU_PAD_Y {
+        return None;
+    }
+    let idx = ((y - (menu.top + HOTKEY_MENU_PAD_Y)) / HOTKEY_MENU_ITEM_H).floor() as isize;
+    if idx >= 0 && (idx as usize) < hotkey_presets(field).len() {
+        Some(idx as usize)
+    } else {
+        None
+    }
+}
+
+fn opacity_track_rect(cr: f32, row_y: f32) -> D2D_RECT_F {
+    let right = cr - OPACITY_VAL_W;
+    let left = right - OPACITY_SLIDER_W;
+    D2D_RECT_F {
+        left,
+        top: row_y + 25.0,
+        right,
+        bottom: row_y + 31.0,
+    }
+}
+
+fn opacity_hit_rect(cr: f32, row_y: f32) -> D2D_RECT_F {
+    let tr = opacity_track_rect(cr, row_y);
+    D2D_RECT_F {
+        left: tr.left - 10.0,
+        top: row_y + 8.0,
+        right: tr.right + 10.0,
+        bottom: row_y + 48.0,
+    }
+}
+
+fn opacity_percent_from_x(cr: f32, x: f32) -> u8 {
+    let tr = opacity_track_rect(cr, 174.0);
+    let span = (tr.right - tr.left).max(1.0);
+    let t = ((x - tr.left) / span).clamp(0.0, 1.0);
+    let val = OPACITY_MIN as f32 + t * (OPACITY_MAX - OPACITY_MIN) as f32;
+    (val.round() as u8).clamp(OPACITY_MIN, OPACITY_MAX)
+}
+
+fn widget_rows_per_page(win_h: f32) -> usize {
+    (((win_h - WIDGET_LIST_Y - 34.0) / WIDGET_ROW_H).floor() as isize).clamp(3, 12) as usize
+}
+
+fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
 
 const TRIGGER_PREVIEW_TOP: f32 = 58.0;
 const TRIGGER_PREVIEW_H: f32 = 96.0;
@@ -275,7 +423,8 @@ const TRIGGER_ROWS: [TriggerRow; 5] = [
 
 fn trigger_preview_screen_rect(cx: f32, cr: f32) -> D2D_RECT_F {
     let total_w = (cr - cx).max(360.0);
-    let screen_w = (total_w - 178.0).clamp(190.0, 304.0);
+    let right_col_w = 184.0;
+    let screen_w = (total_w - right_col_w - 32.0).max(180.0);
     D2D_RECT_F {
         left: cx + 10.0,
         top: TRIGGER_PREVIEW_TOP + 9.0,
@@ -328,17 +477,43 @@ struct SettingsState {
     owner_hwnd: HWND,
     tab: SettingsTab,
     widget_page: usize,
+    open_dropdown: Option<HotkeyField>,
+    dropdown_hover_idx: Option<usize>,
+    recording_hotkey: Option<HotkeyField>,
+    dragging_opacity: bool,
     config: AppConfig,
     save_failed: bool,
     hotkey_status: HotkeyRegistrationStatus,
     update_state: UpdateState,
+    notif_status: NotificationListenerStatus,
     perf: PerfSnapshot,
     d2d: Option<SettingsD2d>,
+}
+
+fn set_hotkey_recording(st: &mut SettingsState, next: Option<HotkeyField>) {
+    let was = st.recording_hotkey.is_some();
+    let now = next.is_some();
+    st.recording_hotkey = next;
+    if now {
+        st.open_dropdown = None;
+        st.dropdown_hover_idx = None;
+    }
+    if was != now {
+        unsafe {
+            let _ = PostMessageW(
+                st.owner_hwnd,
+                WM_SETTINGS_HOTKEY_RECORDING,
+                WPARAM(usize::from(now)),
+                LPARAM(0),
+            );
+        }
+    }
 }
 
 thread_local! {
     static SETTINGS_WIN: RefCell<Option<SettingsState>> = const { RefCell::new(None) };
     static LAST_UPDATED_CONFIG: RefCell<Option<AppConfig>> = const { RefCell::new(None) };
+    static LAST_NOTIF_STATUS: RefCell<NotificationListenerStatus> = RefCell::new(NotificationListenerStatus::default());
 }
 
 pub fn take_updated_config() -> Option<AppConfig> {
@@ -360,6 +535,20 @@ pub fn update_updater_state(state: UpdateState) {
     SETTINGS_WIN.with(|slot| {
         if let Some(st) = slot.borrow_mut().as_mut() {
             st.update_state = state;
+            unsafe {
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
+}
+
+pub fn update_notification_status(status: NotificationListenerStatus) {
+    LAST_NOTIF_STATUS.with(|slot| {
+        *slot.borrow_mut() = status.clone();
+    });
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            st.notif_status = status;
             unsafe {
                 let _ = InvalidateRect(st.hwnd, None, false);
             }
@@ -425,6 +614,7 @@ fn open_settings_internal(
                 st.perf = perf;
                 st.hotkey_status = hotkey_status;
                 st.update_state = update_state;
+                st.notif_status = LAST_NOTIF_STATUS.with(|s| s.borrow().clone());
             }
         });
         unsafe {
@@ -457,7 +647,12 @@ fn open_settings_internal(
         };
         RegisterClassW(&wc);
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let style = WS_OVERLAPPED
+            | WS_CAPTION
+            | WS_SYSMENU
+            | WS_THICKFRAME
+            | WS_MINIMIZEBOX
+            | WS_MAXIMIZEBOX;
         let ex_style = WINDOW_EX_STYLE::default();
 
         // Create hidden first so we can query exact Per-Monitor V2 DPI and size client rect cleanly!
@@ -527,10 +722,15 @@ fn open_settings_internal(
                 owner_hwnd,
                 tab: initial_tab,
                 widget_page: 0,
+                open_dropdown: None,
+                dropdown_hover_idx: None,
+                recording_hotkey: None,
+                dragging_opacity: false,
                 config,
                 save_failed: false,
                 hotkey_status,
                 update_state,
+                notif_status: LAST_NOTIF_STATUS.with(|s| s.borrow().clone()),
                 perf,
                 d2d,
             });
@@ -632,14 +832,17 @@ fn init_settings_d2d(hwnd: HWND) -> windows::core::Result<SettingsD2d> {
 
         let font_body = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
         let _ = font_body.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        typo.apply_ellipsis_trimming(&font_body);
 
         let font_bold = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0)?;
         let _ = font_bold.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = font_bold.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        typo.apply_ellipsis_trimming(&font_bold);
 
         let font_val_right = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5)?;
         let _ = font_val_right.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = font_val_right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        typo.apply_ellipsis_trimming(&font_val_right);
 
         let font_seg_center = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?;
         let _ = font_seg_center.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -647,9 +850,12 @@ fn init_settings_d2d(hwnd: HWND) -> windows::core::Result<SettingsD2d> {
         let _ = font_seg_center.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         let font_title = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.0)?;
+        let _ = font_title.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        typo.apply_ellipsis_trimming(&font_title);
 
         let font_small = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 12.0)?;
         let _ = font_small.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        typo.apply_ellipsis_trimming(&font_small);
 
         let round_stroke = icons::create_round_stroke_style(&d2d);
         Ok(SettingsD2d {
@@ -704,17 +910,46 @@ unsafe extern "system" fn settings_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_GETMINMAXINFO => {
+            let mmi = lparam.0 as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                let dpi = {
+                    let d = GetDpiForWindow(hwnd);
+                    if d == 0 { 96 } else { d }
+                };
+                let style = WS_OVERLAPPED
+                    | WS_CAPTION
+                    | WS_SYSMENU
+                    | WS_THICKFRAME
+                    | WS_MINIMIZEBOX
+                    | WS_MAXIMIZEBOX;
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (MIN_CLIENT_W_DIP as f32 * dpi as f32 / 96.0).round() as i32,
+                    bottom: (MIN_CLIENT_H_DIP as f32 * dpi as f32 / 96.0).round() as i32,
+                };
+                let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE::default(), dpi);
+                (*mmi).ptMinTrackSize.x = rc.right - rc.left;
+                (*mmi).ptMinTrackSize.y = rc.bottom - rc.top;
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             if w > 0 && h > 0 {
                 SETTINGS_WIN.with(|slot| {
-                    if let Some(ref st) = *slot.borrow() {
+                    if let Some(ref mut st) = *slot.borrow_mut() {
+                        st.open_dropdown = None;
+                        st.dropdown_hover_idx = None;
                         if let Some(ref d2d) = st.d2d {
                             let _ = d2d.rt.Resize(&D2D_SIZE_U { width: w, height: h });
                         }
                     }
                 });
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -751,6 +986,122 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            SETTINGS_WIN.with(|slot| {
+                if let Some(ref mut st) = *slot.borrow_mut() {
+                    let client_w = st
+                        .d2d
+                        .as_ref()
+                        .map(|d| d.rt.GetSize().width)
+                        .unwrap_or(CLIENT_W_DIP as f32);
+                    let cr = client_w - 28.0;
+                    if st.dragging_opacity && st.tab == SettingsTab::Appearance {
+                        let next = opacity_percent_from_x(cr, x);
+                        if st.config.appearance.bg_opacity_percent != next {
+                            st.config.appearance.bg_opacity_percent = next;
+                            push_config_update(st);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    } else if let Some(field) = st.open_dropdown {
+                        let next_hover = hotkey_menu_item_at(cr, field, x, y);
+                        if st.dropdown_hover_idx != next_hover {
+                            st.dropdown_hover_idx = next_hover;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            let mut stopped = false;
+            SETTINGS_WIN.with(|slot| {
+                if let Some(ref mut st) = *slot.borrow_mut() {
+                    if st.dragging_opacity {
+                        st.dragging_opacity = false;
+                        stopped = true;
+                    }
+                }
+            });
+            if stopped && msg == WM_LBUTTONUP {
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            SETTINGS_WIN.with(|slot| {
+                if let Some(ref mut st) = *slot.borrow_mut() {
+                    let mut dirty = false;
+                    if st.open_dropdown.is_some() {
+                        st.open_dropdown = None;
+                        st.dropdown_hover_idx = None;
+                        dirty = true;
+                    }
+                    if st.recording_hotkey.is_some() {
+                        set_hotkey_recording(st, None);
+                        dirty = true;
+                    }
+                    if dirty {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u32;
+            let mut handled = false;
+            SETTINGS_WIN.with(|slot| {
+                if let Some(ref mut st) = *slot.borrow_mut() {
+                    if let Some(field) = st.recording_hotkey {
+                        handled = true;
+                        if vk == VK_ESCAPE.0 as u32 {
+                            set_hotkey_recording(st, None);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return;
+                        }
+                        let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                        let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                        let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                        let win = GetKeyState(VK_LWIN.0 as i32) < 0
+                            || GetKeyState(VK_RWIN.0 as i32) < 0;
+                        if !(ctrl || alt || shift || win)
+                            && field == HotkeyField::Pause
+                            && (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32)
+                        {
+                            st.config.hotkey.pause = "Off".to_string();
+                            set_hotkey_recording(st, None);
+                            push_config_update(st);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return;
+                        }
+                        if let Some(spec) = format_hotkey_from_vk(ctrl, alt, shift, win, vk) {
+                            match field {
+                                HotkeyField::Open => st.config.hotkey.open = spec,
+                                HotkeyField::Pause => st.config.hotkey.pause = spec,
+                            }
+                            set_hotkey_recording(st, None);
+                            push_config_update(st);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    } else if st.open_dropdown.is_some() && vk == VK_ESCAPE.0 as u32 {
+                        st.open_dropdown = None;
+                        st.dropdown_hover_idx = None;
+                        handled = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            });
+            if handled {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_LBUTTONDOWN => {
             let dpi = GetDpiForWindow(hwnd);
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
@@ -760,13 +1111,47 @@ unsafe extern "system" fn settings_wnd_proc(
 
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
+                    let (client_w, win_h) = st
+                        .d2d
+                        .as_ref()
+                        .map(|d| {
+                            let sz = d.rt.GetSize();
+                            (sz.width, sz.height)
+                        })
+                        .unwrap_or((CLIENT_W_DIP as f32, CLIENT_H_DIP as f32));
+                    let cx = SIDEBAR_W + 24.0;
+                    let cr = client_w - 28.0;
+
+                    // If a hotkey dropdown menu is open, handle menu selection or dismissal first.
+                    if let Some(field) = st.open_dropdown {
+                        if let Some(idx) = hotkey_menu_item_at(cr, field, x, y) {
+                            let (_, spec) = hotkey_presets(field)[idx];
+                            st.open_dropdown = None;
+                            st.dropdown_hover_idx = None;
+                            if spec == HOTKEY_CUSTOM_SENTINEL {
+                                set_hotkey_recording(st, Some(field));
+                            } else {
+                                match field {
+                                    HotkeyField::Open => st.config.hotkey.open = spec.to_string(),
+                                    HotkeyField::Pause => st.config.hotkey.pause = spec.to_string(),
+                                }
+                                push_config_update(st);
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return;
+                        }
+                        let anchor = hotkey_dropdown_rect(cr, hotkey_row_y(field));
+                        st.open_dropdown = None;
+                        st.dropdown_hover_idx = None;
+                        let _ = InvalidateRect(hwnd, None, false);
+                        if rect_contains(anchor, x, y) {
+                            return;
+                        }
+                    }
+
                     // Sidebar tab click + bottom version badge click
                     if x < SIDEBAR_W {
-                        let win_h = st
-                            .d2d
-                            .as_ref()
-                            .map(|d| d.rt.GetSize().height)
-                            .unwrap_or(CLIENT_H_DIP as f32);
+                        set_hotkey_recording(st, None);
                         if y >= win_h - 42.0 {
                             st.tab = SettingsTab::About;
                             let _ = InvalidateRect(hwnd, None, false);
@@ -780,14 +1165,6 @@ unsafe extern "system" fn settings_wnd_proc(
                         return;
                     }
 
-                    let client_w = st
-                        .d2d
-                        .as_ref()
-                        .map(|d| d.rt.GetSize().width)
-                        .unwrap_or(CLIENT_W_DIP as f32);
-                    let cx = SIDEBAR_W + 24.0;
-                    let cr = client_w - 28.0;
-
                     // Content rows start at y = 62, each row height = 56px
                     let row = ((y - 62.0) / 56.0).floor() as isize;
                     let mut changed = false;
@@ -796,18 +1173,14 @@ unsafe extern "system" fn settings_wnd_proc(
                         SettingsTab::Trigger => {
                             let screen = trigger_preview_screen_rect(cx, cr);
                             let btn = trigger_overlay_btn_rect(cx, cr);
-                            if (btn.left..=btn.right).contains(&x)
-                                && (btn.top..=btn.bottom).contains(&y)
-                            {
+                            if rect_contains(btn, x, y) {
                                 let _ = PostMessageW(
                                     st.owner_hwnd,
                                     WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY,
                                     WPARAM(0),
                                     LPARAM(0),
                                 );
-                            } else if (screen.left..=screen.right).contains(&x)
-                                && (screen.top..=screen.bottom).contains(&y)
-                            {
+                            } else if rect_contains(screen, x, y) {
                                 let ratio = ((x - screen.left) / (screen.right - screen.left).max(1.0))
                                     .clamp(0.05, 0.95);
                                 let mut pct = (ratio * 100.0).round() as i32;
@@ -831,38 +1204,50 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                         }
                         SettingsTab::Shortcuts => match row {
-                            0 => {
-                                let left = cr - CHOICES_WIDTH;
-                                if x >= left && x <= cr {
-                                    let cell_w = CHOICES_WIDTH / OPEN_HOTKEY_CHOICES.len() as f32;
-                                    let idx = ((x - left) / cell_w).floor() as usize;
-                                    if let Some((_, spec)) = OPEN_HOTKEY_CHOICES.get(idx) {
-                                        st.config.hotkey.open = (*spec).to_string();
-                                        changed = true;
-                                    }
-                                }
-                            }
-                            1 => {
-                                let left = cr - CHOICES_WIDTH;
-                                if x >= left && x <= cr {
-                                    let cell_w = CHOICES_WIDTH / PAUSE_HOTKEY_CHOICES.len() as f32;
-                                    let idx = ((x - left) / cell_w).floor() as usize;
-                                    if let Some((_, spec)) = PAUSE_HOTKEY_CHOICES.get(idx) {
-                                        st.config.hotkey.pause = (*spec).to_string();
-                                        changed = true;
-                                    }
+                            0 | 1 => {
+                                let field = if row == 0 {
+                                    HotkeyField::Open
+                                } else {
+                                    HotkeyField::Pause
+                                };
+                                let ry = hotkey_row_y(field);
+                                let drop_r = hotkey_dropdown_rect(cr, ry);
+                                let custom_r = hotkey_custom_btn_rect(cr, ry);
+                                if rect_contains(custom_r, x, y) {
+                                    let next = if st.recording_hotkey == Some(field) {
+                                        None
+                                    } else {
+                                        Some(field)
+                                    };
+                                    set_hotkey_recording(st, next);
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                } else if rect_contains(drop_r, x, y) {
+                                    set_hotkey_recording(st, None);
+                                    st.open_dropdown = Some(field);
+                                    st.dropdown_hover_idx = None;
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                } else if st.recording_hotkey.is_some() {
+                                    set_hotkey_recording(st, None);
+                                    let _ = InvalidateRect(hwnd, None, false);
                                 }
                             }
                             2 => {
+                                set_hotkey_recording(st, None);
                                 st.config.hotkey.auto_paste = !st.config.hotkey.auto_paste;
                                 changed = true;
                             }
                             3 => {
+                                set_hotkey_recording(st, None);
                                 st.config.performance.ocr_enabled =
                                     !st.config.performance.ocr_enabled;
                                 changed = true;
                             }
-                            _ => {}
+                            _ => {
+                                if st.recording_hotkey.is_some() {
+                                    set_hotkey_recording(st, None);
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
                         },
                         SettingsTab::Appearance => match row {
                             0 => {
@@ -882,25 +1267,49 @@ unsafe extern "system" fn settings_wnd_proc(
                                 changed = true;
                             }
                             1 => {
-                                st.config.appearance.theme = match st.config.appearance.theme {
-                                    ThemeMode::System => ThemeMode::Dark,
-                                    ThemeMode::Dark => ThemeMode::Light,
-                                    ThemeMode::Light => ThemeMode::System,
+                                // 3-choice theme segmented control [浅色 | 深色 | 跟随系统]
+                                let left = cr - THEME_SEGMENT_W;
+                                let cell_w = THEME_SEGMENT_W / 3.0;
+                                st.config.appearance.theme = if x >= left && x <= cr {
+                                    match ((x - left) / cell_w).floor() as usize {
+                                        0 => ThemeMode::Light,
+                                        1 => ThemeMode::Dark,
+                                        _ => ThemeMode::System,
+                                    }
+                                } else {
+                                    match st.config.appearance.theme {
+                                        ThemeMode::Light => ThemeMode::Dark,
+                                        ThemeMode::Dark => ThemeMode::System,
+                                        ThemeMode::System => ThemeMode::Light,
+                                    }
                                 };
                                 apply_window_material(hwnd, resolve_dark(&st.config), false);
                                 changed = true;
                             }
                             2 => {
+                                // Background opacity slider [40% .. 100%]
+                                if rect_contains(opacity_hit_rect(cr, 174.0), x, y) {
+                                    st.dragging_opacity = true;
+                                    let _ = SetCapture(hwnd);
+                                    let next = opacity_percent_from_x(cr, x);
+                                    if st.config.appearance.bg_opacity_percent != next {
+                                        st.config.appearance.bg_opacity_percent = next;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            3 => {
                                 st.config.performance.low_power = !st.config.performance.low_power;
                                 changed = true;
                             }
-                            3 => {
+                            4 => {
                                 st.config.autostart = !st.config.autostart;
                                 changed = true;
                             }
                             _ => {}
                         },
                         SettingsTab::DesktopWidgets => {
+                            let rows_per_page = widget_rows_per_page(win_h);
                             if (62.0..118.0).contains(&y) {
                                 st.config.desktop_widgets.enabled =
                                     !st.config.desktop_widgets.enabled;
@@ -908,21 +1317,20 @@ unsafe extern "system" fn settings_wnd_proc(
                             } else if (118.0..174.0).contains(&y) {
                                 pending_editor = Some(None);
                             } else if y >= WIDGET_LIST_Y
-                                && y < WIDGET_LIST_Y + WIDGET_ROW_H * WIDGET_ROWS_PER_PAGE as f32
+                                && y < WIDGET_LIST_Y + WIDGET_ROW_H * rows_per_page as f32
                             {
                                 let row = ((y - WIDGET_LIST_Y) / WIDGET_ROW_H).floor() as usize;
                                 let widgets_len = st.config.desktop_widgets.widgets.len();
-                                let pages = widgets_len.div_ceil(WIDGET_ROWS_PER_PAGE).max(1);
+                                let pages = widgets_len.div_ceil(rows_per_page).max(1);
                                 let page = st.widget_page.min(pages - 1);
-                                let idx = page * WIDGET_ROWS_PER_PAGE + row;
+                                let idx = page * rows_per_page + row;
                                 if idx < widgets_len {
                                     let del_left = cr - WIDGET_BTN_W;
                                     let edit_left = del_left - WIDGET_BTN_GAP - WIDGET_BTN_W;
                                     if x >= del_left && x <= cr {
                                         st.config.desktop_widgets.widgets.remove(idx);
                                         let new_len = st.config.desktop_widgets.widgets.len();
-                                        let new_pages =
-                                            new_len.div_ceil(WIDGET_ROWS_PER_PAGE).max(1);
+                                        let new_pages = new_len.div_ceil(rows_per_page).max(1);
                                         st.widget_page = st.widget_page.min(new_pages - 1);
                                         changed = true;
                                     } else if x >= SIDEBAR_W + 24.0 && x < edit_left + WIDGET_BTN_W {
@@ -932,15 +1340,67 @@ unsafe extern "system" fn settings_wnd_proc(
                                         )));
                                     }
                                 }
-                            } else if (436.0..458.0).contains(&y) {
+                            } else if y >= win_h - 32.0 && y <= win_h - 4.0 {
                                 let len = st.config.desktop_widgets.widgets.len();
-                                let pages = len.div_ceil(WIDGET_ROWS_PER_PAGE).max(1);
+                                let pages = len.div_ceil(rows_per_page).max(1);
                                 if pages > 1 && x >= cr - 210.0 && x <= cr {
                                     st.widget_page = (st.widget_page + 1) % pages;
                                     let _ = InvalidateRect(hwnd, None, false);
                                 }
                             }
                         }
+                        SettingsTab::Notifications => match row {
+                            0 => {
+                                st.config.notifications.enabled = !st.config.notifications.enabled;
+                                changed = true;
+                            }
+                            1 => {
+                                st.config.notifications.island_banner =
+                                    !st.config.notifications.island_banner;
+                                changed = true;
+                            }
+                            2 => {
+                                let left = cr - NOTIF_DURATION_SEGMENT_W;
+                                let cell_w =
+                                    NOTIF_DURATION_SEGMENT_W / NOTIF_DURATION_OPTIONS.len() as f32;
+                                let next_ms = if x >= left && x <= cr {
+                                    let idx = ((x - left) / cell_w).floor() as usize;
+                                    NOTIF_DURATION_OPTIONS
+                                        .get(idx.min(NOTIF_DURATION_OPTIONS.len() - 1))
+                                        .map(|(_, ms)| *ms)
+                                        .unwrap_or(4500)
+                                } else {
+                                    let cur = st.config.notifications.banner_duration_ms;
+                                    let next_idx = NOTIF_DURATION_OPTIONS
+                                        .iter()
+                                        .position(|(_, ms)| *ms == cur)
+                                        .map(|i| (i + 1) % NOTIF_DURATION_OPTIONS.len())
+                                        .unwrap_or(1);
+                                    NOTIF_DURATION_OPTIONS[next_idx].1
+                                };
+                                st.config.notifications.banner_duration_ms = next_ms;
+                                changed = true;
+                            }
+                            3 => {
+                                st.config.notifications.mute_in_fullscreen =
+                                    !st.config.notifications.mute_in_fullscreen;
+                                changed = true;
+                            }
+                            4 => {
+                                st.config.notifications.do_not_disturb =
+                                    !st.config.notifications.do_not_disturb;
+                                changed = true;
+                            }
+                            5 => {
+                                let _ = PostMessageW(
+                                    st.owner_hwnd,
+                                    WM_SETTINGS_ACTION_TEST_NOTIFICATION,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            _ => {}
+                        },
                         SettingsTab::Storage => match row {
                             0 => {
                                 st.config.history.total_limit = match st.config.history.total_limit {
@@ -1086,6 +1546,12 @@ unsafe extern "system" fn settings_wnd_proc(
             if let Some((index, mut cfg)) = take_widget_editor_result() {
                 SETTINGS_WIN.with(|slot| {
                     if let Some(st) = slot.borrow_mut().as_mut() {
+                        let win_h = st
+                            .d2d
+                            .as_ref()
+                            .map(|d| d.rt.GetSize().height)
+                            .unwrap_or(CLIENT_H_DIP as f32);
+                        let rows_per_page = widget_rows_per_page(win_h);
                         let n = st.config.desktop_widgets.widgets.len();
                         match index {
                             Some(i) if i < n => {
@@ -1098,8 +1564,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                     cfg.y = dy;
                                     st.config.desktop_widgets.widgets.push(cfg);
                                     st.config.desktop_widgets.enabled = true;
-                                    let pages = st.config.desktop_widgets.widgets.len()
-                                        .div_ceil(WIDGET_ROWS_PER_PAGE)
+                                    let pages = st
+                                        .config
+                                        .desktop_widgets
+                                        .widgets
+                                        .len()
+                                        .div_ceil(rows_per_page)
                                         .max(1);
                                     st.widget_page = pages - 1;
                                 }
@@ -1131,7 +1601,8 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_DESTROY => {
             SETTINGS_WIN.with(|slot| {
-                if let Some(st) = slot.borrow_mut().take() {
+                if let Some(mut st) = slot.borrow_mut().take() {
+                    set_hotkey_recording(&mut st, None);
                     if let Some(ref d2d) = st.d2d {
                         icons::release_factory_cache(&d2d._d2d);
                     }
@@ -1238,8 +1709,8 @@ fn paint_settings(st: &SettingsState) {
                         right: SIDEBAR_W - 10.0,
                         bottom: ty + 30.0,
                     },
-                    radiusX: 8.0,
-                    radiusY: 8.0,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
                 };
                 rt.FillRoundedRectangle(&rr, &b_sel);
             }
@@ -1288,8 +1759,8 @@ fn paint_settings(st: &SettingsState) {
                 right: SIDEBAR_W - 12.0,
                 bottom: win_h - 12.0,
             },
-            radiusX: 8.0,
-            radiusY: 8.0,
+            radiusX: UiRadius::CONTROL,
+            radiusY: UiRadius::CONTROL,
         };
         rt.FillRoundedRectangle(&ver_badge_rr, &b_sel);
         let badge_txt = if st.update_state.has_available_update() {
@@ -1342,8 +1813,8 @@ fn paint_settings(st: &SettingsState) {
                         right: cr,
                         bottom: TRIGGER_PREVIEW_TOP + TRIGGER_PREVIEW_H,
                     },
-                    radiusX: 12.0,
-                    radiusY: 12.0,
+                    radiusX: UiRadius::CARD,
+                    radiusY: UiRadius::CARD,
                 };
                 rt.FillRoundedRectangle(&hero_rr, &b_sel);
                 rt.DrawRoundedRectangle(&hero_rr, &b_hair, 1.0, None);
@@ -1353,8 +1824,8 @@ fn paint_settings(st: &SettingsState) {
                 let screen_w = screen.right - screen.left;
                 let screen_rr = D2D1_ROUNDED_RECT {
                     rect: screen,
-                    radiusX: 8.0,
-                    radiusY: 8.0,
+                    radiusX: UiRadius::ITEM,
+                    radiusY: UiRadius::ITEM,
                 };
                 if let Some(b_desk) = mk_brush(
                     rt,
@@ -1529,8 +2000,8 @@ fn paint_settings(st: &SettingsState) {
                 );
                 let btn_rr = D2D1_ROUNDED_RECT {
                     rect: btn,
-                    radiusX: 8.0,
-                    radiusY: 8.0,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
                 };
                 rt.FillRoundedRectangle(&btn_rr, &b_accent);
                 icons::draw_kubai_icon(
@@ -1586,8 +2057,8 @@ fn paint_settings(st: &SettingsState) {
                     let width = option.cell_width(cfg);
                     let track = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F { left, top: y + 10.0, right: cr, bottom: y + 44.0 },
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: UiRadius::CONTROL,
+                        radiusY: UiRadius::CONTROL,
                     };
                     rt.FillRoundedRectangle(&track, &b_sel);
                     for (i, (label, value)) in option.options(cfg).iter().enumerate() {
@@ -1601,7 +2072,11 @@ fn paint_settings(st: &SettingsState) {
                         let selected = enabled && *value == (option.value)(cfg);
                         if selected {
                             rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT { rect, radiusX: 6.0, radiusY: 6.0 },
+                                &D2D1_ROUNDED_RECT {
+                                    rect,
+                                    radiusX: UiRadius::CONTROL_INNER,
+                                    radiusY: UiRadius::CONTROL_INNER,
+                                },
                                 &b_accent,
                             );
                         }
@@ -1622,32 +2097,67 @@ fn paint_settings(st: &SettingsState) {
                 }
             }
             SettingsTab::Shortcuts => {
-                let open_note = if st.hotkey_status.open_registered {
+                let open_recording = st.recording_hotkey == Some(HotkeyField::Open);
+                let open_note = if open_recording {
+                    "请直接按下目标组合键（如 Ctrl+Shift+Q），Esc 取消"
+                } else if st.hotkey_status.open_registered {
                     "已生效 · 推荐 Alt+V 避免占用纯文本粘贴"
                 } else {
-                    "当前组合已被其他软件占用，请点击切换"
+                    "当前组合已被其他软件占用，请下拉切换或自定义"
                 };
-                draw_choice_row(
-                    rt, d2d, cx, cr, 62.0,
+                draw_hotkey_dropdown_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    hotkey_row_y(HotkeyField::Open),
                     "呼出灵动岛",
                     open_note,
-                    &OPEN_HOTKEY_CHOICES,
-                    &st.config.hotkey.open,
-                    &b_ink1, &b_ink2, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                    &hotkey_display_label(&st.config.hotkey.open),
+                    st.open_dropdown == Some(HotkeyField::Open),
+                    open_recording,
+                    &b_ink1,
+                    &b_ink2,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                    stroke,
                 );
 
-                let pause_note = if st.hotkey_status.pause_registered {
+                let pause_recording = st.recording_hotkey == Some(HotkeyField::Pause);
+                let pause_off = st.config.hotkey.pause.trim().is_empty()
+                    || st.config.hotkey.pause.eq_ignore_ascii_case("off")
+                    || st.config.hotkey.pause == "禁用";
+                let pause_note = if pause_recording {
+                    "请按下组合键，按 Backspace/Delete 禁用，Esc 取消"
+                } else if pause_off {
+                    "已禁用 · 仍可通过托盘或面板顶部按钮暂停记录"
+                } else if st.hotkey_status.pause_registered {
                     "已生效 · 一键暂停或恢复剪贴板记录"
                 } else {
-                    "当前组合已被占用，请点击切换或禁用"
+                    "当前组合已被占用，请下拉切换、自定义或禁用"
                 };
-                draw_choice_row(
-                    rt, d2d, cx, cr, 118.0,
+                draw_hotkey_dropdown_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    hotkey_row_y(HotkeyField::Pause),
                     "暂停 / 恢复记录",
                     pause_note,
-                    &PAUSE_HOTKEY_CHOICES,
-                    &st.config.hotkey.pause,
-                    &b_ink1, &b_ink2, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                    &hotkey_display_label(&st.config.hotkey.pause),
+                    st.open_dropdown == Some(HotkeyField::Pause),
+                    pause_recording,
+                    &b_ink1,
+                    &b_ink2,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                    stroke,
                 );
 
                 draw_switch_row(
@@ -1684,27 +2194,48 @@ fn paint_settings(st: &SettingsState) {
                     st.config.appearance.layout_mode == LayoutMode::Horizontal,
                     &b_ink1, &b_ink2, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
-                let theme_str = match st.config.appearance.theme {
-                    ThemeMode::System => "跟随系统",
-                    ThemeMode::Dark => "黑曜石深色",
-                    ThemeMode::Light => "浅色",
-                };
-                draw_value_row(
-                    rt, d2d, cx, cr, 118.0,
+                draw_theme_segment_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    118.0,
                     "界面主题",
-                    "支持黑曜石深色、浅色与跟随 Windows 系统（点击切换）",
-                    theme_str,
-                    &b_ink1, &b_ink3, &b_hair, &b_accent,
+                    "默认纯白浅色，也支持黑曜石深色与跟随系统",
+                    &st.config.appearance.theme,
+                    &b_ink1,
+                    &b_ink2,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                draw_opacity_slider_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    174.0,
+                    "背景不透明度",
+                    "支持拖拽调节（40%–100%，默认 100% 完全不透明）",
+                    st.config.appearance.bg_opacity_percent,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
                 );
                 draw_switch_row(
-                    rt, d2d, cx, cr, 174.0,
+                    rt, d2d, cx, cr, 230.0,
                     "低功耗模式",
                     "关闭柔和阴影与过渡动画，进一步降低资源占用",
                     st.config.performance.low_power,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt, d2d, cx, cr, 230.0,
+                    rt, d2d, cx, cr, 286.0,
                     "开机自动启动",
                     "注册到当前用户 Run 项（默认关闭）",
                     st.config.autostart,
@@ -1713,6 +2244,7 @@ fn paint_settings(st: &SettingsState) {
             }
             SettingsTab::DesktopWidgets => {
                 let widgets = &st.config.desktop_widgets.widgets;
+                let rows_per_page = widget_rows_per_page(win_h);
                 draw_switch_row(
                     rt, d2d, cx, cr, 62.0,
                     "启用桌面页签",
@@ -1743,7 +2275,7 @@ fn paint_settings(st: &SettingsState) {
                         &b_ink3,
                     );
                 } else {
-                    let pages = widgets.len().div_ceil(WIDGET_ROWS_PER_PAGE).max(1);
+                    let pages = widgets.len().div_ceil(rows_per_page).max(1);
                     let page = st.widget_page.min(pages - 1);
                     let b_row = mk_brush(
                         rt,
@@ -1754,8 +2286,8 @@ fn paint_settings(st: &SettingsState) {
                         },
                     );
                     let b_danger = mk_brush(rt, pal.status_danger);
-                    for i in 0..WIDGET_ROWS_PER_PAGE {
-                        let idx = page * WIDGET_ROWS_PER_PAGE + i;
+                    for i in 0..rows_per_page {
+                        let idx = page * rows_per_page + i;
                         let Some(w) = widgets.get(idx) else {
                             break;
                         };
@@ -1763,7 +2295,11 @@ fn paint_settings(st: &SettingsState) {
                         let row_rect = D2D_RECT_F { left: cx, top: y, right: cr, bottom: y + 42.0 };
                         if let Some(ref b) = b_row {
                             rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT { rect: row_rect, radiusX: 8.0, radiusY: 8.0 },
+                                &D2D1_ROUNDED_RECT {
+                                    rect: row_rect,
+                                    radiusX: UiRadius::ITEM,
+                                    radiusY: UiRadius::ITEM,
+                                },
                                 b,
                             );
                         }
@@ -1809,8 +2345,22 @@ fn paint_settings(st: &SettingsState) {
                         );
                         let edit_rect = D2D_RECT_F { left: edit_left, top: y + 8.0, right: edit_left + WIDGET_BTN_W, bottom: y + 34.0 };
                         let del_rect = D2D_RECT_F { left: del_left, top: y + 8.0, right: cr, bottom: y + 34.0 };
-                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: edit_rect, radiusX: 6.0, radiusY: 6.0 }, &b_sel);
-                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: del_rect, radiusX: 6.0, radiusY: 6.0 }, &b_sel);
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: edit_rect,
+                                radiusX: UiRadius::CONTROL,
+                                radiusY: UiRadius::CONTROL,
+                            },
+                            &b_sel,
+                        );
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: del_rect,
+                                radiusX: UiRadius::CONTROL,
+                                radiusY: UiRadius::CONTROL,
+                            },
+                            &b_sel,
+                        );
                         draw_str(rt, &d2d.font_seg_center, "编辑", edit_rect, &b_ink1);
                         draw_str(rt, &d2d.font_seg_center, "删除", del_rect, b_danger.as_ref().unwrap_or(&b_ink2));
                     }
@@ -1819,11 +2369,109 @@ fn paint_settings(st: &SettingsState) {
                             rt,
                             &d2d.font_small,
                             &format!("第 {}/{} 页 · 点击翻页", page + 1, pages),
-                            D2D_RECT_F { left: cr - 210.0, top: 438.0, right: cr, bottom: 458.0 },
+                            D2D_RECT_F { left: cr - 210.0, top: win_h - 28.0, right: cr, bottom: win_h - 8.0 },
                             &b_ink3,
                         );
                     }
                 }
+            }
+            SettingsTab::Notifications => {
+                draw_switch_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    62.0,
+                    "接入 Windows 消息通知",
+                    "零轮询监听系统通知中心（微信、浏览器、邮件等），自动提取验证码",
+                    st.config.notifications.enabled,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                draw_switch_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    118.0,
+                    "灵动岛顶部弹窗提醒",
+                    "新通知到达时从屏幕顶部平滑展开轻提示胶囊，点击可一键复制",
+                    st.config.notifications.island_banner,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                draw_notif_duration_segment_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    174.0,
+                    "顶部提醒停留时长",
+                    "胶囊自动收起前的展示时间（悬停或展开面板时暂停倒计时）",
+                    st.config.notifications.banner_duration_ms,
+                    &b_ink1,
+                    &b_ink2,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                draw_switch_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    230.0,
+                    "全屏时自动静默",
+                    "游戏、演示或全屏观影时仅同步到消息列表，不弹出顶部提醒",
+                    st.config.notifications.mute_in_fullscreen,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                draw_switch_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    286.0,
+                    "勿扰模式（暂停顶部弹窗）",
+                    "临时屏蔽顶部灵动岛提醒，仍可在面板右上角铃铛内查看历史消息",
+                    st.config.notifications.do_not_disturb,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                let status_desc = st.notif_status.summary();
+                draw_value_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    342.0,
+                    "系统通知监听状态与体验测试",
+                    &status_desc,
+                    "发送测试通知",
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_accent,
+                );
             }
             SettingsTab::Storage => {
                 let lim = format!("{} 条", st.config.history.total_limit);
@@ -1938,8 +2586,8 @@ fn paint_settings(st: &SettingsState) {
                         right: cr,
                         bottom: 206.0,
                     },
-                    radiusX: 12.0,
-                    radiusY: 12.0,
+                    radiusX: UiRadius::CARD,
+                    radiusY: UiRadius::CARD,
                 };
                 rt.FillRoundedRectangle(&card_rr, &b_sel);
                 rt.DrawRoundedRectangle(&card_rr, &b_hair, 1.0, None);
@@ -2111,8 +2759,8 @@ fn paint_settings(st: &SettingsState) {
                         right: cx + 156.0,
                         bottom: 190.0,
                     },
-                    radiusX: 8.0,
-                    radiusY: 8.0,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
                 };
                 rt.FillRoundedRectangle(&btn1, if busy { &b_hair } else { &b_accent });
                 draw_str(
@@ -2131,8 +2779,8 @@ fn paint_settings(st: &SettingsState) {
                         right: cx + 276.0,
                         bottom: 190.0,
                     },
-                    radiusX: 8.0,
-                    radiusY: 8.0,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
                 };
                 rt.DrawRoundedRectangle(&btn2, &b_hair, 1.0, None);
                 draw_str(rt, &d2d.font_seg_center, btn2_lbl, btn2.rect, &b_ink2);
@@ -2145,8 +2793,8 @@ fn paint_settings(st: &SettingsState) {
                             right: cx + 396.0,
                             bottom: 190.0,
                         },
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: UiRadius::CONTROL,
+                        radiusY: UiRadius::CONTROL,
                     };
                     rt.DrawRoundedRectangle(&btn3, &b_hair, 1.0, None);
                     draw_str(rt, &d2d.font_seg_center, "打开发布页", btn3.rect, &b_ink2);
@@ -2177,12 +2825,37 @@ fn paint_settings(st: &SettingsState) {
             }
         }
 
+        // Render floating hotkey dropdown popup LAST so it cleanly overlays lower rows.
+        if st.tab == SettingsTab::Shortcuts {
+            if let Some(field) = st.open_dropdown {
+                let current_spec = match field {
+                    HotkeyField::Open => st.config.hotkey.open.as_str(),
+                    HotkeyField::Pause => st.config.hotkey.pause.as_str(),
+                };
+                draw_hotkey_dropdown_menu(
+                    rt,
+                    d2d,
+                    cr,
+                    field,
+                    current_spec,
+                    st.dropdown_hover_idx,
+                    dark,
+                    &b_ink1,
+                    &b_ink2,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+            }
+        }
+
         let _ = rt.EndDraw(None, None);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_choice_row(
+unsafe fn draw_hotkey_dropdown_row(
     rt: &ID2D1HwndRenderTarget,
     d2d: &SettingsD2d,
     x: f32,
@@ -2190,8 +2863,242 @@ unsafe fn draw_choice_row(
     y: f32,
     title: &str,
     desc: &str,
-    choices: &[(&str, &str)],
-    current: &str,
+    current_label: &str,
+    dropdown_open: bool,
+    recording: bool,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_ink2: &ID2D1SolidColorBrush,
+    b_ink3: &ID2D1SolidColorBrush,
+    b_hair: &ID2D1SolidColorBrush,
+    b_track: &ID2D1SolidColorBrush,
+    b_accent: &ID2D1SolidColorBrush,
+    b_white: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    let drop_r = hotkey_dropdown_rect(r, y);
+    let custom_r = hotkey_custom_btn_rect(r, y);
+
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        title,
+        D2D_RECT_F {
+            left: x,
+            top: y + 6.0,
+            right: drop_r.left - 12.0,
+            bottom: y + 26.0,
+        },
+        b_ink1,
+    );
+    draw_str(
+        rt,
+        &d2d.font_small,
+        desc,
+        D2D_RECT_F {
+            left: x,
+            top: y + 28.0,
+            right: drop_r.left - 12.0,
+            bottom: y + 48.0,
+        },
+        if recording { b_accent } else { b_ink3 },
+    );
+
+    // Dropdown trigger box
+    let drop_rr = D2D1_ROUNDED_RECT {
+        rect: drop_r,
+        radiusX: UiRadius::CONTROL,
+        radiusY: UiRadius::CONTROL,
+    };
+    rt.FillRoundedRectangle(&drop_rr, b_track);
+    rt.DrawRoundedRectangle(
+        &drop_rr,
+        if dropdown_open || recording { b_accent } else { b_hair },
+        if dropdown_open || recording { 1.4 } else { 1.0 },
+        None,
+    );
+    let box_text = if recording { "请按下组合键…" } else { current_label };
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        box_text,
+        D2D_RECT_F {
+            left: drop_r.left + 12.0,
+            top: drop_r.top + 8.0,
+            right: drop_r.right - 28.0,
+            bottom: drop_r.bottom - 4.0,
+        },
+        if recording { b_accent } else { b_ink1 },
+    );
+    icons::draw_kubai_icon(
+        rt,
+        if dropdown_open {
+            KubaiIcon::ChevronUp
+        } else {
+            KubaiIcon::ChevronDown
+        },
+        drop_r.right - 22.0,
+        drop_r.top + 10.0,
+        14.0,
+        if dropdown_open { b_accent } else { b_ink2 },
+        stroke,
+        false,
+    );
+
+    // Custom keybinding button ("自定义" / "取消")
+    let custom_rr = D2D1_ROUNDED_RECT {
+        rect: custom_r,
+        radiusX: UiRadius::CONTROL,
+        radiusY: UiRadius::CONTROL,
+    };
+    if recording {
+        rt.FillRoundedRectangle(&custom_rr, b_accent);
+        draw_str(rt, &d2d.font_seg_center, "取消", custom_r, b_white);
+    } else {
+        rt.FillRoundedRectangle(&custom_rr, b_track);
+        rt.DrawRoundedRectangle(&custom_rr, b_hair, 1.0, None);
+        draw_str(rt, &d2d.font_seg_center, "自定义", custom_r, b_ink1);
+    }
+
+    rt.DrawLine(
+        D2D_POINT_2F { x, y: y + 55.0 },
+        D2D_POINT_2F { x: r, y: y + 55.0 },
+        b_hair,
+        1.0,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_hotkey_dropdown_menu(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    cr: f32,
+    field: HotkeyField,
+    current_spec: &str,
+    hover_idx: Option<usize>,
+    dark: bool,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_ink2: &ID2D1SolidColorBrush,
+    b_hair: &ID2D1SolidColorBrush,
+    b_sel: &ID2D1SolidColorBrush,
+    b_accent: &ID2D1SolidColorBrush,
+    b_white: &ID2D1SolidColorBrush,
+) {
+    let menu = hotkey_menu_rect(cr, field);
+    let shadow_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: menu.left - 1.0,
+            top: menu.top + 2.0,
+            right: menu.right + 1.0,
+            bottom: menu.bottom + 4.0,
+        },
+        radiusX: UiRadius::CARD + 1.0,
+        radiusY: UiRadius::CARD + 1.0,
+    };
+    if let Some(b_shadow) = mk_brush(
+        rt,
+        if dark {
+            [0.0, 0.0, 0.0, 0.42]
+        } else {
+            [0.059, 0.090, 0.165, 0.12]
+        },
+    ) {
+        rt.FillRoundedRectangle(&shadow_rr, &b_shadow);
+    }
+
+    let menu_rr = D2D1_ROUNDED_RECT {
+        rect: menu,
+        radiusX: UiRadius::CARD,
+        radiusY: UiRadius::CARD,
+    };
+    if let Some(b_popup_bg) = mk_brush(
+        rt,
+        if dark {
+            [0.105, 0.115, 0.145, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        },
+    ) {
+        rt.FillRoundedRectangle(&menu_rr, &b_popup_bg);
+    }
+    rt.DrawRoundedRectangle(&menu_rr, b_hair, 1.0, None);
+
+    let presets = hotkey_presets(field);
+    for (i, (label, spec)) in presets.iter().enumerate() {
+        let iy = menu.top + HOTKEY_MENU_PAD_Y + i as f32 * HOTKEY_MENU_ITEM_H;
+        let item_r = D2D_RECT_F {
+            left: menu.left + 4.0,
+            top: iy + 1.0,
+            right: menu.right - 4.0,
+            bottom: iy + HOTKEY_MENU_ITEM_H - 1.0,
+        };
+        let is_custom = *spec == HOTKEY_CUSTOM_SENTINEL;
+        let is_selected = !is_custom && current_spec.eq_ignore_ascii_case(spec);
+        let is_hovered = hover_idx == Some(i);
+
+        if is_selected {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: item_r,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
+                },
+                b_accent,
+            );
+        } else if is_hovered {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: item_r,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
+                },
+                b_sel,
+            );
+        }
+
+        if is_custom && i > 0 {
+            rt.DrawLine(
+                D2D_POINT_2F { x: menu.left + 8.0, y: iy },
+                D2D_POINT_2F { x: menu.right - 8.0, y: iy },
+                b_hair,
+                1.0,
+                None,
+            );
+        }
+
+        draw_str(
+            rt,
+            if is_selected { &d2d.font_bold } else { &d2d.font_body },
+            label,
+            D2D_RECT_F {
+                left: item_r.left + 10.0,
+                top: item_r.top + 5.0,
+                right: item_r.right - 8.0,
+                bottom: item_r.bottom - 2.0,
+            },
+            if is_selected {
+                b_white
+            } else if is_custom {
+                b_accent
+            } else if is_hovered {
+                b_ink1
+            } else {
+                b_ink2
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_theme_segment_row(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    x: f32,
+    r: f32,
+    y: f32,
+    title: &str,
+    desc: &str,
+    current: &ThemeMode,
     b_ink1: &ID2D1SolidColorBrush,
     b_ink2: &ID2D1SolidColorBrush,
     b_ink3: &ID2D1SolidColorBrush,
@@ -2200,33 +3107,52 @@ unsafe fn draw_choice_row(
     b_accent: &ID2D1SolidColorBrush,
     b_white: &ID2D1SolidColorBrush,
 ) {
-    let left = r - CHOICES_WIDTH;
-    draw_str(rt, &d2d.font_bold, title, D2D_RECT_F { left: x, top: y + 6.0, right: left - 8.0, bottom: y + 26.0 }, b_ink1);
-    draw_str(rt, &d2d.font_small, desc, D2D_RECT_F { left: x, top: y + 28.0, right: left - 8.0, bottom: y + 48.0 }, b_ink3);
+    let left = r - THEME_SEGMENT_W;
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        title,
+        D2D_RECT_F { left: x, top: y + 6.0, right: left - 12.0, bottom: y + 26.0 },
+        b_ink1,
+    );
+    draw_str(
+        rt,
+        &d2d.font_small,
+        desc,
+        D2D_RECT_F { left: x, top: y + 28.0, right: left - 12.0, bottom: y + 48.0 },
+        b_ink3,
+    );
 
+    let seg_t = y + 12.0;
+    let seg_h = 30.0;
     let track = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F { left, top: y + 11.0, right: r, bottom: y + 45.0 },
-        radiusX: 8.0,
-        radiusY: 8.0,
+        rect: D2D_RECT_F { left, top: seg_t, right: r, bottom: seg_t + seg_h },
+        radiusX: UiRadius::CONTROL,
+        radiusY: UiRadius::CONTROL,
     };
     rt.FillRoundedRectangle(&track, b_track);
 
-    let cell_w = CHOICES_WIDTH / choices.len().max(1) as f32;
-    for (i, (label, spec)) in choices.iter().enumerate() {
+    let options = [
+        ("浅色", ThemeMode::Light),
+        ("深色", ThemeMode::Dark),
+        ("跟随系统", ThemeMode::System),
+    ];
+    let cell_w = THEME_SEGMENT_W / options.len() as f32;
+    for (i, (label, mode)) in options.iter().enumerate() {
         let start = left + i as f32 * cell_w;
         let rect = D2D_RECT_F {
             left: start + 2.0,
-            top: y + 13.0,
+            top: seg_t + 2.0,
             right: start + cell_w - 2.0,
-            bottom: y + 43.0,
+            bottom: seg_t + seg_h - 2.0,
         };
-        let selected = current.eq_ignore_ascii_case(spec);
+        let selected = current == mode;
         if selected {
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
+                    radiusX: UiRadius::CONTROL_INNER,
+                    radiusY: UiRadius::CONTROL_INNER,
                 },
                 b_accent,
             );
@@ -2239,6 +3165,193 @@ unsafe fn draw_choice_row(
             if selected { b_white } else { b_ink2 },
         );
     }
+
+    rt.DrawLine(
+        D2D_POINT_2F { x, y: y + 55.0 },
+        D2D_POINT_2F { x: r, y: y + 55.0 },
+        b_hair,
+        1.0,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_notif_duration_segment_row(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    x: f32,
+    r: f32,
+    y: f32,
+    title: &str,
+    desc: &str,
+    current_ms: u64,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_ink2: &ID2D1SolidColorBrush,
+    b_ink3: &ID2D1SolidColorBrush,
+    b_hair: &ID2D1SolidColorBrush,
+    b_track: &ID2D1SolidColorBrush,
+    b_accent: &ID2D1SolidColorBrush,
+    b_white: &ID2D1SolidColorBrush,
+) {
+    let left = r - NOTIF_DURATION_SEGMENT_W;
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        title,
+        D2D_RECT_F {
+            left: x,
+            top: y + 6.0,
+            right: left - 12.0,
+            bottom: y + 26.0,
+        },
+        b_ink1,
+    );
+    draw_str(
+        rt,
+        &d2d.font_small,
+        desc,
+        D2D_RECT_F {
+            left: x,
+            top: y + 28.0,
+            right: left - 12.0,
+            bottom: y + 48.0,
+        },
+        b_ink3,
+    );
+
+    let seg_t = y + 12.0;
+    let seg_h = 30.0;
+    rt.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left,
+                top: seg_t,
+                right: r,
+                bottom: seg_t + seg_h,
+            },
+            radiusX: UiRadius::CONTROL,
+            radiusY: UiRadius::CONTROL,
+        },
+        b_track,
+    );
+
+    let cell_w = NOTIF_DURATION_SEGMENT_W / NOTIF_DURATION_OPTIONS.len() as f32;
+    let nearest_idx = NOTIF_DURATION_OPTIONS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (_, ms))| ms.abs_diff(current_ms))
+        .map(|(i, _)| i)
+        .unwrap_or(1);
+
+    for (i, (label, _)) in NOTIF_DURATION_OPTIONS.iter().enumerate() {
+        let start = left + i as f32 * cell_w;
+        let rect = D2D_RECT_F {
+            left: start + 2.0,
+            top: seg_t + 2.0,
+            right: start + cell_w - 2.0,
+            bottom: seg_t + seg_h - 2.0,
+        };
+        let selected = i == nearest_idx;
+        if selected {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: UiRadius::CONTROL_INNER,
+                    radiusY: UiRadius::CONTROL_INNER,
+                },
+                b_accent,
+            );
+        }
+        draw_str(
+            rt,
+            &d2d.font_seg_center,
+            label,
+            rect,
+            if selected { b_white } else { b_ink2 },
+        );
+    }
+
+    rt.DrawLine(
+        D2D_POINT_2F { x, y: y + 55.0 },
+        D2D_POINT_2F { x: r, y: y + 55.0 },
+        b_hair,
+        1.0,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_opacity_slider_row(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    x: f32,
+    r: f32,
+    y: f32,
+    title: &str,
+    desc: &str,
+    percent: u8,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_ink3: &ID2D1SolidColorBrush,
+    b_hair: &ID2D1SolidColorBrush,
+    b_track: &ID2D1SolidColorBrush,
+    b_accent: &ID2D1SolidColorBrush,
+    b_white: &ID2D1SolidColorBrush,
+) {
+    let pct = percent.clamp(OPACITY_MIN, OPACITY_MAX);
+    let tr = opacity_track_rect(r, y);
+
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        title,
+        D2D_RECT_F { left: x, top: y + 6.0, right: tr.left - 14.0, bottom: y + 26.0 },
+        b_ink1,
+    );
+    draw_str(
+        rt,
+        &d2d.font_small,
+        desc,
+        D2D_RECT_F { left: x, top: y + 28.0, right: tr.left - 14.0, bottom: y + 48.0 },
+        b_ink3,
+    );
+
+    let track_rr = D2D1_ROUNDED_RECT {
+        rect: tr,
+        radiusX: 3.0,
+        radiusY: 3.0,
+    };
+    rt.FillRoundedRectangle(&track_rr, b_track);
+
+    let frac = ((pct - OPACITY_MIN) as f32 / (OPACITY_MAX - OPACITY_MIN) as f32).clamp(0.0, 1.0);
+    let knob_x = tr.left + (tr.right - tr.left) * frac;
+    let knob_y = (tr.top + tr.bottom) * 0.5;
+    let fill_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: tr.left,
+            top: tr.top,
+            right: knob_x.max(tr.left + 6.0),
+            bottom: tr.bottom,
+        },
+        radiusX: 3.0,
+        radiusY: 3.0,
+    };
+    rt.FillRoundedRectangle(&fill_rr, b_accent);
+
+    let knob = D2D1_ELLIPSE {
+        point: D2D_POINT_2F { x: knob_x, y: knob_y },
+        radiusX: 8.0,
+        radiusY: 8.0,
+    };
+    rt.FillEllipse(&knob, b_white);
+    rt.DrawEllipse(&knob, b_accent, 2.0, None);
+
+    draw_str(
+        rt,
+        &d2d.font_val_right,
+        &format!("{pct}%"),
+        D2D_RECT_F { left: tr.right + 4.0, top: y + 18.0, right: r, bottom: y + 38.0 },
+        b_accent,
+    );
 
     rt.DrawLine(
         D2D_POINT_2F { x, y: y + 55.0 },
@@ -2277,8 +3390,8 @@ unsafe fn draw_segment_row(
     let seg_h = 30.0;
     let track = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F { left: seg_l, top: seg_t, right: r, bottom: seg_t + seg_h },
-        radiusX: 8.0,
-        radiusY: 8.0,
+        radiusX: UiRadius::CONTROL,
+        radiusY: UiRadius::CONTROL,
     };
     rt.FillRoundedRectangle(&track, b_track);
 
@@ -2289,8 +3402,8 @@ unsafe fn draw_segment_row(
             right: if right_selected { r - 2.0 } else { seg_l + 84.0 },
             bottom: seg_t + seg_h - 2.0,
         },
-        radiusX: 6.5,
-        radiusY: 6.5,
+        radiusX: UiRadius::CONTROL_INNER,
+        radiusY: UiRadius::CONTROL_INNER,
     };
     rt.FillRoundedRectangle(&active_rr, b_accent);
 
@@ -2380,9 +3493,49 @@ unsafe fn draw_value_row(
     b_hair: &ID2D1SolidColorBrush,
     b_val: &ID2D1SolidColorBrush,
 ) {
-    draw_str(rt, &d2d.font_bold, title, D2D_RECT_F { left: x, top: y + 6.0, right: r - 170.0, bottom: y + 26.0 }, b_ink1);
-    draw_str(rt, &d2d.font_small, desc, D2D_RECT_F { left: x, top: y + 28.0, right: r - 170.0, bottom: y + 48.0 }, b_ink3);
-    draw_str(rt, &d2d.font_val_right, value, D2D_RECT_F { left: r - 172.0, top: y + 17.0, right: r, bottom: y + 39.0 }, b_val);
+    let measured_val_w = d2d
+        .typo
+        .measure_text_width(&d2d.font_val_right, value, 224.0)
+        .ceil()
+        .clamp(56.0, 224.0);
+    let val_left = (r - measured_val_w - 6.0).max(x + 180.0);
+    let text_right = (val_left - 14.0).max(x + 120.0);
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        title,
+        D2D_RECT_F {
+            left: x,
+            top: y + 6.0,
+            right: text_right,
+            bottom: y + 26.0,
+        },
+        b_ink1,
+    );
+    draw_str(
+        rt,
+        &d2d.font_small,
+        desc,
+        D2D_RECT_F {
+            left: x,
+            top: y + 28.0,
+            right: text_right,
+            bottom: y + 48.0,
+        },
+        b_ink3,
+    );
+    draw_str(
+        rt,
+        &d2d.font_val_right,
+        value,
+        D2D_RECT_F {
+            left: val_left,
+            top: y + 17.0,
+            right: r,
+            bottom: y + 39.0,
+        },
+        b_val,
+    );
     rt.DrawLine(
         D2D_POINT_2F { x, y: y + 55.0 },
         D2D_POINT_2F { x: r, y: y + 55.0 },
@@ -2399,15 +3552,16 @@ unsafe fn draw_str(
     rect: D2D_RECT_F,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let w: Vec<u16> = OsStr::new(text).encode_wide().collect();
-    rt.DrawText(
-        &w,
-        fmt,
-        &rect,
-        brush,
-        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-    );
+    with_wide_scratch(text, |w| {
+        rt.DrawText(
+            w,
+            fmt,
+            &rect,
+            brush,
+            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+        );
+    });
 }
 
 #[cfg(test)]
@@ -2449,5 +3603,40 @@ mod tests {
                 (row.apply)(&mut cfg, 1);
             }
         }
+    }
+
+    #[test]
+    fn opacity_slider_maps_track_edges_and_midpoint_cleanly() {
+        let cr = CLIENT_W_DIP as f32 - 28.0;
+        let tr = opacity_track_rect(cr, 174.0);
+        assert_eq!(opacity_percent_from_x(cr, tr.left - 20.0), 40);
+        assert_eq!(opacity_percent_from_x(cr, tr.left), 40);
+        assert_eq!(opacity_percent_from_x(cr, (tr.left + tr.right) * 0.5), 70);
+        assert_eq!(opacity_percent_from_x(cr, tr.right), 100);
+        assert_eq!(opacity_percent_from_x(cr, tr.right + 40.0), 100);
+    }
+
+    #[test]
+    fn hotkey_dropdown_hit_testing_matches_menu_geometry() {
+        let cr = CLIENT_W_DIP as f32 - 28.0;
+        for field in [HotkeyField::Open, HotkeyField::Pause] {
+            let menu = hotkey_menu_rect(cr, field);
+            let mid_x = (menu.left + menu.right) * 0.5;
+            assert_eq!(hotkey_menu_item_at(cr, field, mid_x, menu.top - 1.0), None);
+            let presets = hotkey_presets(field);
+            for i in 0..presets.len() {
+                let y = menu.top + HOTKEY_MENU_PAD_Y + (i as f32 + 0.5) * HOTKEY_MENU_ITEM_H;
+                assert_eq!(hotkey_menu_item_at(cr, field, mid_x, y), Some(i));
+            }
+            assert_eq!(hotkey_menu_item_at(cr, field, mid_x, menu.bottom + 2.0), None);
+            assert_eq!(presets.last().unwrap().1, HOTKEY_CUSTOM_SENTINEL);
+        }
+    }
+
+    #[test]
+    fn widget_rows_per_page_scales_with_window_height() {
+        assert_eq!(widget_rows_per_page(MIN_CLIENT_H_DIP as f32), 4);
+        assert!(widget_rows_per_page(760.0) > widget_rows_per_page(520.0));
+        assert!(widget_rows_per_page(1400.0) <= 12);
     }
 }

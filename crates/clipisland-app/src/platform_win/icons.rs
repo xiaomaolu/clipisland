@@ -1,6 +1,5 @@
 use crate::kubai_icons::{parse_svg_path, KubaiIcon, LayerRole, PathCmd};
 use clipisland_core::model::{ClipboardItem, ItemType};
-use clipisland_core::smart::try_pretty_json;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::core::Interface;
@@ -434,6 +433,18 @@ pub unsafe fn draw_rotate(
     draw_kubai_icon(rt, KubaiIcon::RotateCw, x, y, 16.0, brush, stroke, false);
 }
 
+/// Draws a 16x16 Kubai `bell` notification icon (filled when active).
+pub unsafe fn draw_bell(
+    rt: &ID2D1RenderTarget,
+    x: f32,
+    y: f32,
+    active: bool,
+    brush: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    draw_kubai_icon(rt, KubaiIcon::Bell, x, y, 16.0, brush, stroke, active);
+}
+
 /// Draws clean bare 16x16 Kubai Icons item type marks (ZERO background box, round caps/joins).
 pub unsafe fn draw_item_bare_icon(
     rt: &ID2D1RenderTarget,
@@ -454,7 +465,7 @@ pub unsafe fn draw_item_bare_icon(
             ItemType::Text => {
                 let trimmed = item.preview.trim_start();
                 if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                    && try_pretty_json(trimmed).is_some()
+                    && clipisland_core::smart::is_valid_json(trimmed)
                 {
                     KubaiIcon::Braces
                 } else {

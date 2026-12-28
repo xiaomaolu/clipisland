@@ -1,7 +1,7 @@
 use crate::platform_win::icons::{self, create_round_stroke_style};
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
 use crate::platform_win::typography::TypographyContext;
-use crate::ui_model::ThemePalette;
+use crate::ui_model::{ThemePalette, UiRadius};
 use clipisland_core::config::TriggerConfig;
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -617,10 +617,11 @@ fn render_overlay(st: &mut OverlayState) {
         y: hy,
         w: hw,
         h: hh,
-        radius: 18.0,
+        radius: UiRadius::PANEL,
         offset_y: 8.0,
         sigma: 11.0,
         max_alpha: if st.dark_mode { 0.42 } else { 0.22 },
+        cutout_interior: false,
     };
     let pill_shadow = if st.config.show_icon {
         let px = (anchor_dip - 32.0).clamp(8.0, (mon_w_dip - 72.0).max(8.0));
@@ -629,10 +630,11 @@ fn render_overlay(st: &mut OverlayState) {
             y: 14.0,
             w: 64.0,
             h: 32.0,
-            radius: 16.0,
+            radius: UiRadius::pill(32.0),
             offset_y: 3.5,
             sigma: 5.5,
             max_alpha: if st.dark_mode { 0.34 } else { 0.18 },
+            cutout_interior: false,
         })
     } else {
         None
@@ -844,8 +846,8 @@ fn render_overlay(st: &mut OverlayState) {
                 right: hx + hw,
                 bottom: hy + hh,
             },
-            radiusX: 18.0,
-            radiusY: 18.0,
+            radiusX: UiRadius::PANEL,
+            radiusY: UiRadius::PANEL,
         };
         rt.FillRoundedRectangle(&hud_rr, &b_bg);
         rt.DrawRoundedRectangle(&hud_rr, &b_border, 1.0, stroke);
@@ -862,8 +864,8 @@ fn render_overlay(st: &mut OverlayState) {
                 right: seg_l + seg_w,
                 bottom: hy + 40.0,
             },
-            radiusX: 9.0,
-            radiusY: 9.0,
+            radiusX: UiRadius::CONTROL,
+            radiusY: UiRadius::CONTROL,
         };
         rt.FillRoundedRectangle(&seg_bg, &b_sel);
 
@@ -883,8 +885,8 @@ fn render_overlay(st: &mut OverlayState) {
                         right: cr,
                         bottom: hy + 38.0,
                     },
-                    radiusX: 7.0,
-                    radiusY: 7.0,
+                    radiusX: UiRadius::CONTROL_INNER,
+                    radiusY: UiRadius::CONTROL_INNER,
                 };
                 rt.FillRoundedRectangle(&pill, if is_sel { &b_accent } else { &b_hov });
             }
@@ -910,8 +912,8 @@ fn render_overlay(st: &mut OverlayState) {
                 right: done_r,
                 bottom: hy + 40.0,
             },
-            radiusX: 9.0,
-            radiusY: 9.0,
+            radiusX: UiRadius::CONTROL,
+            radiusY: UiRadius::CONTROL,
         };
         rt.FillRoundedRectangle(&done_rr, &b_accent);
         draw_str(
@@ -961,8 +963,8 @@ fn render_overlay(st: &mut OverlayState) {
                     right: r,
                     bottom: hy + 74.0,
                 },
-                radiusX: 7.0,
-                radiusY: 7.0,
+                radiusX: UiRadius::CONTROL,
+                radiusY: UiRadius::CONTROL,
             };
             rt.FillRoundedRectangle(
                 &rr,

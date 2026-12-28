@@ -207,6 +207,10 @@ impl Default for LayoutMode {
     }
 }
 
+fn default_bg_opacity_percent() -> u8 {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
@@ -215,16 +219,20 @@ pub struct AppearanceConfig {
     pub layout_mode: LayoutMode,
     pub accent_color: String,
     pub reduce_transparency: bool,
+    /// Panel background opacity percentage (`40..=100`, default `100` = fully opaque).
+    #[serde(default = "default_bg_opacity_percent")]
+    pub bg_opacity_percent: u8,
     pub expanded_height_px: i32,
 }
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::Light,
             layout_mode: LayoutMode::Vertical,
             accent_color: "#4C9AFF".into(),
             reduce_transparency: false,
+            bg_opacity_percent: 100,
             expanded_height_px: 540,
         }
     }
@@ -251,6 +259,33 @@ impl Default for HotkeyConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct NotificationConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub island_banner: bool,
+    pub banner_duration_ms: u64,
+    #[serde(default = "default_true")]
+    pub mute_in_fullscreen: bool,
+    pub do_not_disturb: bool,
+    pub max_items: usize,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            island_banner: true,
+            banner_duration_ms: 4500,
+            mute_in_fullscreen: true,
+            do_not_disturb: false,
+            max_items: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub autostart: bool,
     #[serde(default = "default_true")]
@@ -263,6 +298,9 @@ pub struct AppConfig {
     pub performance: PerformanceConfig,
     pub appearance: AppearanceConfig,
     pub hotkey: HotkeyConfig,
+    /// Windows notification center integration & Dynamic Island live banners.
+    #[serde(default)]
+    pub notifications: NotificationConfig,
     /// Desktop tabs (free-floating text / data cards) placed on the desktop.
     pub desktop_widgets: DesktopWidgetsConfig,
 }
@@ -280,6 +318,7 @@ impl Default for AppConfig {
             performance: PerformanceConfig::default(),
             appearance: AppearanceConfig::default(),
             hotkey: HotkeyConfig::default(),
+            notifications: NotificationConfig::default(),
             desktop_widgets: DesktopWidgetsConfig::default(),
         }
     }
@@ -300,7 +339,11 @@ impl AppConfig {
         self.trigger.dwell_ms = self.trigger.dwell_ms.clamp(0, 500);
         self.trigger.auto_hide_ms = self.trigger.auto_hide_ms.clamp(100, 1500);
 
+        self.appearance.bg_opacity_percent = self.appearance.bg_opacity_percent.clamp(40, 100);
         self.appearance.expanded_height_px = self.appearance.expanded_height_px.clamp(380, 760);
+        self.notifications.banner_duration_ms =
+            self.notifications.banner_duration_ms.clamp(2000, 10000);
+        self.notifications.max_items = self.notifications.max_items.clamp(20, 200);
         self.desktop_widgets.normalize();
     }
 
@@ -343,5 +386,30 @@ impl AppConfig {
             return proj.data_local_dir().to_path_buf();
         }
         PathBuf::from("ClipIslandData")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_defaults_to_opaque_light_and_clamps_opacity() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.appearance.theme, ThemeMode::Light);
+        assert_eq!(cfg.appearance.bg_opacity_percent, 100);
+
+        cfg.appearance.bg_opacity_percent = 10;
+        cfg.normalize();
+        assert_eq!(cfg.appearance.bg_opacity_percent, 40);
+
+        cfg.appearance.bg_opacity_percent = 180;
+        cfg.normalize();
+        assert_eq!(cfg.appearance.bg_opacity_percent, 100);
+
+        // Legacy JSON missing bg_opacity_percent should default to 100
+        let legacy: AppearanceConfig =
+            serde_json::from_str(r#"{"theme":"light"}"#).expect("parse legacy appearance");
+        assert_eq!(legacy.bg_opacity_percent, 100);
     }
 }

@@ -117,6 +117,10 @@ pub fn parse_color(input: &str) -> Option<SmartColor> {
         };
     }
 
+    if !s.as_bytes().first().is_some_and(|b| matches!(b, b'r' | b'R')) {
+        return None;
+    }
+
     let lower = s.to_ascii_lowercase();
     if let Some(inner) = lower
         .strip_prefix("rgb(")
@@ -167,6 +171,20 @@ pub fn extract_link_domain(url: &str) -> Option<String> {
     Some(host.strip_prefix("www.").unwrap_or(host).to_ascii_lowercase())
 }
 
+/// Zero-allocation check for valid JSON objects or arrays (up to 128 KB), used in 60fps icon painting.
+pub fn is_valid_json(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 2 || trimmed.len() > 128 * 1024 {
+        return false;
+    }
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')
+        || trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        return false;
+    }
+    serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+}
+
 /// Pretty-prints valid JSON objects or arrays (up to 128 KB) for clean preview display.
 pub fn try_pretty_json(text: &str) -> Option<String> {
     let trimmed = text.trim();
@@ -182,8 +200,24 @@ pub fn try_pretty_json(text: &str) -> Option<String> {
     serde_json::to_string_pretty(&val).ok()
 }
 
+/// Fast check for whether `ClipboardItem.metadata_json` contains non-empty OCR text
+/// without allocating the full OCR string during 60fps list/card rendering.
+#[inline]
+pub fn has_ocr_text(metadata_json: &str) -> bool {
+    if !metadata_json.contains("\"ocr_text\"") {
+        return false;
+    }
+    serde_json::from_str::<Value>(metadata_json)
+        .ok()
+        .and_then(|v| v.get("ocr_text").and_then(|s| s.as_str()).map(|s| !s.trim().is_empty()))
+        .unwrap_or(false)
+}
+
 /// Extracts indexed OCR text stored inside `ClipboardItem.metadata_json`.
 pub fn extract_ocr_text(metadata_json: &str) -> Option<String> {
+    if !metadata_json.contains("\"ocr_text\"") {
+        return None;
+    }
     let val: Value = serde_json::from_str(metadata_json).ok()?;
     let text = val.get("ocr_text")?.as_str()?.trim();
     if text.is_empty() {
