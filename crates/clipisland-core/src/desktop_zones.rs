@@ -132,6 +132,48 @@ impl ZoneRule {
     }
 }
 
+/// Sort mode for entries inside a single desktop organizer zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneSortOrder {
+    #[default]
+    Name,
+    ModifiedDesc,
+    SizeDesc,
+}
+
+impl ZoneSortOrder {
+    pub fn label(self) -> &'static str {
+        match self {
+            ZoneSortOrder::Name => "按名称",
+            ZoneSortOrder::ModifiedDesc => "按修改时间",
+            ZoneSortOrder::SizeDesc => "按大小",
+        }
+    }
+
+    pub fn sort_entries(self, entries: &mut [DesktopEntry]) {
+        entries.sort_by(|a, b| {
+            b.is_new.cmp(&a.is_new).then_with(|| match self {
+                ZoneSortOrder::Name => b.is_dir.cmp(&a.is_dir).then_with(|| {
+                    a.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                }),
+                ZoneSortOrder::ModifiedDesc => b.modified_ms.cmp(&a.modified_ms).then_with(|| {
+                    a.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                }),
+                ZoneSortOrder::SizeDesc => b.size_bytes.cmp(&a.size_bytes).then_with(|| {
+                    a.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                }),
+            })
+        });
+    }
+}
+
 /// Persisted geometry, rule, and roll-up state for a single desktop organizer zone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -147,6 +189,11 @@ pub struct DesktopZoneConfig {
     pub rolled_up: bool,
     #[serde(default = "default_zone_opacity")]
     pub opacity: f32,
+    #[serde(default)]
+    pub sort_order: ZoneSortOrder,
+    /// When true, blends into the wallpaper when idle and reveals background cleanly on hover.
+    #[serde(default)]
+    pub minimal_bg: bool,
 }
 
 impl Default for DesktopZoneConfig {
@@ -161,6 +208,8 @@ impl Default for DesktopZoneConfig {
             height: 270,
             rolled_up: false,
             opacity: ZONE_DEFAULT_OPACITY,
+            sort_order: ZoneSortOrder::Name,
+            minimal_bg: false,
         }
     }
 }
@@ -196,6 +245,8 @@ pub fn default_desktop_zones() -> Vec<DesktopZoneConfig> {
             height: 276,
             rolled_up: false,
             opacity: ZONE_DEFAULT_OPACITY,
+            sort_order: ZoneSortOrder::Name,
+            minimal_bg: false,
         },
         DesktopZoneConfig {
             id: "docs".into(),
@@ -207,6 +258,8 @@ pub fn default_desktop_zones() -> Vec<DesktopZoneConfig> {
             height: 276,
             rolled_up: false,
             opacity: ZONE_DEFAULT_OPACITY,
+            sort_order: ZoneSortOrder::Name,
+            minimal_bg: false,
         },
         DesktopZoneConfig {
             id: "media".into(),
@@ -218,6 +271,8 @@ pub fn default_desktop_zones() -> Vec<DesktopZoneConfig> {
             height: 256,
             rolled_up: false,
             opacity: ZONE_DEFAULT_OPACITY,
+            sort_order: ZoneSortOrder::Name,
+            minimal_bg: false,
         },
         DesktopZoneConfig {
             id: "other".into(),
@@ -229,6 +284,8 @@ pub fn default_desktop_zones() -> Vec<DesktopZoneConfig> {
             height: 256,
             rolled_up: false,
             opacity: ZONE_DEFAULT_OPACITY,
+            sort_order: ZoneSortOrder::Name,
+            minimal_bg: false,
         },
     ]
 }
@@ -299,6 +356,53 @@ impl DesktopZonesConfig {
             }
         }
         self.normalize();
+    }
+
+    pub fn add_custom_zone(&mut self, title: String) -> Option<String> {
+        if self.zones.len() >= MAX_DESKTOP_ZONES {
+            return None;
+        }
+        let mut num = self.zones.len() + 1;
+        let id = loop {
+            let candidate = format!("custom-{num}");
+            if !self.zones.iter().any(|z| z.id == candidate) {
+                break candidate;
+            }
+            num += 1;
+        };
+        let offset = (self.zones.len() as i32 % 4) * 28;
+        self.zones.push(DesktopZoneConfig {
+            id: id.clone(),
+            title: if title.trim().is_empty() {
+                format!("自定义分区 {num}")
+            } else {
+                title.trim().to_string()
+            },
+            rule: ZoneRule::Custom {
+                extensions: Vec::new(),
+                include_dirs: false,
+            },
+            x: 596 + offset,
+            y: 56 + offset,
+            width: 268,
+            height: 256,
+            rolled_up: false,
+            opacity: ZONE_DEFAULT_OPACITY,
+            sort_order: ZoneSortOrder::Name,
+            minimal_bg: false,
+        });
+        self.normalize();
+        Some(id)
+    }
+
+    pub fn remove_zone(&mut self, zone_id: &str) -> bool {
+        if self.zones.len() <= 1 {
+            return false;
+        }
+        let before = self.zones.len();
+        self.zones.retain(|z| z.id != zone_id);
+        self.manual_overrides.retain(|_, zid| zid != zone_id);
+        self.zones.len() != before
     }
 }
 
@@ -463,6 +567,11 @@ pub fn group_entries_by_zone(
     for entry in entries {
         let zid = classify_entry(entry, zones, manual_overrides);
         map.entry(zid).or_default().push(entry.clone());
+    }
+    for z in zones {
+        if let Some(list) = map.get_mut(&z.id) {
+            z.sort_order.sort_entries(list);
+        }
     }
     map
 }

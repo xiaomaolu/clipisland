@@ -158,7 +158,10 @@ impl LayeredD2dSurface {
         self.dpi_scale = scale;
 
         let dpi_bits = scale.to_bits();
-        if self.bound_w != w || self.bound_h != h || self.bound_dpi_bits != dpi_bits {
+        if self.bound_w != self.cap_w
+            || self.bound_h != self.cap_h
+            || self.bound_dpi_bits != dpi_bits
+        {
             self.bind(scale)?;
         }
         Ok(())
@@ -168,15 +171,15 @@ impl LayeredD2dSurface {
         let rect = RECT {
             left: 0,
             top: 0,
-            right: self.width,
-            bottom: self.height,
+            right: self.cap_w,
+            bottom: self.cap_h,
         };
         unsafe {
             self.rt.BindDC(self.dc, &rect)?;
             self.rt.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
         }
-        self.bound_w = self.width;
-        self.bound_h = self.height;
+        self.bound_w = self.cap_w;
+        self.bound_h = self.cap_h;
         self.bound_dpi_bits = dpi_scale.to_bits();
         Ok(())
     }

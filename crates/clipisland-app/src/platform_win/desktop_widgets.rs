@@ -42,16 +42,15 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    FindWindowExW, FindWindowW, GetCursorPos, GetWindowLongPtrW, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOPMOST, KillTimer, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_SEPARATOR,
-    MF_STRING, IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    RegisterClassW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, GWLP_USERDATA,
-    GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    FindWindowExW, FindWindowW, GetCursorPos, GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOPMOST, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, IDC_ARROW,
+    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    GWLP_USERDATA, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 /// Logical DIPs of shadow margin around the card inside each layered window.
@@ -60,7 +59,6 @@ pub const SHADOW_PAD_TOP: f32 = 14.0;
 pub const SHADOW_PAD_BOTTOM: f32 = 44.0;
 
 const WIDGET_CLASS: PCWSTR = w!("ClipIslandDesktopWidgetClass");
-const TIMER_ZORDER: usize = 0x51;
 const EDGE_DIP: f32 = 7.0;
 
 const MENU_EDIT: usize = 0x101;
@@ -99,7 +97,6 @@ struct WidgetCtx {
     rendered: bool,
     shown: bool,
     zorder_applied: bool,
-    timer_on: bool,
 }
 
 struct WidgetEntry {
@@ -279,17 +276,6 @@ impl WidgetCtx {
         if !self.zorder_applied || changed || old_layer != self.cfg.layer || old_through != self.cfg.click_through {
             self.apply_z_order();
             self.zorder_applied = true;
-        }
-        let want_timer = self.cfg.layer == WidgetLayer::Desktop;
-        if want_timer != self.timer_on {
-            unsafe {
-                if want_timer {
-                    let _ = SetTimer(self.hwnd, TIMER_ZORDER, 2500, None);
-                } else {
-                    let _ = KillTimer(self.hwnd, TIMER_ZORDER);
-                }
-            }
-            self.timer_on = want_timer;
         }
     }
 
@@ -559,7 +545,6 @@ unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool) -> Option<HW
         rendered: false,
         shown: false,
         zorder_applied: false,
-        timer_on: false,
     });
     let raw = Box::into_raw(ctx);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
@@ -915,15 +900,15 @@ unsafe extern "system" fn widget_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_TIMER => {
-            if wparam.0 == TIMER_ZORDER {
-                if let Some(ctx) = ctx_mut(hwnd) {
-                    if ctx.cfg.layer == WidgetLayer::Desktop && ctx.shown {
-                        ctx.apply_z_order();
+        WM_WINDOWPOSCHANGING => {
+            if let Some(ctx) = ctx_mut(hwnd) {
+                if ctx.cfg.layer == WidgetLayer::Desktop && lparam.0 != 0 {
+                    let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                    if (wp.flags & SWP_NOZORDER).0 == 0 {
+                        wp.hwndInsertAfter = desktop_anchor();
                     }
                 }
             }
-            let _ = lparam;
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

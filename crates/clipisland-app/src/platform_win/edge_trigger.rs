@@ -1,22 +1,33 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetSystemMetrics, GetWindowRect, PostMessageW,
-    SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, MSLLHOOKSTRUCT, SM_REMOTESESSION, WH_MOUSE_LL,
-    WM_APP, WM_MOUSEMOVE,
+    SetWindowsHookExW, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
+    HHOOK, MSLLHOOKSTRUCT, SM_REMOTESESSION, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_MOUSEMOVE,
 };
 
 pub const WM_EDGE_CURSOR: u32 = WM_APP + 20;
+pub const WM_FS_STATE_CHANGED: u32 = WM_APP + 28;
+pub const WM_ANIM_VSYNC: u32 = WM_APP + 29;
 
 static TARGET_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static LATEST_CURSOR_XY: AtomicU32 = AtomicU32::new(0);
 static CURSOR_MSG_PENDING: AtomicBool = AtomicBool::new(false);
+
+static FS_TARGET_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static FS_MSG_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Consumes the latest coalesced cursor coordinates `(x, y)` posted by `WH_MOUSE_LL`
 /// and rearms notification for subsequent mouse moves.
@@ -27,6 +38,11 @@ pub fn take_latest_cursor_xy() -> (i32, i32) {
     let x = (raw & 0xFFFF) as u16 as i16 as i32;
     let y = ((raw >> 16) & 0xFFFF) as u16 as i16 as i32;
     (x, y)
+}
+
+#[inline]
+pub fn clear_fs_pending() {
+    FS_MSG_PENDING.store(false, Ordering::Release);
 }
 
 pub struct MouseEdgeHook {
@@ -80,6 +96,195 @@ unsafe extern "system" fn low_level_mouse_proc(
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+/// Zero-polling event hook that reacts immediately to foreground window & resize/fullscreen changes,
+/// eliminating periodic 1.5s `TIMER_FS_CHECK` wakeups completely.
+pub struct FullscreenEventHook {
+    fg_hook: HWINEVENTHOOK,
+    move_hook: HWINEVENTHOOK,
+}
+
+impl FullscreenEventHook {
+    pub fn install(target_hwnd: HWND) -> Option<Self> {
+        FS_MSG_PENDING.store(false, Ordering::Release);
+        FS_TARGET_HWND_RAW.store(target_hwnd.0 as isize, Ordering::Release);
+        unsafe {
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let fg_hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(win_event_fs_proc),
+                0,
+                0,
+                flags,
+            );
+            let move_hook = SetWinEventHook(
+                EVENT_SYSTEM_MOVESIZEEND,
+                EVENT_SYSTEM_MOVESIZEEND,
+                None,
+                Some(win_event_fs_proc),
+                0,
+                0,
+                flags,
+            );
+            if fg_hook.is_invalid() && move_hook.is_invalid() {
+                FS_TARGET_HWND_RAW.store(0, Ordering::Release);
+                return None;
+            }
+            Some(Self { fg_hook, move_hook })
+        }
+    }
+}
+
+impl Drop for FullscreenEventHook {
+    fn drop(&mut self) {
+        FS_TARGET_HWND_RAW.store(0, Ordering::Release);
+        FS_MSG_PENDING.store(false, Ordering::Release);
+        unsafe {
+            if !self.fg_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.fg_hook);
+            }
+            if !self.move_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.move_hook);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn win_event_fs_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if !FS_MSG_PENDING.swap(true, Ordering::AcqRel) {
+        let target = FS_TARGET_HWND_RAW.load(Ordering::Acquire);
+        if target != 0 {
+            if PostMessageW(
+                HWND(target as *mut _),
+                WM_FS_STATE_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .is_err()
+            {
+                FS_MSG_PENDING.store(false, Ordering::Release);
+            }
+        } else {
+            FS_MSG_PENDING.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// On-demand native high-refresh VSync pacer backed by `DwmFlush()`:
+/// - 0% CPU and 0 wakeups when idle (thread sleeps on a `Condvar`).
+/// - When active, paces frames directly to the monitor's DWM compositor refresh rate
+///   (60Hz / 120Hz / 144Hz / 240Hz) with lock-free message coalescing.
+pub struct VsyncPacer {
+    state: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    pending: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl VsyncPacer {
+    pub fn start(target_hwnd: HWND) -> Self {
+        let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let pending = Arc::new(AtomicBool::new(false));
+        let st = state.clone();
+        let pend = pending.clone();
+        let hwnd_raw = target_hwnd.0 as isize;
+
+        let handle = thread::Builder::new()
+            .name("clipisland-vsync".into())
+            .spawn(move || {
+                let (lock, cvar) = &*st;
+                loop {
+                    {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while !guard.0 && !guard.1 {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.1 {
+                            break;
+                        }
+                    }
+
+                    // Block until next DWM VBlank (60/120/144/240Hz); fallback sleep if DWM off/RDP.
+                    let flushed = unsafe { DwmFlush().is_ok() };
+                    if !flushed {
+                        thread::sleep(Duration::from_millis(8));
+                    }
+
+                    // Only post if still active and previous frame was consumed.
+                    let still_active = lock.lock().map(|g| g.0 && !g.1).unwrap_or(false);
+                    if still_active && !pend.swap(true, Ordering::AcqRel) {
+                        unsafe {
+                            if PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_ANIM_VSYNC,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                            .is_err()
+                            {
+                                pend.store(false, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            state,
+            pending,
+            handle,
+        }
+    }
+
+    pub fn set_active(&self, active: bool) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.0 != active {
+                guard.0 = active;
+                if !active {
+                    self.pending.store(false, Ordering::Release);
+                } else {
+                    cvar.notify_one();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn consume_frame(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for VsyncPacer {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.0 = false;
+            guard.1 = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// Returns `(monitor_rect, rel_y_from_top)` for the monitor currently containing `pt`.

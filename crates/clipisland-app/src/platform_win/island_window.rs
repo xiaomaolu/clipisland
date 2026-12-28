@@ -13,8 +13,9 @@ use crate::platform_win::drag_drop::{
 };
 use crate::platform_win::dwm::{disable_dwm_frame, query_process_metrics};
 use crate::platform_win::edge_trigger::{
-    detect_fullscreen_and_rdp, monitor_for_point, take_latest_cursor_xy, MouseEdgeHook,
-    WM_EDGE_CURSOR,
+    clear_fs_pending, detect_fullscreen_and_rdp, monitor_for_point, take_latest_cursor_xy,
+    FullscreenEventHook, MouseEdgeHook, VsyncPacer, WM_ANIM_VSYNC, WM_EDGE_CURSOR,
+    WM_FS_STATE_CHANGED,
 };
 use crate::platform_win::hotkey::{
     register_configured_hotkeys, unregister_all_hotkeys, HotkeyRegistrationStatus, HOTKEY_ID_OPEN,
@@ -43,6 +44,7 @@ use crate::platform_win::settings_window::{
     WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS, WM_SETTINGS_ACTION_TEST_NOTIFICATION,
     WM_SETTINGS_APPLIED, WM_SETTINGS_HOTKEY_RECORDING,
 };
+use crate::platform_win::shell_icons::{self, WM_SHELL_ICON_READY};
 use crate::platform_win::tray::{
     TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_DESKTOP_WIDGETS, MENU_ID_DESKTOP_ZONES,
     MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON, MENU_ID_OPEN, MENU_ID_PAUSE,
@@ -77,15 +79,16 @@ use clipisland_core::updater::{UpdateState, RELEASES_PAGE_URL};
 use clipisland_core::widgets::DesktopWidgetConfig;
 use clipisland_core::ClipIslandEngine;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_DASH_STYLE_DASH, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS_NONE,
     D2D1_LAYER_PARAMETERS, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
@@ -97,8 +100,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, CF_UNICODETEXT};
 use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -107,25 +112,24 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT,
-    VK_MENU, VK_O, VK_OEM_COMMA, VK_P, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
-    VK_Z,
+    GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_LBUTTON, VK_LEFT, VK_MENU, VK_O, VK_OEM_COMMA, VK_P, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP, VK_V, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, IDC_ARROW, MSG, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
+    LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    GWL_EXSTYLE, IDC_ARROW, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_SHOWNOACTIVATE,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_TRIGGER_TICK: usize = 1;
-const TIMER_FS_CHECK: usize = 2;
 const TIMER_BACKUP: usize = 3;
-const TIMER_ANIM: usize = 4;
 const TIMER_TOAST_HIDE: usize = 5;
 const TIMER_HOVER_PREVIEW_OPEN: usize = 6;
 const TIMER_HOVER_PREVIEW_CLOSE: usize = 7;
@@ -133,6 +137,7 @@ const TIMER_AUTO_PASTE: usize = 8;
 const TIMER_CARET: usize = 9;
 const TIMER_STARTUP_UPDATE_CHECK: usize = 10;
 const TIMER_NOTIF_BANNER_HIDE: usize = 11;
+const TIMER_TOOLTIP: usize = 12;
 
 #[derive(Clone)]
 struct PaletteBrushes {
@@ -215,6 +220,7 @@ struct D2dResources {
     surface: LayeredD2dSurface,
     brushes: Option<PaletteBrushes>,
     round_stroke: Option<ID2D1StrokeStyle>,
+    dash_stroke: Option<ID2D1StrokeStyle>,
     font_body: IDWriteTextFormat,
     font_card_wrap: IDWriteTextFormat,
     font_medium: IDWriteTextFormat,
@@ -265,10 +271,13 @@ struct AppRuntime {
     notif_feed: NotificationFeed,
     notif_status: NotificationListenerStatus,
     shelf: FileShelf,
+    shelf_icons: HashMap<PathBuf, ID2D1Bitmap>,
     hotkey_status: HotkeyRegistrationStatus,
     backup: Option<std::thread::JoinHandle<()>>,
     tray: Option<TrayIcon>,
     _mouse_hook: Option<MouseEdgeHook>,
+    _fs_hook: Option<FullscreenEventHook>,
+    vsync: VsyncPacer,
     d2d: Option<D2dResources>,
     thumb_bitmaps: D2dBitmapLru,
     preview_bitmaps: D2dBitmapLru,
@@ -358,13 +367,18 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         }
         let tray = Some(TrayIcon::install(hwnd, false));
         let mouse_hook = MouseEdgeHook::install(hwnd);
+        let fs_hook = FullscreenEventHook::install(hwnd);
+        let vsync = VsyncPacer::start(hwnd);
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let (active_monitor, _) = monitor_for_point(pt);
 
         let d2d = init_d2d().ok();
-        let trigger = EdgeTriggerStateMachine::new(config.trigger.clone());
+        let mut trigger = EdgeTriggerStateMachine::new(config.trigger.clone());
+        let (init_fs, init_rdp) = detect_fullscreen_and_rdp(hwnd);
+        trigger.set_environment(init_fs, init_rdp);
+        engine.set_fullscreen_detected(init_fs);
         let now = Instant::now();
 
         let notif_watcher = if config.notifications.enabled {
@@ -394,10 +408,13 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             notif_feed,
             notif_status,
             shelf: FileShelf::new(),
+            shelf_icons: HashMap::new(),
             hotkey_status: hk,
             backup: None,
             tray,
             _mouse_hook: mouse_hook,
+            _fs_hook: fs_hook,
+            vsync,
             d2d,
             thumb_bitmaps: D2dBitmapLru::new(64),
             preview_bitmaps: D2dBitmapLru::new(4),
@@ -469,8 +486,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
 
         desktop_widgets::init(hwnd, &config);
         desktop_zones::init(hwnd, &config);
-        // Event-driven trigger timer: zero idle wakeups while resting in Pill mode!
-        let _ = SetTimer(hwnd, TIMER_FS_CHECK, 1500, None);
+        // Zero idle polling timers: fullscreen/RDP is driven by WinEventHook and animations by DwmFlush VSync!
         let _ = SetTimer(hwnd, TIMER_BACKUP, 300_000, None);
         if config.auto_check_updates {
             let _ = SetTimer(hwnd, TIMER_STARTUP_UPDATE_CHECK, 6_000, None);
@@ -489,10 +505,10 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         revoke_file_drop_target(hwnd);
         APP.with(|slot| {
             if let Some(rt) = slot.borrow_mut().take() {
+                rt.vsync.set_active(false);
                 detach_listener(rt.hwnd);
                 unregister_all_hotkeys(rt.hwnd);
                 let _ = KillTimer(rt.hwnd, TIMER_TRIGGER_TICK);
-                let _ = KillTimer(rt.hwnd, TIMER_FS_CHECK);
                 let _ = KillTimer(rt.hwnd, TIMER_BACKUP);
                 let _ = KillTimer(rt.hwnd, TIMER_TOAST_HIDE);
                 let _ = KillTimer(rt.hwnd, TIMER_NOTIF_BANNER_HIDE);
@@ -501,9 +517,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                 let _ = KillTimer(rt.hwnd, TIMER_AUTO_PASTE);
                 let _ = KillTimer(rt.hwnd, TIMER_CARET);
                 let _ = KillTimer(rt.hwnd, TIMER_STARTUP_UPDATE_CHECK);
-                if rt.anim_timer_running {
-                    let _ = KillTimer(rt.hwnd, TIMER_ANIM);
-                }
+                let _ = KillTimer(rt.hwnd, TIMER_TOOLTIP);
                 if let Some(task) = rt.backup {
                     let _ = task.join();
                 }
@@ -537,6 +551,15 @@ fn init_d2d() -> windows::core::Result<D2dResources> {
 
         let surface = LayeredD2dSurface::new(&d2d_factory, 320, 80)?;
         let round_stroke = create_round_stroke_style(&d2d_factory);
+        let dash_stroke = d2d_factory
+            .CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    dashStyle: D2D1_DASH_STYLE_DASH,
+                    ..Default::default()
+                },
+                None,
+            )
+            .ok();
 
         let font_body = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
         let _ = font_body.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -578,6 +601,7 @@ fn init_d2d() -> windows::core::Result<D2dResources> {
             surface,
             brushes: None,
             round_stroke,
+            dash_stroke,
             font_body,
             font_card_wrap,
             font_medium,
@@ -722,22 +746,21 @@ fn ensure_anim_timer(rt: &mut AppRuntime) {
     let paused = rt.engine.is_paused();
     let fs = rt.engine.runtime_state().fullscreen_detected;
     let sel_y = rt.ui.selected_row_target_y(paused, fs);
+    let scroll_target = Some(rt.ui.active_scroll_offset() as f32);
     let instant = rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
 
     if instant {
-        rt.ui.anim.step(1.0, sel_y, true);
+        rt.ui.anim.step_with_scroll(1.0, sel_y, scroll_target, true);
         stop_anim_timer(rt);
         render_and_present(rt);
         finish_hidden_collapse_if_ready(rt);
         return;
     }
 
-    if rt.ui.anim.is_animating(sel_y) {
+    if rt.ui.anim.is_animating_with_scroll(sel_y, scroll_target) {
         if !rt.anim_timer_running {
             rt.last_anim_instant = Instant::now();
-            unsafe {
-                let _ = SetTimer(rt.hwnd, TIMER_ANIM, 16, None);
-            }
+            rt.vsync.set_active(true);
             rt.anim_timer_running = true;
         }
     } else {
@@ -748,9 +771,7 @@ fn ensure_anim_timer(rt: &mut AppRuntime) {
 
 fn stop_anim_timer(rt: &mut AppRuntime) {
     if rt.anim_timer_running {
-        unsafe {
-            let _ = KillTimer(rt.hwnd, TIMER_ANIM);
-        }
+        rt.vsync.set_active(false);
         rt.anim_timer_running = false;
     }
 }
@@ -906,6 +927,7 @@ fn copy_shelf_paths_to_clipboard(rt: &mut AppRuntime, paths: &[PathBuf]) {
 fn restart_results(rt: &mut AppRuntime) {
     cancel_hover_preview_timers(rt.hwnd);
     rt.trigger.set_interaction_locks(rt.ui.preview_pinned, !rt.ui.search_query.is_empty());
+    rt.ui.anim.scroll_visual_initialized = false;
     match rt.ui.active_view {
         IslandView::Notifications => {
             rt.ui.notif_selected_index = 0;
@@ -1328,9 +1350,14 @@ fn collapse_to_pill(rt: &mut AppRuntime) {
     set_caret_timer_active(rt, false);
     rt.drag_candidate = None;
     rt.ui.drop_hover_active = false;
+    rt.ui.active_tooltip = None;
+    rt.ui.wheel_accum = 0;
+    unsafe {
+        let _ = KillTimer(rt.hwnd, TIMER_TOOLTIP);
+    }
     rt.ui.visibility = IslandVisibility::Pill;
     rt.ui.revealed_sensitive.clear();
-    rt.ui.search_query.clear();
+    rt.ui.search_clear();
     rt.ui.preview_text = None;
     let instant = rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
     if instant {
@@ -1578,6 +1605,107 @@ pub(super) fn reset_desktop_zones_layout() {
     let _ = apply_app_config_change(|cfg| {
         cfg.desktop_zones.reset_default_layout();
     });
+}
+
+pub(super) fn add_custom_desktop_zone(title: String) {
+    let _ = apply_app_config_change(|cfg| {
+        let _ = cfg.desktop_zones.add_custom_zone(title);
+    });
+}
+
+pub(super) fn remove_desktop_zone(zone_id: &str) {
+    let _ = apply_app_config_change(|cfg| {
+        let _ = cfg.desktop_zones.remove_zone(zone_id);
+    });
+}
+
+fn read_clipboard_plain_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+            let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 512 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(HGLOBAL(h.0));
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+fn show_shelf_context_menu(rt: &mut AppRuntime, idx: usize) {
+    let Some(item) = rt.ui.shelf_items.get(idx).cloned() else {
+        return;
+    };
+    const CMD_OPEN: usize = 0x501;
+    const CMD_REVEAL: usize = 0x502;
+    const CMD_COPY_FILE: usize = 0x503;
+    const CMD_COPY_PATH: usize = 0x504;
+    const CMD_REMOVE: usize = 0x505;
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let add = |id: usize, label: &str| {
+            let w: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
+        };
+        add(CMD_OPEN, "打开");
+        add(CMD_REVEAL, "在资源管理器中显示");
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(CMD_COPY_FILE, "复制文件");
+        add(CMD_COPY_PATH, "复制文件路径");
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(CMD_REMOVE, "从暂存区移除");
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(rt.hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            rt.hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        match cmd.0 as usize {
+            CMD_OPEN => {
+                let _ = open_shell_path(&item.path);
+                collapse_to_pill(rt);
+            }
+            CMD_REVEAL => {
+                let _ = reveal_in_explorer(&item.path);
+            }
+            CMD_COPY_FILE => copy_shelf_paths_to_clipboard(rt, &[item.path]),
+            CMD_COPY_PATH => {
+                let p = item.path.to_string_lossy().to_string();
+                if write_plain_text(rt.hwnd, &rt.formats, &p) {
+                    collapse_to_pill(rt);
+                    trigger_pill_toast(rt, "已复制路径");
+                }
+            }
+            CMD_REMOVE => {
+                rt.shelf.remove_by_path(&item.path);
+                refresh_shelf_view(rt);
+                render_and_present(rt);
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(super) fn disable_hide_native_desktop_icons() {
@@ -2159,6 +2287,77 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_ANIM_VSYNC => {
+            APP.with(|slot| {
+                let Ok(mut borrow) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ref mut rt) = *borrow {
+                    rt.vsync.consume_frame();
+                    let now = Instant::now();
+                    let dt = (now - rt.last_anim_instant).as_secs_f32();
+                    rt.last_anim_instant = now;
+                    let paused = rt.engine.is_paused();
+                    let fs = rt.engine.runtime_state().fullscreen_detected;
+                    let sel_y = rt.ui.selected_row_target_y(paused, fs);
+                    let scroll_target = Some(rt.ui.active_scroll_offset() as f32);
+                    let instant =
+                        rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
+                    let mut still_going =
+                        rt.ui.anim.step_with_scroll(dt, sel_y, scroll_target, instant);
+                    if rt.ui.visibility == IslandVisibility::Pill && rt.ui.anim.cue_target > 0.5 {
+                        let now_ms = rt.boot_instant.elapsed().as_millis() as u64;
+                        let next_p = rt.trigger.dwell_progress(now_ms);
+                        if (next_p - rt.ui.anim.dwell_progress).abs() > 0.002 {
+                            rt.ui.anim.dwell_progress = next_p;
+                        }
+                        if next_p < 0.999 {
+                            still_going = true;
+                        }
+                    }
+                    render_and_present(rt);
+                    if !still_going {
+                        stop_anim_timer(rt);
+                        finish_hidden_collapse_if_ready(rt);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_FS_STATE_CHANGED => {
+            clear_fs_pending();
+            APP.with(|slot| {
+                let Ok(mut borrow) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ref mut rt) = *borrow {
+                    let prev_fs = rt.engine.runtime_state().fullscreen_detected;
+                    let (fs, rdp) = detect_fullscreen_and_rdp(hwnd);
+                    rt.trigger.set_environment(fs, rdp);
+                    rt.engine.set_fullscreen_detected(fs);
+                    if prev_fs != fs && rt.ui.visibility == IslandVisibility::Pill {
+                        sync_window_visibility_and_passthrough(rt);
+                        if should_show_collapsed_surface(rt) {
+                            render_and_present(rt);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SHELL_ICON_READY => {
+            APP.with(|slot| {
+                let Ok(mut borrow) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ref mut rt) = *borrow {
+                    if rt.ui.visibility == IslandVisibility::Expanded && rt.ui.is_shelf_view() {
+                        render_and_present(rt);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER => {
             let id = wparam.0;
             APP.with(|slot| {
@@ -2166,30 +2365,14 @@ unsafe extern "system" fn wnd_proc(
                     return;
                 };
                 if let Some(ref mut rt) = *borrow {
-                    if id == TIMER_ANIM {
-                        let now = Instant::now();
-                        let dt = (now - rt.last_anim_instant).as_secs_f32();
-                        rt.last_anim_instant = now;
-                        let paused = rt.engine.is_paused();
-                        let fs = rt.engine.runtime_state().fullscreen_detected;
-                        let sel_y = rt.ui.selected_row_target_y(paused, fs);
-                        let instant =
-                            rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
-                        let mut still_going = rt.ui.anim.step(dt, sel_y, instant);
-                        if rt.ui.visibility == IslandVisibility::Pill && rt.ui.anim.cue_target > 0.5 {
-                            let now_ms = rt.boot_instant.elapsed().as_millis() as u64;
-                            let next_p = rt.trigger.dwell_progress(now_ms);
-                            if (next_p - rt.ui.anim.dwell_progress).abs() > 0.002 {
-                                rt.ui.anim.dwell_progress = next_p;
-                            }
-                            if next_p < 0.999 {
-                                still_going = true;
-                            }
-                        }
-                        render_and_present(rt);
-                        if !still_going {
-                            stop_anim_timer(rt);
-                            finish_hidden_collapse_if_ready(rt);
+                    if id == TIMER_TOOLTIP {
+                        let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+                        if rt.ui.visibility == IslandVisibility::Expanded
+                            && IslandUiModel::header_tooltip_text(rt.ui.hover, rt.engine.is_paused())
+                                .is_some()
+                        {
+                            rt.ui.active_tooltip = Some(rt.ui.hover);
+                            render_and_present(rt);
                         }
                     } else if id == TIMER_TOAST_HIDE {
                         let _ = KillTimer(hwnd, TIMER_TOAST_HIDE);
@@ -2275,17 +2458,6 @@ unsafe extern "system" fn wnd_proc(
                                         }
                                     }
                                 }
-                            }
-                        }
-                    } else if id == TIMER_FS_CHECK {
-                        let prev_fs = rt.engine.runtime_state().fullscreen_detected;
-                        let (fs, rdp) = detect_fullscreen_and_rdp(hwnd);
-                        rt.trigger.set_environment(fs, rdp);
-                        rt.engine.set_fullscreen_detected(fs);
-                        if prev_fs != fs && rt.ui.visibility == IslandVisibility::Pill {
-                            sync_window_visibility_and_passthrough(rt);
-                            if should_show_collapsed_surface(rt) {
-                                render_and_present(rt);
                             }
                         }
                     } else if id == TIMER_BACKUP {
@@ -2542,6 +2714,16 @@ unsafe extern "system" fn wnd_proc(
                     let changed = rt.ui.hover != next_hover;
                     if changed {
                         rt.ui.hover = next_hover;
+                        if rt.ui.active_tooltip.is_some() {
+                            rt.ui.active_tooltip = None;
+                        }
+                        if IslandUiModel::header_tooltip_text(next_hover, rt.engine.is_paused())
+                            .is_some()
+                        {
+                            let _ = SetTimer(hwnd, TIMER_TOOLTIP, 400, None);
+                        } else {
+                            let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+                        }
                         render_and_present(rt);
                     }
                     handle_hover_image_zoom(rt, next_hover);
@@ -2588,6 +2770,24 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            let (x, y) = to_panel_coords(hwnd, lparam);
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    if rt.ui.visibility == IslandVisibility::Expanded && rt.ui.is_shelf_view() {
+                        let px = x - rt.ui.panel_inset();
+                        if let HoverTarget::ShelfRow(idx) | HoverTarget::ShelfRemove(idx) =
+                            hit_test_hover(rt, px, y)
+                        {
+                            rt.ui.shelf_selected_index = idx;
+                            render_and_present(rt);
+                            show_shelf_context_menu(rt, idx);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
             APP.with(|slot| {
@@ -2601,24 +2801,30 @@ unsafe extern "system" fn wnd_proc(
                                 .map(|i| i.item_type == ItemType::Image)
                                 .unwrap_or(false);
                         if zooming_preview {
-                            let step = if delta > 0 { 0.15 } else { -0.15 };
+                            let step = (delta as f32 / 120.0) * 0.15;
                             rt.ui.preview_zoom = (rt.ui.preview_zoom + step).clamp(0.5, 2.5);
                             render_and_present(rt);
-                        } else if rt.ui.is_notifications_view() {
-                            rt.ui.scroll_notifs_by(if delta > 0 { -1 } else { 1 });
-                            ensure_anim_timer(rt);
-                            render_and_present(rt);
-                        } else if rt.ui.is_shelf_view() {
-                            rt.ui.scroll_shelf_by(if delta > 0 { -1 } else { 1 });
-                            ensure_anim_timer(rt);
-                            render_and_present(rt);
                         } else {
-                            if delta < 0 {
-                                load_more(rt, 1);
+                            // High-resolution Precision Touchpad wheel accumulation (120 = 1 notch).
+                            rt.ui.wheel_accum += delta as i32;
+                            let notches = rt.ui.wheel_accum / 60;
+                            if notches != 0 {
+                                rt.ui.wheel_accum -= notches * 60;
+                                let dir = if notches > 0 { -1isize } else { 1isize };
+                                let count = notches.unsigned_abs() as isize;
+                                if rt.ui.is_notifications_view() {
+                                    rt.ui.scroll_notifs_by(dir * count);
+                                } else if rt.ui.is_shelf_view() {
+                                    rt.ui.scroll_shelf_by(dir * count);
+                                } else {
+                                    if dir > 0 {
+                                        load_more(rt, 1);
+                                    }
+                                    rt.ui.scroll_by(dir * count);
+                                }
+                                ensure_anim_timer(rt);
+                                render_and_present(rt);
                             }
-                            rt.ui.scroll_by(if delta > 0 { -1 } else { 1 });
-                            ensure_anim_timer(rt);
-                            render_and_present(rt);
                         }
                     }
                 }
@@ -2680,6 +2886,22 @@ unsafe extern "system" fn wnd_proc(
                             open_settings_from_runtime(rt);
                             return;
                         }
+                        if vk == VK_A.0 && !rt.ui.search_query.is_empty() {
+                            rt.ui.search_select_all();
+                            rt.ui.caret_visible = true;
+                            render_and_present(rt);
+                            return;
+                        }
+                        if vk == VK_V.0 {
+                            if let Some(pasted) = read_clipboard_plain_text(hwnd) {
+                                if rt.ui.search_insert_str(&pasted) {
+                                    rt.ui.caret_visible = true;
+                                    restart_results(rt);
+                                    render_and_present(rt);
+                                }
+                            }
+                            return;
+                        }
                         if rt.ui.active_view == IslandView::Clipboard {
                             if vk == VK_Z.0 && rt.engine.can_undo_delete() {
                                 trigger_undo_delete(rt);
@@ -2716,16 +2938,56 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
 
+                    // Full search-box cursor editing whenever search text is active
+                    if !rt.ui.search_query.is_empty() {
+                        if vk == VK_LEFT.0 {
+                            rt.ui.search_move_cursor(-1);
+                            rt.ui.caret_visible = true;
+                            render_and_present(rt);
+                            return;
+                        } else if vk == VK_RIGHT.0 {
+                            rt.ui.search_move_cursor(1);
+                            rt.ui.caret_visible = true;
+                            render_and_present(rt);
+                            return;
+                        } else if vk == VK_HOME.0 {
+                            rt.ui.search_home();
+                            rt.ui.caret_visible = true;
+                            render_and_present(rt);
+                            return;
+                        } else if vk == VK_END.0 {
+                            rt.ui.search_end();
+                            rt.ui.caret_visible = true;
+                            render_and_present(rt);
+                            return;
+                        } else if vk == VK_BACK.0 {
+                            if rt.ui.search_backspace() {
+                                rt.ui.caret_visible = true;
+                                restart_results(rt);
+                                render_and_present(rt);
+                            }
+                            return;
+                        } else if vk == VK_DELETE.0 {
+                            if rt.ui.search_delete_forward() {
+                                rt.ui.caret_visible = true;
+                                restart_results(rt);
+                                render_and_present(rt);
+                            }
+                            return;
+                        }
+                    }
+
                     if rt.ui.is_shelf_view() {
                         if vk == VK_ESCAPE.0 {
                             if !rt.ui.search_query.is_empty() {
-                                rt.ui.search_query.clear();
+                                rt.ui.search_clear();
                                 rt.ui.caret_visible = true;
                                 restart_results(rt);
                                 render_and_present(rt);
                             } else {
                                 rt.ui.active_view = IslandView::Clipboard;
                                 rt.ui.anim.sel_y_initialized = false;
+                                rt.ui.anim.scroll_visual_initialized = false;
                                 refresh_list(rt);
                                 render_and_present(rt);
                             }
@@ -2752,11 +3014,6 @@ unsafe extern "system" fn wnd_proc(
                                 refresh_shelf_view(rt);
                                 render_and_present(rt);
                             }
-                        } else if vk == VK_BACK.0 && !rt.ui.search_query.is_empty() {
-                            rt.ui.search_query.pop();
-                            rt.ui.caret_visible = true;
-                            restart_results(rt);
-                            render_and_present(rt);
                         }
                         return;
                     }
@@ -2771,13 +3028,14 @@ unsafe extern "system" fn wnd_proc(
                             render_and_present(rt);
                         } else if vk == VK_ESCAPE.0 {
                             if !rt.ui.search_query.is_empty() {
-                                rt.ui.search_query.clear();
+                                rt.ui.search_clear();
                                 rt.ui.caret_visible = true;
                                 restart_results(rt);
                                 render_and_present(rt);
                             } else {
                                 rt.ui.active_view = IslandView::Clipboard;
                                 rt.ui.anim.sel_y_initialized = false;
+                                rt.ui.anim.scroll_visual_initialized = false;
                                 refresh_list(rt);
                                 render_and_present(rt);
                             }
@@ -2799,11 +3057,6 @@ unsafe extern "system" fn wnd_proc(
                                 refresh_notifications_view(rt);
                                 render_and_present(rt);
                             }
-                        } else if vk == VK_BACK.0 && !rt.ui.search_query.is_empty() {
-                            rt.ui.search_query.pop();
-                            rt.ui.caret_visible = true;
-                            restart_results(rt);
-                            render_and_present(rt);
                         }
                         return;
                     }
@@ -2816,7 +3069,7 @@ unsafe extern "system" fn wnd_proc(
                         if rt.ui.preview_open {
                             set_preview_open(rt, false);
                         } else if !rt.ui.search_query.is_empty() {
-                            rt.ui.search_query.clear();
+                            rt.ui.search_clear();
                             rt.ui.caret_visible = true;
                             restart_results(rt);
                             render_and_present(rt);
@@ -2846,11 +3099,6 @@ unsafe extern "system" fn wnd_proc(
                         }
                     } else if vk == VK_SPACE.0 && rt.ui.search_query.is_empty() {
                         set_preview_open(rt, !rt.ui.preview_open);
-                    } else if vk == VK_BACK.0 && !rt.ui.search_query.is_empty() {
-                        rt.ui.search_query.pop();
-                        rt.ui.caret_visible = true;
-                        restart_results(rt);
-                        render_and_present(rt);
                     }
                 }
             });
@@ -2891,10 +3139,13 @@ unsafe extern "system" fn wnd_proc(
                                 if ch == ' ' && rt.ui.search_query.is_empty() {
                                     return;
                                 }
-                                rt.ui.search_query.push(ch);
-                                rt.ui.caret_visible = true;
-                                restart_results(rt);
-                                render_and_present(rt);
+                                let mut buf = [0u8; 4];
+                                let s = ch.encode_utf8(&mut buf);
+                                if rt.ui.search_insert_str(s) {
+                                    rt.ui.caret_visible = true;
+                                    restart_results(rt);
+                                    render_and_present(rt);
+                                }
                             }
                         }
                     });
@@ -3297,7 +3548,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                     IslandView::Notifications
                 }
             };
-            rt.ui.search_query.clear();
+            rt.ui.search_clear();
             rt.ui.anim.sel_y_initialized = false;
             restart_results(rt);
             render_and_present(rt);
@@ -3310,7 +3561,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                     IslandView::Shelf
                 }
             };
-            rt.ui.search_query.clear();
+            rt.ui.search_clear();
             rt.ui.anim.sel_y_initialized = false;
             restart_results(rt);
             render_and_present(rt);
@@ -3332,7 +3583,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                 refresh_notifications_view(rt);
                 render_and_present(rt);
             } else if !rt.ui.search_query.is_empty() && x >= 220.0 && x <= 244.0 {
-                rt.ui.search_query.clear();
+                rt.ui.search_clear();
                 rt.ui.caret_visible = true;
                 restart_results(rt);
                 render_and_present(rt);
@@ -3347,7 +3598,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                 refresh_shelf_view(rt);
                 render_and_present(rt);
             } else if !rt.ui.search_query.is_empty() && x >= 220.0 && x <= 244.0 {
-                rt.ui.search_query.clear();
+                rt.ui.search_clear();
                 rt.ui.caret_visible = true;
                 restart_results(rt);
                 render_and_present(rt);
@@ -3371,7 +3622,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
             && x >= (if horiz { 220.0 } else { ew - 230.0 })
             && x <= (if horiz { 244.0 } else { ew - 206.0 })
         {
-            rt.ui.search_query.clear();
+            rt.ui.search_clear();
             rt.ui.caret_visible = true;
             restart_results(rt);
             render_and_present(rt);
@@ -3748,6 +3999,25 @@ unsafe fn draw_icon_hover_pill(
         radiusY: UiRadius::CONTROL,
     };
     rt.FillRoundedRectangle(&rr, brush);
+}
+
+fn ensure_shelf_icon<'a>(
+    cache: &'a mut HashMap<PathBuf, ID2D1Bitmap>,
+    rt: &ID2D1RenderTarget,
+    hwnd: HWND,
+    path: &PathBuf,
+) -> Option<&'a ID2D1Bitmap> {
+    if !cache.contains_key(path) {
+        if let Some(rgba) = shell_icons::get_or_request(path, hwnd, true) {
+            if let Some(bmp) = unsafe { shell_icons::create_d2d_bitmap(rt, &rgba) } {
+                if cache.len() >= 128 {
+                    cache.clear();
+                }
+                cache.insert(path.clone(), bmp);
+            }
+        }
+    }
+    cache.get(path)
 }
 
 /// Renders the entire per-pixel alpha layered Dynamic Island + optional Preview Popover
@@ -4238,6 +4508,27 @@ fn render_and_present(app: &mut AppRuntime) {
             } else {
                 search_right_full
             };
+            let search_max_w = (search_text_right - (ox + 36.0)).max(8.0);
+            if has_query && app.ui.search_select_all {
+                let full_w = measure_text_width(
+                    &dwrite_factory,
+                    &d2d.font_body,
+                    &app.ui.search_query,
+                    search_max_w,
+                )
+                .min(search_max_w);
+                let sel_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 34.0,
+                        top: oy + 14.0,
+                        right: ox + 38.0 + full_w,
+                        bottom: oy + 34.0,
+                    },
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                rt.FillRoundedRectangle(&sel_rr, &b_accent_soft);
+            }
             draw_text(
                 &rt,
                 &d2d.font_body,
@@ -4251,14 +4542,18 @@ fn render_and_present(app: &mut AppRuntime) {
                 if has_query { &b_c_ink1 } else { &b_c_ink3 },
             );
 
-            // Blinking accent search caret
+            // Blinking accent search caret positioned at the active edit cursor
             if content_alpha > 0.95 && app.ui.caret_visible {
                 let caret_offset = if has_query {
+                    let mut byte_idx = app.ui.search_cursor.min(app.ui.search_query.len());
+                    while byte_idx > 0 && !app.ui.search_query.is_char_boundary(byte_idx) {
+                        byte_idx -= 1;
+                    }
                     measure_text_width(
                         &dwrite_factory,
                         &d2d.font_body,
-                        &app.ui.search_query,
-                        (search_text_right - (ox + 36.0)).max(8.0),
+                        &app.ui.search_query[..byte_idx],
+                        search_max_w,
                     )
                 } else {
                     0.0
@@ -4842,6 +5137,18 @@ fn render_and_present(app: &mut AppRuntime) {
             let list_top = oy + app.ui.list_top_y(paused, fs);
             let list_bot = oy + eh - IslandUiModel::FOOTER_HEIGHT;
             let visible = app.ui.visible_rows_with_state(paused, fs);
+            let vis_scroll = if app.ui.anim.scroll_visual_initialized {
+                app.ui.anim.scroll_visual.max(0.0)
+            } else {
+                app.ui.active_scroll_offset() as f32
+            };
+            let list_clip = D2D_RECT_F {
+                left: ox,
+                top: list_top,
+                right: ox + ew,
+                bottom: list_bot,
+            };
+            rt.PushAxisAlignedClip(&list_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
             if app.ui.is_shelf_view() {
                 if app.ui.shelf_items.is_empty() {
@@ -4885,16 +5192,17 @@ fn render_and_present(app: &mut AppRuntime) {
                     let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                     let stride = cw + IslandUiModel::HORIZ_CARD_GAP;
 
+                    let vis_start = (vis_scroll.floor() as usize).min(app.ui.shelf_items.len());
                     for (col_idx, item) in app
                         .ui
                         .shelf_items
                         .iter()
-                        .skip(app.ui.shelf_scroll_offset)
-                        .take(visible)
+                        .skip(vis_start)
+                        .take(visible + 2)
                         .enumerate()
                     {
-                        let s_idx = app.ui.shelf_scroll_offset + col_idx;
-                        let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + col_idx as f32 * stride;
+                        let s_idx = vis_start + col_idx;
+                        let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + (s_idx as f32 - vis_scroll) * stride;
                         let is_sel = s_idx == app.ui.shelf_selected_index;
                         let is_hov = matches!(
                             app.ui.hover,
@@ -4919,8 +5227,16 @@ fn render_and_present(app: &mut AppRuntime) {
                         };
                         rt.FillRoundedRectangle(&card_rr, fill_brush);
 
-                        // Top row: folder/file icon + ext badge + size
-                        if item.is_dir {
+                        // Top row: native Shell icon or 48x48 image thumbnail + size tag
+                        if let Some(bmp) = ensure_shelf_icon(&mut app.shelf_icons, &rt, app.hwnd, &item.path) {
+                            let dest = D2D_RECT_F {
+                                left: cx + 10.0,
+                                top: card_top + 9.0,
+                                right: cx + 34.0,
+                                bottom: card_top + 33.0,
+                            };
+                            rt.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                        } else if item.is_dir {
                             draw_folder(&rt, cx + 12.0, card_top + 12.0, &b_accent, stroke);
                         } else {
                             icons::draw_kubai_icon(
@@ -5026,16 +5342,17 @@ fn render_and_present(app: &mut AppRuntime) {
                     }
                 } else {
                     // Vertical Shelf List Rows
+                    let vis_start = (vis_scroll.floor() as usize).min(app.ui.shelf_items.len());
                     for (row_idx, item) in app
                         .ui
                         .shelf_items
                         .iter()
-                        .skip(app.ui.shelf_scroll_offset)
-                        .take(visible)
+                        .skip(vis_start)
+                        .take(visible + 2)
                         .enumerate()
                     {
-                        let s_idx = app.ui.shelf_scroll_offset + row_idx;
-                        let ry = list_top + row_idx as f32 * IslandUiModel::ROW_HEIGHT;
+                        let s_idx = vis_start + row_idx;
+                        let ry = list_top + (s_idx as f32 - vis_scroll) * IslandUiModel::ROW_HEIGHT;
                         let is_sel = s_idx == app.ui.shelf_selected_index;
                         let is_hov = matches!(
                             app.ui.hover,
@@ -5055,7 +5372,15 @@ fn render_and_present(app: &mut AppRuntime) {
                             rt.FillRoundedRectangle(&rr, if is_sel { &b_sel } else { &b_hover });
                         }
 
-                        if item.is_dir {
+                        if let Some(bmp) = ensure_shelf_icon(&mut app.shelf_icons, &rt, app.hwnd, &item.path) {
+                            let dest = D2D_RECT_F {
+                                left: ox + 15.0,
+                                top: ry + 18.0,
+                                right: ox + 41.0,
+                                bottom: ry + 44.0,
+                            };
+                            rt.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                        } else if item.is_dir {
                             draw_folder(&rt, ox + 20.0, ry + 23.0, &b_accent, stroke);
                         } else {
                             icons::draw_kubai_icon(
@@ -5180,16 +5505,17 @@ fn render_and_present(app: &mut AppRuntime) {
                     let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                     let stride = cw + IslandUiModel::HORIZ_CARD_GAP;
 
+                    let vis_start = (vis_scroll.floor() as usize).min(app.ui.notifications.len());
                     for (col_idx, notif) in app
                         .ui
                         .notifications
                         .iter()
-                        .skip(app.ui.notif_scroll_offset)
-                        .take(visible)
+                        .skip(vis_start)
+                        .take(visible + 2)
                         .enumerate()
                     {
-                        let notif_idx = app.ui.notif_scroll_offset + col_idx;
-                        let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + col_idx as f32 * stride;
+                        let notif_idx = vis_start + col_idx;
+                        let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + (notif_idx as f32 - vis_scroll) * stride;
                         let is_sel = notif_idx == app.ui.notif_selected_index;
                         let is_hov = matches!(
                             app.ui.hover,
@@ -5372,7 +5698,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         let max_off = total_n.saturating_sub(visible).max(1) as f32;
                         let frac_w = (visible as f32 / total_n as f32).clamp(0.16, 1.0);
                         let thumb_w = track_w * frac_w;
-                        let ratio = (app.ui.notif_scroll_offset as f32 / max_off).clamp(0.0, 1.0);
+                        let ratio = (vis_scroll / max_off).clamp(0.0, 1.0);
                         let thumb_l = track_l + (track_w - thumb_w) * ratio;
                         rt.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
@@ -5403,16 +5729,17 @@ fn render_and_present(app: &mut AppRuntime) {
                     }
                 } else {
                     // Vertical Notifications List Rows
+                    let vis_start = (vis_scroll.floor() as usize).min(app.ui.notifications.len());
                     for (row_idx, notif) in app
                         .ui
                         .notifications
                         .iter()
-                        .skip(app.ui.notif_scroll_offset)
-                        .take(visible)
+                        .skip(vis_start)
+                        .take(visible + 2)
                         .enumerate()
                     {
-                        let notif_idx = app.ui.notif_scroll_offset + row_idx;
-                        let ry = list_top + row_idx as f32 * IslandUiModel::ROW_HEIGHT;
+                        let notif_idx = vis_start + row_idx;
+                        let ry = list_top + (notif_idx as f32 - vis_scroll) * IslandUiModel::ROW_HEIGHT;
                         let is_sel = notif_idx == app.ui.notif_selected_index;
                         let is_hov = matches!(
                             app.ui.hover,
@@ -5562,7 +5889,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         let frac = (visible as f32 / total_n as f32).clamp(0.12, 1.0);
                         let thumb_h = (track_h * frac).max(22.0);
                         let max_off = total_n.saturating_sub(visible).max(1) as f32;
-                        let ratio = (app.ui.notif_scroll_offset as f32 / max_off).clamp(0.0, 1.0);
+                        let ratio = (vis_scroll / max_off).clamp(0.0, 1.0);
                         let thumb_t = track_t + (track_h - thumb_h) * ratio;
                         rt.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
@@ -5606,16 +5933,17 @@ fn render_and_present(app: &mut AppRuntime) {
                 let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                 let stride = cw + IslandUiModel::HORIZ_CARD_GAP;
 
+                let vis_start = (vis_scroll.floor() as usize).min(app.ui.items.len());
                 for (col_idx, item) in app
                     .ui
                     .items
                     .iter()
-                    .skip(app.ui.scroll_offset)
-                    .take(visible)
+                    .skip(vis_start)
+                    .take(visible + 2)
                     .enumerate()
                 {
-                    let item_idx = app.ui.scroll_offset + col_idx;
-                    let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + col_idx as f32 * stride;
+                    let item_idx = vis_start + col_idx;
+                    let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + (item_idx as f32 - vis_scroll) * stride;
                     let is_sel = item_idx == app.ui.selected_index;
                     let is_hov = matches!(
                         app.ui.hover,
@@ -5960,7 +6288,7 @@ fn render_and_present(app: &mut AppRuntime) {
                     let max_off = app.ui.total_items.saturating_sub(visible).max(1) as f32;
                     let frac_w = (visible as f32 / app.ui.total_items as f32).clamp(0.16, 1.0);
                     let thumb_w = track_w * frac_w;
-                    let ratio = (app.ui.scroll_offset as f32 / max_off).clamp(0.0, 1.0);
+                    let ratio = (vis_scroll / max_off).clamp(0.0, 1.0);
                     let thumb_l = track_l + (track_w - thumb_w) * ratio;
                     let track_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -6008,16 +6336,17 @@ fn render_and_present(app: &mut AppRuntime) {
                     }
                 }
 
+                let vis_start = (vis_scroll.floor() as usize).min(app.ui.items.len());
                 for (row_idx, item) in app
                     .ui
                     .items
                     .iter()
-                    .skip(app.ui.scroll_offset)
-                    .take(visible)
+                    .skip(vis_start)
+                    .take(visible + 2)
                     .enumerate()
                 {
-                    let item_idx = app.ui.scroll_offset + row_idx;
-                    let ry = list_top + row_idx as f32 * IslandUiModel::ROW_HEIGHT;
+                    let item_idx = vis_start + row_idx;
+                    let ry = list_top + (item_idx as f32 - vis_scroll) * IslandUiModel::ROW_HEIGHT;
                     let is_sel = item_idx == app.ui.selected_index;
                     let is_hov = matches!(
                         app.ui.hover,
@@ -6237,7 +6566,7 @@ fn render_and_present(app: &mut AppRuntime) {
                     let frac = (visible as f32 / app.ui.total_items as f32).clamp(0.12, 1.0);
                     let thumb_h = (track_h * frac).max(22.0);
                     let max_off = app.ui.total_items.saturating_sub(visible).max(1) as f32;
-                    let ratio = (app.ui.scroll_offset as f32 / max_off).clamp(0.0, 1.0);
+                    let ratio = (vis_scroll / max_off).clamp(0.0, 1.0);
                     let thumb_t = track_t + (track_h - thumb_h) * ratio;
                     let sb_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -6252,6 +6581,7 @@ fn render_and_present(app: &mut AppRuntime) {
                     rt.FillRoundedRectangle(&sb_rr, &b_scroll_thumb);
                 }
             }
+            rt.PopAxisAlignedClip();
 
             // 5. Footer
             let fy = oy + eh - IslandUiModel::FOOTER_HEIGHT;
@@ -6361,17 +6691,7 @@ fn render_and_present(app: &mut AppRuntime) {
                     radiusY: UiRadius::CARD,
                 };
                 rt.FillRoundedRectangle(&drop_rr, &b_accent_soft);
-                let dash_stroke = d2d
-                    .d2d_factory
-                    .CreateStrokeStyle(
-                        &D2D1_STROKE_STYLE_PROPERTIES {
-                            dashStyle: D2D1_DASH_STYLE_DASH,
-                            ..Default::default()
-                        },
-                        None,
-                    )
-                    .ok();
-                rt.DrawRoundedRectangle(&drop_rr, &b_accent, 2.0, dash_stroke.as_ref());
+                rt.DrawRoundedRectangle(&drop_rr, &b_accent, 2.0, d2d.dash_stroke.as_ref());
 
                 let pill_w = 226.0;
                 let pill_h = 34.0;
@@ -6398,6 +6718,47 @@ fn render_and_present(app: &mut AppRuntime) {
                     pill_rect,
                     &b_white,
                 );
+            }
+
+            // Delayed 400ms header icon tooltip pill
+            if content_alpha > 0.9 && !app.ui.drop_hover_active {
+                if let Some(tip_target) = app.ui.active_tooltip {
+                    if let Some(tip_text) = IslandUiModel::header_tooltip_text(tip_target, paused) {
+                        let icon_cx = match tip_target {
+                            HoverTarget::HeaderShelf => ox + ew - 184.0,
+                            HoverTarget::HeaderNotifications => ox + ew - 152.0,
+                            HoverTarget::HeaderPause => ox + ew - 120.0,
+                            HoverTarget::HeaderBatch => ox + ew - 88.0,
+                            HoverTarget::HeaderSettings => ox + ew - 56.0,
+                            HoverTarget::HeaderCollapse => ox + ew - 24.0,
+                            _ => ox + ew - 88.0,
+                        };
+                        let text_w = measure_text_width(
+                            &dwrite_factory,
+                            &d2d.font_small,
+                            tip_text,
+                            240.0,
+                        );
+                        let tip_w = (text_w + 18.0).clamp(52.0, 240.0);
+                        let tip_h = 24.0;
+                        let tip_l = (icon_cx - tip_w * 0.5).clamp(ox + 8.0, ox + ew - tip_w - 8.0);
+                        let tip_t = oy + 42.0;
+                        let tip_rect = D2D_RECT_F {
+                            left: tip_l,
+                            top: tip_t,
+                            right: tip_l + tip_w,
+                            bottom: tip_t + tip_h,
+                        };
+                        let tip_rr = D2D1_ROUNDED_RECT {
+                            rect: tip_rect,
+                            radiusX: UiRadius::CONTROL,
+                            radiusY: UiRadius::CONTROL,
+                        };
+                        rt.FillRoundedRectangle(&tip_rr, &b_scrim_dark);
+                        rt.DrawRoundedRectangle(&tip_rr, &b_border, 0.8, None);
+                        draw_text(&rt, &d2d.font_small_center, tip_text, tip_rect, &b_white);
+                    }
+                }
             }
         }
 
