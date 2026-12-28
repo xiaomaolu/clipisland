@@ -15,17 +15,173 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalUnlock, GHND, GLOBAL_ALLOC_FLAGS,
 };
 use windows::Win32::System::Ole::{
-    DoDragDrop, IDropSource, IDropSource_Impl, CF_HDROP, CF_UNICODETEXT, DROPEFFECT,
-    DROPEFFECT_COPY,
+    DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, RegisterDragDrop,
+    ReleaseStgMedium, RevokeDragDrop, CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY,
+    DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::{SHCreateStdEnumFmtEtc, ShellExecuteW, DROPFILES};
+use windows::Win32::UI::Shell::{
+    DragQueryFileW, SHCreateStdEnumFmtEtc, SHFileOperationW, ShellExecuteW, DROPFILES, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, HDROP, SHFILEOPSTRUCTW,
+};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// Payload prepared for a native Win32 OLE Drag-Out operation.
 pub enum DragPayload {
     Files(Vec<PathBuf>),
     Text(String),
+}
+
+/// High-level events emitted by a registered native Win32 OLE [`FileDropTarget`].
+#[derive(Debug, Clone)]
+pub enum DropEvent {
+    DragEnter,
+    DragLeave,
+    Drop(Vec<PathBuf>),
+}
+
+#[implement(IDropTarget)]
+struct FileDropTarget {
+    on_event: Box<dyn Fn(DropEvent)>,
+}
+
+fn hdrop_format_etc() -> FORMATETC {
+    FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
+
+fn has_hdrop_files(data_obj: &Option<IDataObject>) -> bool {
+    let Some(obj) = data_obj.as_ref() else {
+        return false;
+    };
+    let fmt = hdrop_format_etc();
+    unsafe { obj.QueryGetData(&fmt).is_ok() }
+}
+
+fn extract_hdrop_paths(data_obj: &Option<IDataObject>) -> Vec<PathBuf> {
+    let Some(obj) = data_obj.as_ref() else {
+        return Vec::new();
+    };
+    let fmt = hdrop_format_etc();
+    let Ok(mut medium) = (unsafe { obj.GetData(&fmt) }) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    unsafe {
+        if (medium.tymed & (TYMED_HGLOBAL.0 as u32)) != 0 {
+            let hglobal = medium.u.hGlobal;
+            if !hglobal.0.is_null() {
+                let hdrop = HDROP(hglobal.0);
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                for idx in 0..count {
+                    let len = DragQueryFileW(hdrop, idx, None) as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; len + 1];
+                    let written = DragQueryFileW(hdrop, idx, Some(&mut buf)) as usize;
+                    if written > 0 {
+                        let s = String::from_utf16_lossy(&buf[..written]);
+                        if !s.is_empty() {
+                            paths.push(PathBuf::from(s));
+                        }
+                    }
+                }
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+    }
+    paths
+}
+
+impl IDropTarget_Impl for FileDropTarget_Impl {
+    fn DragEnter(
+        &self,
+        pdataobj: Option<&IDataObject>,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &windows::Win32::Foundation::POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        let supported = has_hdrop_files(&pdataobj.cloned());
+        if !pdweffect.is_null() {
+            unsafe {
+                *pdweffect = if supported {
+                    DROPEFFECT_COPY
+                } else {
+                    DROPEFFECT_NONE
+                };
+            }
+        }
+        if supported {
+            (self.on_event)(DropEvent::DragEnter);
+        }
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &windows::Win32::Foundation::POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        if !pdweffect.is_null() {
+            unsafe {
+                *pdweffect = DROPEFFECT_COPY;
+            }
+        }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> Result<()> {
+        (self.on_event)(DropEvent::DragLeave);
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        pdataobj: Option<&IDataObject>,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &windows::Win32::Foundation::POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        let paths = extract_hdrop_paths(&pdataobj.cloned());
+        if !pdweffect.is_null() {
+            unsafe {
+                *pdweffect = if paths.is_empty() {
+                    DROPEFFECT_NONE
+                } else {
+                    DROPEFFECT_COPY
+                };
+            }
+        }
+        if !paths.is_empty() {
+            (self.on_event)(DropEvent::Drop(paths));
+        } else {
+            (self.on_event)(DropEvent::DragLeave);
+        }
+        Ok(())
+    }
+}
+
+/// Registers a native OLE `IDropTarget` accepting `CF_HDROP` files/folders on `hwnd`.
+pub fn register_file_drop_target(hwnd: HWND, on_event: impl Fn(DropEvent) + 'static) -> bool {
+    let target: IDropTarget = FileDropTarget {
+        on_event: Box::new(on_event),
+    }
+    .into();
+    unsafe { RegisterDragDrop(hwnd, &target).is_ok() }
+}
+
+/// Revokes a previously registered OLE `IDropTarget` before window destruction.
+pub fn revoke_file_drop_target(hwnd: HWND) {
+    unsafe {
+        let _ = RevokeDragDrop(hwnd);
+    }
 }
 
 #[implement(IDropSource)]
@@ -270,4 +426,74 @@ pub fn open_url_in_browser(url: &str) -> bool {
         );
         (res.0 as isize) > 32
     }
+}
+
+/// Opens any local file, shortcut (`.lnk`), or folder natively via `ShellExecuteW`.
+pub fn open_shell_path(path: &Path) -> bool {
+    let verb: Vec<u16> = OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let res = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (res.0 as isize) > 32
+    }
+}
+
+/// Opens Windows Explorer and highlights `path` (`/select,"<path>"`).
+pub fn reveal_in_explorer(path: &Path) -> bool {
+    let verb: Vec<u16> = OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let exe: Vec<u16> = OsStr::new("explorer.exe")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let arg_str = format!("/select,\"{}\"", path.to_string_lossy());
+    let args: Vec<u16> = OsStr::new(&arg_str)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let res = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(exe.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (res.0 as isize) > 32
+    }
+}
+
+/// Safely moves a local file or folder to the Windows Recycle Bin (`FOF_ALLOWUNDO`).
+pub fn recycle_path(path: &Path) -> bool {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0); // Double-null terminated for SHFileOperationW
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16,
+        fAnyOperationsAborted: BOOL(0),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
 }

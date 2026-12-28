@@ -6,8 +6,10 @@ use crate::platform_win::clipboard::{
 };
 use crate::platform_win::dpapi::WindowsDpapiProtector;
 use crate::platform_win::desktop_widgets;
+use crate::platform_win::desktop_zones::{self, WM_DESKTOP_ZONES_UPDATED};
 use crate::platform_win::drag_drop::{
-    materialize_drag_image, open_url_in_browser, start_ole_drag, DragPayload,
+    materialize_drag_image, open_shell_path, open_url_in_browser, register_file_drop_target,
+    reveal_in_explorer, revoke_file_drop_target, start_ole_drag, DragPayload, DropEvent,
 };
 use crate::platform_win::dwm::{disable_dwm_frame, query_process_metrics};
 use crate::platform_win::edge_trigger::{
@@ -20,8 +22,8 @@ use crate::platform_win::hotkey::{
 };
 use crate::platform_win::icons::{
     self, create_round_stroke_style, draw_batch, draw_bell, draw_brand_mark, draw_chevron_up,
-    draw_close, draw_eye, draw_item_bare_icon, draw_pause_or_play, draw_pin, draw_rotate,
-    draw_search, draw_settings, draw_star, draw_trash, draw_zoom,
+    draw_close, draw_eye, draw_folder, draw_inbox, draw_item_bare_icon, draw_pause_or_play,
+    draw_pin, draw_rotate, draw_search, draw_settings, draw_star, draw_trash, draw_zoom,
 };
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
 use crate::platform_win::notifications::{
@@ -30,19 +32,22 @@ use crate::platform_win::notifications::{
 use crate::platform_win::ocr::{OcrWorker, WM_OCR_READY};
 use crate::platform_win::paste::send_direct_paste;
 use crate::platform_win::settings_window::{
-    close_settings_window, open_desktop_widgets_settings, open_settings_window,
+    close_settings_window, open_desktop_widgets_settings,
+    open_desktop_zones_settings as open_zones_settings_win, open_settings_window,
     refresh_settings_config, resolve_dark, restore_settings, sync_settings_trigger_config,
     take_updated_config, update_hotkey_status, update_notification_status, update_updater_state,
     WM_SETTINGS_ACTION_APPLY_UPDATE, WM_SETTINGS_ACTION_CHECK_UPDATE,
     WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
     WM_SETTINGS_ACTION_OPEN_RELEASES, WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY,
-    WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_ACTION_TEST_NOTIFICATION, WM_SETTINGS_APPLIED,
-    WM_SETTINGS_HOTKEY_RECORDING,
+    WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_ACTION_RESET_ZONES,
+    WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS, WM_SETTINGS_ACTION_TEST_NOTIFICATION,
+    WM_SETTINGS_APPLIED, WM_SETTINGS_HOTKEY_RECORDING,
 };
 use crate::platform_win::tray::{
-    TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_DESKTOP_WIDGETS, MENU_ID_EXPORT_CSV,
-    MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON, MENU_ID_OPEN, MENU_ID_PAUSE, MENU_ID_QUIT,
-    MENU_ID_SETTINGS, MENU_ID_TRIGGER_OVERLAY, WM_TRAY_ICON,
+    TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_DESKTOP_WIDGETS, MENU_ID_DESKTOP_ZONES,
+    MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON, MENU_ID_OPEN, MENU_ID_PAUSE,
+    MENU_ID_QUIT, MENU_ID_RESTORE_DESKTOP_ICONS, MENU_ID_SETTINGS, MENU_ID_TRIGGER_OVERLAY,
+    WM_TRAY_ICON,
 };
 use crate::platform_win::trigger_overlay::{
     close_trigger_overlay, open_trigger_overlay, sync_trigger_overlay,
@@ -57,10 +62,12 @@ use crate::ui_model::{
     NotifFilter, RowAction, ThemePalette, UiRadius,
 };
 use clipisland_core::config::AppConfig;
+use clipisland_core::desktop_zones::DesktopZoneConfig;
 use clipisland_core::model::{ClipboardItem, ItemType};
 use clipisland_core::notifications::{
     NotificationFeed, NotificationListenerStatus, SystemNotification,
 };
+use clipisland_core::shelf::FileShelf;
 use clipisland_core::smart::{
     extract_link_domain, extract_ocr_text, parse_color, try_pretty_json,
 };
@@ -78,9 +85,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-    D2D1_ROUNDED_RECT,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DASH_STYLE_DASH, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS_NONE,
+    D2D1_LAYER_PARAMETERS, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
@@ -100,8 +107,9 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_O,
-    VK_OEM_COMMA, VK_P, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_Z,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT,
+    VK_MENU, VK_O, VK_OEM_COMMA, VK_P, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
@@ -235,6 +243,13 @@ impl D2dResources {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DragCandidate {
+    ClipboardItem { sx: f32, sy: f32, idx: usize },
+    ShelfItem { sx: f32, sy: f32, idx: usize },
+    ShelfAll { sx: f32, sy: f32 },
+}
+
 struct AppRuntime {
     hwnd: HWND,
     engine: ClipIslandEngine,
@@ -249,6 +264,7 @@ struct AppRuntime {
     notif_watcher: Option<NotificationWatcher>,
     notif_feed: NotificationFeed,
     notif_status: NotificationListenerStatus,
+    shelf: FileShelf,
     hotkey_status: HotkeyRegistrationStatus,
     backup: Option<std::thread::JoinHandle<()>>,
     tray: Option<TrayIcon>,
@@ -267,7 +283,7 @@ struct AppRuntime {
     window_visible: bool,
     click_through_active: bool,
     trigger_overlay_open: bool,
-    drag_candidate: Option<(f32, f32, usize)>,
+    drag_candidate: Option<DragCandidate>,
 }
 
 thread_local! {
@@ -377,6 +393,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             notif_watcher,
             notif_feed,
             notif_status,
+            shelf: FileShelf::new(),
             hotkey_status: hk,
             backup: None,
             tray,
@@ -402,7 +419,56 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
 
         APP.with(|slot| *slot.borrow_mut() = Some(runtime));
 
+        // Register native OLE IDropTarget for Top File Drop Shelf ("顶部文件中转站")
+        register_file_drop_target(hwnd, |ev| {
+            APP.with(|slot| {
+                let Ok(mut borrow) = slot.try_borrow_mut() else {
+                    return;
+                };
+                let Some(ref mut rt) = *borrow else {
+                    return;
+                };
+                if !rt.engine.config().shelf.enabled {
+                    return;
+                }
+                match ev {
+                    DropEvent::DragEnter => {
+                        rt.ui.drop_hover_active = true;
+                        rt.ui.active_view = IslandView::Shelf;
+                        if rt.ui.visibility != IslandVisibility::Expanded {
+                            expand_island(rt, false);
+                        } else {
+                            refresh_shelf_view(rt);
+                            render_and_present(rt);
+                        }
+                    }
+                    DropEvent::DragLeave => {
+                        if rt.ui.drop_hover_active {
+                            rt.ui.drop_hover_active = false;
+                            render_and_present(rt);
+                        }
+                    }
+                    DropEvent::Drop(paths) => {
+                        rt.ui.drop_hover_active = false;
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let added = rt.shelf.add_paths(paths, now_ms);
+                        rt.ui.active_view = IslandView::Shelf;
+                        refresh_shelf_view(rt);
+                        if added > 0 {
+                            rt.ui.toast_message = Some(format!("已暂存 {added} 个文件"));
+                        }
+                        if rt.ui.visibility != IslandVisibility::Expanded {
+                            expand_island(rt, false);
+                        } else {
+                            render_and_present(rt);
+                        }
+                    }
+                }
+            });
+        });
+
         desktop_widgets::init(hwnd, &config);
+        desktop_zones::init(hwnd, &config);
         // Event-driven trigger timer: zero idle wakeups while resting in Pill mode!
         let _ = SetTimer(hwnd, TIMER_FS_CHECK, 1500, None);
         let _ = SetTimer(hwnd, TIMER_BACKUP, 300_000, None);
@@ -419,6 +485,8 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         close_trigger_overlay();
         close_settings_window();
         desktop_widgets::shutdown();
+        desktop_zones::shutdown();
+        revoke_file_drop_target(hwnd);
         APP.with(|slot| {
             if let Some(rt) = slot.borrow_mut().take() {
                 detach_listener(rt.hwnd);
@@ -811,17 +879,50 @@ fn send_test_notification_from_runtime(rt: &mut AppRuntime) {
     }
 }
 
+fn refresh_shelf_view(rt: &mut AppRuntime) {
+    rt.shelf.refresh_existence();
+    rt.ui.shelf_items = rt.shelf.filtered(&rt.ui.search_query);
+    rt.ui.clamp_shelf_selection();
+}
+
+fn copy_shelf_paths_to_clipboard(rt: &mut AppRuntime, paths: &[PathBuf]) {
+    let existing: Vec<String> = paths
+        .iter()
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    if existing.is_empty() {
+        rt.ui.toast_message = Some("原文件已移动或不存在".into());
+        render_and_present(rt);
+        return;
+    }
+    if write_file_drop(rt.hwnd, &rt.formats, &existing) {
+        let count = existing.len();
+        collapse_to_pill(rt);
+        trigger_pill_toast(rt, &format!("已复制 {count} 个文件"));
+    }
+}
+
 fn restart_results(rt: &mut AppRuntime) {
     cancel_hover_preview_timers(rt.hwnd);
     rt.trigger.set_interaction_locks(rt.ui.preview_pinned, !rt.ui.search_query.is_empty());
-    if rt.ui.is_notifications_view() {
-        rt.ui.notif_selected_index = 0;
-        rt.ui.notif_scroll_offset = 0;
-        rt.ui.anim.sel_y_initialized = false;
-        refresh_notifications_view(rt);
-    } else {
-        rt.ui.reset_results();
-        refresh_list(rt);
+    match rt.ui.active_view {
+        IslandView::Notifications => {
+            rt.ui.notif_selected_index = 0;
+            rt.ui.notif_scroll_offset = 0;
+            rt.ui.anim.sel_y_initialized = false;
+            refresh_notifications_view(rt);
+        }
+        IslandView::Shelf => {
+            rt.ui.shelf_selected_index = 0;
+            rt.ui.shelf_scroll_offset = 0;
+            rt.ui.anim.sel_y_initialized = false;
+            refresh_shelf_view(rt);
+        }
+        IslandView::Clipboard => {
+            rt.ui.reset_results();
+            refresh_list(rt);
+        }
     }
 }
 
@@ -1226,6 +1327,7 @@ fn collapse_to_pill(rt: &mut AppRuntime) {
     set_trigger_timer_active(rt, false);
     set_caret_timer_active(rt, false);
     rt.drag_candidate = None;
+    rt.ui.drop_hover_active = false;
     rt.ui.visibility = IslandVisibility::Pill;
     rt.ui.revealed_sensitive.clear();
     rt.ui.search_query.clear();
@@ -1408,6 +1510,7 @@ fn apply_app_config_change(change: impl FnOnce(&mut AppConfig)) -> bool {
     });
     if let Some(cfg) = updated {
         desktop_widgets::sync(&cfg);
+        desktop_zones::sync(&cfg);
         true
     } else {
         false
@@ -1447,6 +1550,84 @@ pub(super) fn resync_desktop_widgets() {
     if let Some(cfg) = cfg {
         desktop_widgets::sync(&cfg);
     }
+}
+
+pub(super) fn update_desktop_zone_config(zone: DesktopZoneConfig) {
+    let _ = apply_app_config_change(|cfg| {
+        if let Some(existing) = cfg.desktop_zones.zones.iter_mut().find(|z| z.id == zone.id) {
+            *existing = zone;
+        }
+    });
+}
+
+pub(super) fn set_desktop_zone_overrides(pairs: Vec<(String, String)>) {
+    let _ = apply_app_config_change(|cfg| {
+        for (key, zid) in pairs {
+            cfg.desktop_zones.manual_overrides.insert(key, zid);
+        }
+    });
+}
+
+pub(super) fn clear_desktop_zone_override(key: &str) {
+    let _ = apply_app_config_change(|cfg| {
+        cfg.desktop_zones.manual_overrides.remove(key);
+    });
+}
+
+pub(super) fn reset_desktop_zones_layout() {
+    let _ = apply_app_config_change(|cfg| {
+        cfg.desktop_zones.reset_default_layout();
+    });
+}
+
+pub(super) fn disable_hide_native_desktop_icons() {
+    let _ = apply_app_config_change(|cfg| {
+        cfg.desktop_zones.hide_native_icons = false;
+    });
+}
+
+fn open_desktop_zones_settings_from_runtime(rt: &AppRuntime) {
+    let (ws, handles) = query_process_metrics();
+    let perf = rt.engine.perf_snapshot(ws, handles);
+    open_zones_settings_win(
+        rt.hwnd,
+        rt.engine.config().clone(),
+        perf,
+        rt.hotkey_status,
+        rt.update_state.clone(),
+    );
+}
+
+pub(super) fn open_desktop_zones_settings() {
+    APP.with(|slot| {
+        if let Some(ref rt) = *slot.borrow() {
+            open_desktop_zones_settings_from_runtime(rt);
+        }
+    });
+}
+
+/// Adds files into the Top File Drop Shelf from another component (such as a Desktop Zone menu).
+pub(super) fn add_files_to_shelf_from_external(paths: Vec<PathBuf>) {
+    APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return;
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let added = rt.shelf.add_paths(paths, now_ms);
+        rt.ui.active_view = IslandView::Shelf;
+        refresh_shelf_view(rt);
+        if added > 0 {
+            if rt.ui.visibility == IslandVisibility::Expanded {
+                rt.ui.toast_message = Some(format!("已放入中转站 ({added})"));
+                render_and_present(rt);
+            } else {
+                trigger_pill_toast(rt, &format!("已暂存 {added} 个文件"));
+            }
+        }
+    });
 }
 
 fn is_key_down(vk: u16) -> bool {
@@ -1636,6 +1817,25 @@ unsafe extern "system" fn wnd_proc(
                     if rt.trigger_overlay_open {
                         return;
                     }
+                    // NotchNook/Dropover-style drag-to-top wake-up: if the user drags with LMB
+                    // held toward the top center of the screen while collapsed, immediately open
+                    // the Top File Drop Shelf so the native OLE IDropTarget receives the drop!
+                    if collapsed
+                        && rt.engine.config().shelf.enabled
+                        && rel_y <= 24
+                        && is_key_down(VK_LBUTTON.0)
+                    {
+                        let mon_w = mon_rect.right - mon_rect.left;
+                        let center_x = mon_w / 2;
+                        let rel_x = x - mon_rect.left;
+                        if (rel_x - center_x).abs() <= 260 {
+                            rt.active_monitor = mon_rect;
+                            rt.ui.active_view = IslandView::Shelf;
+                            rt.ui.drop_hover_active = true;
+                            expand_island(rt, false);
+                            return;
+                        }
+                    }
                     let now = rt.boot_instant.elapsed().as_millis() as u64;
                     match rt.trigger.on_cursor_move(x - mon_rect.left, rel_y, mon_rect.right - mon_rect.left, inside, now) {
                         TriggerAction::ShowMicroCue => {
@@ -1703,6 +1903,7 @@ unsafe extern "system" fn wnd_proc(
                             sync_notification_watcher(rt);
                             refresh_settings_config(rt.engine.config());
                             desktop_widgets::sync(rt.engine.config());
+                            desktop_zones::sync(rt.engine.config());
                             rt.ui.scroll_offset = 0;
                             rt.ui.anim.sel_y_initialized = false;
                             if rt.ui.visibility == IslandVisibility::Expanded {
@@ -1713,6 +1914,7 @@ unsafe extern "system" fn wnd_proc(
                             rt.preview_decoder.clear_in_flight();
                             refresh_list(rt);
                             refresh_notifications_view(rt);
+                            refresh_shelf_view(rt);
                             render_and_present(rt);
                             sync_window_visibility_and_passthrough(rt);
                             if rt.trigger_overlay_open {
@@ -1748,6 +1950,19 @@ unsafe extern "system" fn wnd_proc(
                     send_test_notification_from_runtime(rt);
                 }
             });
+            LRESULT(0)
+        }
+        WM_DESKTOP_ZONES_UPDATED => {
+            desktop_zones::refresh_now();
+            LRESULT(0)
+        }
+        WM_SETTINGS_ACTION_RESET_ZONES => {
+            reset_desktop_zones_layout();
+            LRESULT(0)
+        }
+        WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS => {
+            desktop_zones::force_restore_native_desktop_icons();
+            disable_hide_native_desktop_icons();
             LRESULT(0)
         }
         WM_NOTIFICATIONS_UPDATED => {
@@ -2150,6 +2365,16 @@ unsafe extern "system" fn wnd_proc(
                         MENU_ID_TRIGGER_OVERLAY => open_trigger_overlay_from_runtime(rt),
                         MENU_ID_SETTINGS => open_settings_from_runtime(rt),
                         MENU_ID_DESKTOP_WIDGETS => open_desktop_settings_from_runtime(rt),
+                        MENU_ID_DESKTOP_ZONES => open_desktop_zones_settings_from_runtime(rt),
+                        MENU_ID_RESTORE_DESKTOP_ICONS => {
+                            desktop_zones::force_restore_native_desktop_icons();
+                            let mut cfg = rt.engine.config().clone();
+                            cfg.desktop_zones.hide_native_icons = false;
+                            let protector = WindowsDpapiProtector;
+                            let _ = rt.engine.update_config(cfg, &protector);
+                            refresh_settings_config(rt.engine.config());
+                            trigger_pill_toast(rt, "已恢复系统桌面图标");
+                        }
                         MENU_ID_CHECK_UPDATE => {
                             open_settings_tab_from_runtime(rt, true);
                             start_update_check(rt, false);
@@ -2183,19 +2408,39 @@ unsafe extern "system" fn wnd_proc(
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     let px = x - rt.ui.panel_inset();
-                    // Allow drag-out from item body (when not in batch mode / Ctrl-select)
+                    // Allow drag-out from item body or Shelf items / "全部拖出" button
                     if rt.ui.visibility == IslandVisibility::Expanded
                         && !rt.ui.batch_mode
                         && !is_key_down(VK_CONTROL.0)
                     {
-                        if let HoverTarget::Row(idx) = hit_test_hover(rt, px, y) {
-                            if idx < rt.ui.items.len() {
+                        match hit_test_hover(rt, px, y) {
+                            HoverTarget::Row(idx) if idx < rt.ui.items.len() => {
                                 rt.ui.selected_index = idx;
-                                rt.drag_candidate = Some((px, y, idx));
+                                rt.drag_candidate = Some(DragCandidate::ClipboardItem {
+                                    sx: px,
+                                    sy: y,
+                                    idx,
+                                });
                                 ensure_anim_timer(rt);
                                 render_and_present(rt);
                                 return;
                             }
+                            HoverTarget::ShelfRow(idx) if idx < rt.ui.shelf_items.len() => {
+                                rt.ui.shelf_selected_index = idx;
+                                rt.drag_candidate = Some(DragCandidate::ShelfItem {
+                                    sx: px,
+                                    sy: y,
+                                    idx,
+                                });
+                                ensure_anim_timer(rt);
+                                render_and_present(rt);
+                                return;
+                            }
+                            HoverTarget::ShelfDragAll if !rt.ui.shelf_items.is_empty() => {
+                                rt.drag_candidate = Some(DragCandidate::ShelfAll { sx: px, sy: y });
+                                return;
+                            }
+                            _ => {}
                         }
                     }
                     rt.drag_candidate = None;
@@ -2207,10 +2452,29 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
-                    if let Some((_, _, idx)) = rt.drag_candidate.take() {
-                        if idx < rt.ui.items.len() {
-                            rt.ui.selected_index = idx;
-                            copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                    if let Some(cand) = rt.drag_candidate.take() {
+                        let shift = is_key_down(VK_SHIFT.0);
+                        match cand {
+                            DragCandidate::ClipboardItem { idx, .. } => {
+                                if idx < rt.ui.items.len() {
+                                    rt.ui.selected_index = idx;
+                                    copy_selected_item(rt, shift);
+                                }
+                            }
+                            DragCandidate::ShelfItem { idx, .. } => {
+                                if let Some(item) = rt.ui.shelf_items.get(idx).cloned() {
+                                    rt.ui.shelf_selected_index = idx;
+                                    if shift {
+                                        reveal_in_explorer(&item.path);
+                                    } else {
+                                        copy_shelf_paths_to_clipboard(rt, &[item.path]);
+                                    }
+                                }
+                            }
+                            DragCandidate::ShelfAll { .. } => {
+                                let paths = rt.shelf.existing_paths();
+                                copy_shelf_paths_to_clipboard(rt, &paths);
+                            }
                         }
                     }
                 }
@@ -2219,8 +2483,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEMOVE => {
             let (x, y) = to_panel_coords(hwnd, lparam);
+            enum DragLaunch {
+                Clipboard { item_id: String, payload: DragPayload },
+                Shelf { paths: Vec<PathBuf> },
+            }
             // Prepare OLE Drag-Out outside the APP RefCell borrow because DoDragDrop runs a modal loop!
-            let mut drag_to_launch: Option<(String, DragPayload)> = None;
+            let mut drag_to_launch: Option<DragLaunch> = None;
             APP.with(|slot| {
                 let Ok(mut borrow) = slot.try_borrow_mut() else {
                     return;
@@ -2228,12 +2496,39 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(ref mut rt) = *borrow {
                     let px = x - rt.ui.panel_inset();
                     if (wparam.0 & MK_LBUTTON.0 as usize) != 0 {
-                        if let Some((sx, sy, idx)) = rt.drag_candidate {
+                        if let Some(cand) = rt.drag_candidate {
+                            let (sx, sy) = match cand {
+                                DragCandidate::ClipboardItem { sx, sy, .. }
+                                | DragCandidate::ShelfItem { sx, sy, .. }
+                                | DragCandidate::ShelfAll { sx, sy } => (sx, sy),
+                            };
                             if (px - sx).hypot(y - sy) >= 6.0 {
                                 rt.drag_candidate = None;
-                                if let Some(item) = rt.ui.items.get(idx).cloned() {
-                                    if let Some(payload) = build_drag_payload(rt, &item) {
-                                        drag_to_launch = Some((item.id, payload));
+                                match cand {
+                                    DragCandidate::ClipboardItem { idx, .. } => {
+                                        if let Some(item) = rt.ui.items.get(idx).cloned() {
+                                            if let Some(payload) = build_drag_payload(rt, &item) {
+                                                drag_to_launch = Some(DragLaunch::Clipboard {
+                                                    item_id: item.id,
+                                                    payload,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    DragCandidate::ShelfItem { idx, .. } => {
+                                        if let Some(item) = rt.ui.shelf_items.get(idx) {
+                                            if item.path.exists() {
+                                                drag_to_launch = Some(DragLaunch::Shelf {
+                                                    paths: vec![item.path.clone()],
+                                                });
+                                            }
+                                        }
+                                    }
+                                    DragCandidate::ShelfAll { .. } => {
+                                        let paths = rt.shelf.existing_paths();
+                                        if !paths.is_empty() {
+                                            drag_to_launch = Some(DragLaunch::Shelf { paths });
+                                        }
                                     }
                                 }
                                 return;
@@ -2253,19 +2548,43 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
 
-            if let Some((item_id, payload)) = drag_to_launch {
-                let dropped = start_ole_drag(payload);
-                APP.with(|slot| {
-                    if let Some(ref mut rt) = *slot.borrow_mut() {
-                        if dropped {
-                            let _ = rt.engine.mark_used(&item_id);
-                            if !rt.ui.preview_pinned {
-                                collapse_to_pill(rt);
-                                trigger_pill_toast(rt, "已拖放");
+            if let Some(launch) = drag_to_launch {
+                match launch {
+                    DragLaunch::Clipboard { item_id, payload } => {
+                        let dropped = start_ole_drag(payload);
+                        APP.with(|slot| {
+                            if let Some(ref mut rt) = *slot.borrow_mut() {
+                                if dropped {
+                                    let _ = rt.engine.mark_used(&item_id);
+                                    if !rt.ui.preview_pinned {
+                                        collapse_to_pill(rt);
+                                        trigger_pill_toast(rt, "已拖放");
+                                    }
+                                }
                             }
-                        }
+                        });
                     }
-                });
+                    DragLaunch::Shelf { paths } => {
+                        let count = paths.len();
+                        let dropped = start_ole_drag(DragPayload::Files(paths.clone()));
+                        APP.with(|slot| {
+                            if let Some(ref mut rt) = *slot.borrow_mut() {
+                                if dropped {
+                                    if rt.engine.config().shelf.auto_clear_after_drag {
+                                        rt.shelf.remove_paths(&paths);
+                                        refresh_shelf_view(rt);
+                                    }
+                                    if !rt.ui.preview_pinned {
+                                        collapse_to_pill(rt);
+                                        trigger_pill_toast(rt, &format!("已拖出 {count} 个文件"));
+                                    } else {
+                                        render_and_present(rt);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -2287,6 +2606,10 @@ unsafe extern "system" fn wnd_proc(
                             render_and_present(rt);
                         } else if rt.ui.is_notifications_view() {
                             rt.ui.scroll_notifs_by(if delta > 0 { -1 } else { 1 });
+                            ensure_anim_timer(rt);
+                            render_and_present(rt);
+                        } else if rt.ui.is_shelf_view() {
+                            rt.ui.scroll_shelf_by(if delta > 0 { -1 } else { 1 });
                             ensure_anim_timer(rt);
                             render_and_present(rt);
                         } else {
@@ -2317,6 +2640,13 @@ unsafe extern "system" fn wnd_proc(
                             if let Some(notif) = rt.ui.notifications.get(target).cloned() {
                                 rt.ui.notif_selected_index = target;
                                 copy_notification_item(rt, &notif, true);
+                                handled = true;
+                            }
+                        } else if rt.ui.is_shelf_view() {
+                            let target = rt.ui.shelf_scroll_offset + offset;
+                            if let Some(item) = rt.ui.shelf_items.get(target).cloned() {
+                                rt.ui.shelf_selected_index = target;
+                                copy_shelf_paths_to_clipboard(rt, &[item.path]);
                                 handled = true;
                             }
                         } else {
@@ -2350,7 +2680,7 @@ unsafe extern "system" fn wnd_proc(
                             open_settings_from_runtime(rt);
                             return;
                         }
-                        if !rt.ui.is_notifications_view() {
+                        if rt.ui.active_view == IslandView::Clipboard {
                             if vk == VK_Z.0 && rt.engine.can_undo_delete() {
                                 trigger_undo_delete(rt);
                                 return;
@@ -2384,6 +2714,51 @@ unsafe extern "system" fn wnd_proc(
                                 return;
                             }
                         }
+                    }
+
+                    if rt.ui.is_shelf_view() {
+                        if vk == VK_ESCAPE.0 {
+                            if !rt.ui.search_query.is_empty() {
+                                rt.ui.search_query.clear();
+                                rt.ui.caret_visible = true;
+                                restart_results(rt);
+                                render_and_present(rt);
+                            } else {
+                                rt.ui.active_view = IslandView::Clipboard;
+                                rt.ui.anim.sel_y_initialized = false;
+                                refresh_list(rt);
+                                render_and_present(rt);
+                            }
+                        } else if vk == VK_DOWN.0 || vk == VK_RIGHT.0 {
+                            rt.ui.move_shelf_selection(1);
+                            ensure_anim_timer(rt);
+                            render_and_present(rt);
+                        } else if vk == VK_UP.0 || vk == VK_LEFT.0 {
+                            rt.ui.move_shelf_selection(-1);
+                            ensure_anim_timer(rt);
+                            render_and_present(rt);
+                        } else if vk == VK_RETURN.0 {
+                            if let Some(item) = rt.ui.selected_shelf_item().cloned() {
+                                if shift {
+                                    reveal_in_explorer(&item.path);
+                                } else {
+                                    open_shell_path(&item.path);
+                                    collapse_to_pill(rt);
+                                }
+                            }
+                        } else if vk == VK_DELETE.0 && rt.ui.search_query.is_empty() {
+                            if let Some(item) = rt.ui.selected_shelf_item().cloned() {
+                                rt.shelf.remove_by_path(&item.path);
+                                refresh_shelf_view(rt);
+                                render_and_present(rt);
+                            }
+                        } else if vk == VK_BACK.0 && !rt.ui.search_query.is_empty() {
+                            rt.ui.search_query.pop();
+                            rt.ui.caret_visible = true;
+                            restart_results(rt);
+                            render_and_present(rt);
+                        }
+                        return;
                     }
 
                     if rt.ui.is_notifications_view() {
@@ -2573,26 +2948,36 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
         if x >= ew - 166.0 && x <= ew - 138.0 {
             return HoverTarget::HeaderNotifications;
         }
+        if x >= ew - 198.0 && x <= ew - 170.0 {
+            return HoverTarget::HeaderShelf;
+        }
         if horiz {
             if rt.ui.is_notifications_view() {
-                if x >= 286.0 && x <= 348.0 {
+                if x >= 254.0 && x <= 314.0 {
                     return HoverTarget::NotifFilter(0);
                 }
-                if x >= 354.0 && x <= 432.0 {
+                if x >= 320.0 && x <= 394.0 {
                     return HoverTarget::NotifFilter(1);
                 }
-                if x >= 572.0 && x <= 646.0 {
+                if x >= 544.0 && x <= 618.0 {
                     return HoverTarget::NotifMarkAllRead;
                 }
-                if x >= 652.0 && x <= 718.0 {
+                if x >= 624.0 && x <= 690.0 {
                     return HoverTarget::NotifClearAll;
                 }
+            } else if rt.ui.is_shelf_view() {
+                if x >= 516.0 && x <= 618.0 {
+                    return HoverTarget::ShelfDragAll;
+                }
+                if x >= 624.0 && x <= 690.0 {
+                    return HoverTarget::ShelfClearAll;
+                }
             } else {
-                if x >= 640.0 && x <= 724.0 {
+                if x >= 596.0 && x <= 690.0 {
                     return HoverTarget::SortBtn;
                 }
-                if x >= 286.0 && x < 286.0 + 58.0 * FilterTab::ALL.len() as f32 {
-                    let idx = ((x - 286.0) / 58.0).floor() as usize;
+                if x >= 254.0 && x < 254.0 + 56.0 * FilterTab::ALL.len() as f32 {
+                    let idx = ((x - 254.0) / 56.0).floor() as usize;
                     if idx < FilterTab::ALL.len() {
                         return HoverTarget::FilterTab(idx);
                     }
@@ -2600,7 +2985,7 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
             }
         }
         if !rt.ui.search_query.is_empty() {
-            let clear_right = if horiz { 274.0 } else { ew - 174.0 };
+            let clear_right = if horiz { 244.0 } else { ew - 206.0 };
             if x >= clear_right - 24.0 && x <= clear_right {
                 return HoverTarget::SearchClear;
             }
@@ -2645,6 +3030,15 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
                 }
                 return HoverTarget::None;
             }
+            if rt.ui.is_shelf_view() {
+                if x >= ew - 154.0 && x <= ew - 64.0 {
+                    return HoverTarget::ShelfDragAll;
+                }
+                if x >= ew - 58.0 && x <= ew - 10.0 {
+                    return HoverTarget::ShelfClearAll;
+                }
+                return HoverTarget::None;
+            }
             if x >= ew - 74.0 {
                 return HoverTarget::SortBtn;
             }
@@ -2658,9 +3052,47 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
         }
     }
 
-    // 4. Content area: Notifications OR Clipboard (Horizontal 4-Card Shelf OR Vertical List Rows)
+    // 4. Content area: Notifications OR Shelf OR Clipboard (Horizontal 4-Card Shelf OR Vertical List Rows)
     let list_top = rt.ui.list_top_y(paused, fs);
     let list_bottom = eh - IslandUiModel::FOOTER_HEIGHT;
+    if rt.ui.is_shelf_view() {
+        if horiz {
+            let cy = list_top + 10.0;
+            let cy_bot = list_bottom - 12.0;
+            if y >= cy && y <= cy_bot && x >= IslandUiModel::HORIZ_CARD_PAD_X {
+                let stride = IslandUiModel::HORIZ_CARD_WIDTH + IslandUiModel::HORIZ_CARD_GAP;
+                let rel_x = x - IslandUiModel::HORIZ_CARD_PAD_X;
+                let col = (rel_x / stride).floor() as usize;
+                let in_card_x = rel_x - col as f32 * stride;
+                if col < IslandUiModel::HORIZ_VISIBLE_CARDS
+                    && in_card_x <= IslandUiModel::HORIZ_CARD_WIDTH
+                {
+                    let idx = rt.ui.shelf_scroll_offset + col;
+                    if idx < rt.ui.shelf_items.len() {
+                        let cw = IslandUiModel::HORIZ_CARD_WIDTH;
+                        if y >= cy_bot - 34.0
+                            && y <= cy_bot - 6.0
+                            && in_card_x >= cw - 30.0
+                            && in_card_x <= cw - 6.0
+                        {
+                            return HoverTarget::ShelfRemove(idx);
+                        }
+                        return HoverTarget::ShelfRow(idx);
+                    }
+                }
+            }
+        } else if x >= 8.0 && x <= ew - 8.0 && y >= list_top && y < list_bottom {
+            let row = ((y - list_top) / IslandUiModel::ROW_HEIGHT).floor() as usize;
+            let idx = rt.ui.shelf_scroll_offset + row;
+            if idx < rt.ui.shelf_items.len() {
+                if x >= ew - 40.0 && x <= ew - 14.0 {
+                    return HoverTarget::ShelfRemove(idx);
+                }
+                return HoverTarget::ShelfRow(idx);
+            }
+        }
+        return HoverTarget::None;
+    }
     if rt.ui.is_notifications_view() {
         if horiz {
             let cy = list_top + 10.0;
@@ -2840,7 +3272,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
         } else if x >= ew - 70.0 {
             open_settings_from_runtime(rt);
         } else if x >= ew - 102.0 {
-            if rt.ui.is_notifications_view() {
+            if rt.ui.active_view != IslandView::Clipboard {
                 rt.ui.active_view = IslandView::Clipboard;
                 refresh_list(rt);
             }
@@ -2858,35 +3290,48 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
             render_and_present(rt);
         } else if x >= ew - 166.0 {
             rt.ui.active_view = match rt.ui.active_view {
-                IslandView::Clipboard => {
+                IslandView::Notifications => IslandView::Clipboard,
+                IslandView::Clipboard | IslandView::Shelf => {
                     set_preview_open(rt, false);
                     rt.ui.clear_batch();
                     IslandView::Notifications
                 }
-                IslandView::Notifications => IslandView::Clipboard,
+            };
+            rt.ui.search_query.clear();
+            rt.ui.anim.sel_y_initialized = false;
+            restart_results(rt);
+            render_and_present(rt);
+        } else if x >= ew - 198.0 {
+            rt.ui.active_view = match rt.ui.active_view {
+                IslandView::Shelf => IslandView::Clipboard,
+                IslandView::Clipboard | IslandView::Notifications => {
+                    set_preview_open(rt, false);
+                    rt.ui.clear_batch();
+                    IslandView::Shelf
+                }
             };
             rt.ui.search_query.clear();
             rt.ui.anim.sel_y_initialized = false;
             restart_results(rt);
             render_and_present(rt);
         } else if horiz && rt.ui.is_notifications_view() {
-            if x >= 286.0 && x <= 348.0 {
+            if x >= 254.0 && x <= 314.0 {
                 rt.ui.notif_filter = NotifFilter::All;
                 restart_results(rt);
                 render_and_present(rt);
-            } else if x >= 354.0 && x <= 432.0 {
+            } else if x >= 320.0 && x <= 394.0 {
                 rt.ui.notif_filter = NotifFilter::Unread;
                 restart_results(rt);
                 render_and_present(rt);
-            } else if x >= 572.0 && x <= 646.0 {
+            } else if x >= 544.0 && x <= 618.0 {
                 rt.notif_feed.mark_all_read();
                 refresh_notifications_view(rt);
                 render_and_present(rt);
-            } else if x >= 652.0 && x <= 718.0 {
+            } else if x >= 624.0 && x <= 690.0 {
                 rt.notif_feed.clear_all();
                 refresh_notifications_view(rt);
                 render_and_present(rt);
-            } else if !rt.ui.search_query.is_empty() && x >= 250.0 && x <= 274.0 {
+            } else if !rt.ui.search_query.is_empty() && x >= 220.0 && x <= 244.0 {
                 rt.ui.search_query.clear();
                 rt.ui.caret_visible = true;
                 restart_results(rt);
@@ -2896,20 +3341,35 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                     let _ = SetForegroundWindow(rt.hwnd);
                 }
             }
-        } else if horiz && x >= 640.0 && x <= 724.0 {
+        } else if horiz && rt.ui.is_shelf_view() {
+            if x >= 624.0 && x <= 690.0 {
+                rt.shelf.clear();
+                refresh_shelf_view(rt);
+                render_and_present(rt);
+            } else if !rt.ui.search_query.is_empty() && x >= 220.0 && x <= 244.0 {
+                rt.ui.search_query.clear();
+                rt.ui.caret_visible = true;
+                restart_results(rt);
+                render_and_present(rt);
+            } else {
+                unsafe {
+                    let _ = SetForegroundWindow(rt.hwnd);
+                }
+            }
+        } else if horiz && x >= 596.0 && x <= 690.0 {
             rt.ui.cycle_sort();
             restart_results(rt);
             render_and_present(rt);
-        } else if horiz && x >= 286.0 && x < 286.0 + 58.0 * FilterTab::ALL.len() as f32 {
-            let idx = ((x - 286.0) / 58.0).floor() as usize;
+        } else if horiz && x >= 254.0 && x < 254.0 + 56.0 * FilterTab::ALL.len() as f32 {
+            let idx = ((x - 254.0) / 56.0).floor() as usize;
             if idx < FilterTab::ALL.len() {
                 rt.ui.active_filter = FilterTab::ALL[idx];
                 restart_results(rt);
                 render_and_present(rt);
             }
         } else if !rt.ui.search_query.is_empty()
-            && x >= (if horiz { 250.0 } else { ew - 198.0 })
-            && x <= (if horiz { 274.0 } else { ew - 174.0 })
+            && x >= (if horiz { 220.0 } else { ew - 230.0 })
+            && x <= (if horiz { 244.0 } else { ew - 206.0 })
         {
             rt.ui.search_query.clear();
             rt.ui.caret_visible = true;
@@ -2989,6 +3449,14 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                 render_and_present(rt);
                 return;
             }
+            if rt.ui.is_shelf_view() {
+                if x >= ew - 58.0 && x <= ew - 10.0 {
+                    rt.shelf.clear();
+                    refresh_shelf_view(rt);
+                    render_and_present(rt);
+                }
+                return;
+            }
             if x >= ew - 74.0 {
                 rt.ui.cycle_sort();
                 restart_results(rt);
@@ -3006,9 +3474,32 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
         }
     }
 
-    // 4. Content area: Notifications OR Clipboard (Horizontal cards OR Vertical list rows)
+    // 4. Content area: Shelf OR Notifications OR Clipboard (Horizontal cards OR Vertical list rows)
     let list_top = rt.ui.list_top_y(paused, fs);
     let list_bottom = eh - IslandUiModel::FOOTER_HEIGHT;
+    if rt.ui.is_shelf_view() {
+        match hit_test_hover(rt, x, y) {
+            HoverTarget::ShelfRemove(idx) => {
+                if let Some(item) = rt.ui.shelf_items.get(idx).cloned() {
+                    rt.shelf.remove_by_path(&item.path);
+                    refresh_shelf_view(rt);
+                    render_and_present(rt);
+                }
+            }
+            HoverTarget::ShelfRow(idx) => {
+                if let Some(item) = rt.ui.shelf_items.get(idx).cloned() {
+                    rt.ui.shelf_selected_index = idx;
+                    if is_key_down(VK_SHIFT.0) {
+                        reveal_in_explorer(&item.path);
+                    } else {
+                        copy_shelf_paths_to_clipboard(rt, &[item.path]);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     if rt.ui.is_notifications_view() {
         if horiz {
             let cy = list_top + 10.0;
@@ -3622,7 +4113,7 @@ fn render_and_present(app: &mut AppRuntime) {
             let b_p_dot = make_brush(
                 &rt,
                 scale_alpha(
-                    if app.ui.unread_notifications > 0 {
+                    if app.ui.unread_notifications > 0 || !app.shelf.is_empty() {
                         pal.accent
                     } else if paused {
                         pal.status_warn
@@ -3736,10 +4227,12 @@ fn render_and_present(app: &mut AppRuntime) {
                 app.ui.search_query.as_str()
             } else if app.ui.is_notifications_view() {
                 "搜索消息通知"
+            } else if app.ui.is_shelf_view() {
+                "搜索中转站文件"
             } else {
                 "搜索剪贴板历史"
             };
-            let search_right_full = if horiz { ox + 274.0 } else { ox + ew - 174.0 };
+            let search_right_full = if horiz { ox + 244.0 } else { ox + ew - 206.0 };
             let search_text_right = if has_query {
                 search_right_full - 24.0
             } else {
@@ -3804,11 +4297,11 @@ fn render_and_present(app: &mut AppRuntime) {
                 );
             }
 
-            // Inline Filter Tabs + Sort inside Header when Horizontal panoramic mode is active
+            // Inline Filter Tabs / Shelf actions inside Header when Horizontal panoramic mode is active
             if horiz {
                 rt.DrawLine(
-                    D2D_POINT_2F { x: ox + 278.0, y: oy + 14.0 },
-                    D2D_POINT_2F { x: ox + 278.0, y: oy + 34.0 },
+                    D2D_POINT_2F { x: ox + 248.0, y: oy + 14.0 },
+                    D2D_POINT_2F { x: ox + 248.0, y: oy + 34.0 },
                     &b_hair,
                     1.0,
                     None,
@@ -3820,8 +4313,8 @@ fn render_and_present(app: &mut AppRuntime) {
                         "未读".to_string()
                     };
                     for (idx, (lbl, l, r)) in [
-                        ("全部", 286.0f32, 348.0f32),
-                        (unread_lbl.as_str(), 354.0, 432.0),
+                        ("全部", 254.0f32, 314.0f32),
+                        (unread_lbl.as_str(), 320.0, 394.0),
                     ]
                     .into_iter()
                     .enumerate()
@@ -3850,9 +4343,9 @@ fn render_and_present(app: &mut AppRuntime) {
                         );
                     }
                     let mark_r = D2D_RECT_F {
-                        left: ox + 572.0,
+                        left: ox + 544.0,
                         top: oy + 11.0,
-                        right: ox + 646.0,
+                        right: ox + 618.0,
                         bottom: oy + 37.0,
                     };
                     if app.ui.hover == HoverTarget::NotifMarkAllRead {
@@ -3869,9 +4362,9 @@ fn render_and_present(app: &mut AppRuntime) {
                         if app.ui.unread_notifications > 0 { &b_accent } else { &b_c_ink3 },
                     );
                     let clear_r = D2D_RECT_F {
-                        left: ox + 652.0,
+                        left: ox + 624.0,
                         top: oy + 11.0,
-                        right: ox + 718.0,
+                        right: ox + 690.0,
                         bottom: oy + 37.0,
                     };
                     if app.ui.hover == HoverTarget::NotifClearAll {
@@ -3881,10 +4374,77 @@ fn render_and_present(app: &mut AppRuntime) {
                         );
                     }
                     draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
+                } else if app.ui.is_shelf_view() {
+                    let shelf_title = if app.shelf.is_empty() {
+                        "顶部文件中转站 · 拖入任意临时文件即可暂存".to_string()
+                    } else {
+                        format!("顶部文件中转站 · 已暂存 {} 个文件", app.shelf.len())
+                    };
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        &shelf_title,
+                        D2D_RECT_F {
+                            left: ox + 258.0,
+                            top: oy + 16.0,
+                            right: ox + 510.0,
+                            bottom: oy + 35.0,
+                        },
+                        &b_c_ink2,
+                    );
+                    let drag_r = D2D_RECT_F {
+                        left: ox + 516.0,
+                        top: oy + 11.0,
+                        right: ox + 618.0,
+                        bottom: oy + 37.0,
+                    };
+                    let has_files = !app.shelf.is_empty();
+                    let drag_hov = app.ui.hover == HoverTarget::ShelfDragAll;
+                    if has_files {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: drag_r,
+                                radiusX: UiRadius::CONTROL,
+                                radiusY: UiRadius::CONTROL,
+                            },
+                            if drag_hov { &b_accent } else { &b_accent_soft },
+                        );
+                    }
+                    let drag_lbl = if has_files {
+                        format!("全部拖出 ({})", app.shelf.len())
+                    } else {
+                        "全部拖出".to_string()
+                    };
+                    draw_text(
+                        &rt,
+                        &d2d.font_small_center,
+                        &drag_lbl,
+                        drag_r,
+                        if !has_files {
+                            &b_c_ink3
+                        } else if drag_hov {
+                            &b_white
+                        } else {
+                            &b_accent
+                        },
+                    );
+                    let clear_r = D2D_RECT_F {
+                        left: ox + 624.0,
+                        top: oy + 11.0,
+                        right: ox + 690.0,
+                        bottom: oy + 37.0,
+                    };
+                    if app.ui.hover == HoverTarget::ShelfClearAll {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: clear_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                            &b_hover,
+                        );
+                    }
+                    draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
                 } else {
-                    let tab_w = 58.0;
+                    let tab_w = 56.0;
                     for (idx, tab) in FilterTab::ALL.iter().enumerate() {
-                        let tx = ox + 286.0 + idx as f32 * tab_w;
+                        let tx = ox + 254.0 + idx as f32 * tab_w;
                         let ty = oy + 11.0;
                         let is_active = *tab == app.ui.active_filter;
                         let is_hovered = app.ui.hover == HoverTarget::FilterTab(idx);
@@ -3918,9 +4478,9 @@ fn render_and_present(app: &mut AppRuntime) {
                     if app.ui.hover == HoverTarget::SortBtn {
                         let s_rr = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
-                                left: ox + 640.0,
+                                left: ox + 596.0,
                                 top: oy + 11.0,
-                                right: ox + 724.0,
+                                right: ox + 690.0,
                                 bottom: oy + 37.0,
                             },
                             radiusX: UiRadius::CONTROL,
@@ -3934,9 +4494,9 @@ fn render_and_present(app: &mut AppRuntime) {
                         &d2d.font_small,
                         app.ui.sort_label(),
                         D2D_RECT_F {
-                            left: ox + 644.0,
+                            left: ox + 600.0,
                             top: oy + 16.0,
-                            right: ox + 720.0,
+                            right: ox + 686.0,
                             bottom: oy + 35.0,
                         },
                         &b_c_ink3,
@@ -3947,15 +4507,47 @@ fn render_and_present(app: &mut AppRuntime) {
 
             // Subtle vertical hairline separating search/filters from toolbar icons
             rt.DrawLine(
-                D2D_POINT_2F { x: ox + ew - 170.0, y: oy + 14.0 },
-                D2D_POINT_2F { x: ox + ew - 170.0, y: oy + 34.0 },
+                D2D_POINT_2F { x: ox + ew - 202.0, y: oy + 14.0 },
+                D2D_POINT_2F { x: ox + ew - 202.0, y: oy + 34.0 },
                 &b_hair,
                 1.0,
                 None,
             );
 
-            // 5 Header icon buttons (28x28 each at y=10): Bell | Pause | Batch | Settings | Collapse
+            // 6 Header icon buttons (28x28 each at y=10): Shelf | Bell | Pause | Batch | Settings | Collapse
             let hdr_y = oy + 10.0;
+            let shelf_active = app.ui.is_shelf_view();
+            if app.ui.hover == HoverTarget::HeaderShelf || shelf_active {
+                draw_icon_hover_pill(
+                    &rt,
+                    ox + ew - 198.0,
+                    hdr_y,
+                    28.0,
+                    if shelf_active { &b_accent_soft } else { &b_btn_hov },
+                );
+            }
+            draw_inbox(
+                &rt,
+                ox + ew - 192.0,
+                hdr_y + 6.0,
+                shelf_active,
+                if shelf_active { &b_accent } else { &b_c_ink2 },
+                stroke,
+            );
+            if !app.shelf.is_empty() {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: ox + ew - 176.0,
+                            y: hdr_y + 7.5,
+                        },
+                        radiusX: 3.3,
+                        radiusY: 3.3,
+                    },
+                    &b_accent,
+                );
+            }
+
             let notif_active = app.ui.is_notifications_view();
             if app.ui.hover == HoverTarget::HeaderNotifications || notif_active {
                 draw_icon_hover_pill(
@@ -4124,6 +4716,64 @@ fn render_and_present(app: &mut AppRuntime) {
                         );
                     }
                     draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
+                } else if app.ui.is_shelf_view() {
+                    let shelf_lbl = format!("临时文件中转站 · {} 项", app.shelf.len());
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        &shelf_lbl,
+                        D2D_RECT_F {
+                            left: ox + 14.0,
+                            top: filter_top + 11.0,
+                            right: ox + ew - 160.0,
+                            bottom: filter_top + 30.0,
+                        },
+                        &b_c_ink2,
+                    );
+                    let has_files = !app.shelf.is_empty();
+                    let drag_r = D2D_RECT_F {
+                        left: ox + ew - 154.0,
+                        top: filter_top + 6.0,
+                        right: ox + ew - 64.0,
+                        bottom: filter_top + 32.0,
+                    };
+                    let drag_hov = app.ui.hover == HoverTarget::ShelfDragAll;
+                    if has_files {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: drag_r,
+                                radiusX: UiRadius::CONTROL,
+                                radiusY: UiRadius::CONTROL,
+                            },
+                            if drag_hov { &b_accent } else { &b_accent_soft },
+                        );
+                    }
+                    draw_text(
+                        &rt,
+                        &d2d.font_small_center,
+                        "全部拖出",
+                        drag_r,
+                        if !has_files {
+                            &b_c_ink3
+                        } else if drag_hov {
+                            &b_white
+                        } else {
+                            &b_accent
+                        },
+                    );
+                    let clear_r = D2D_RECT_F {
+                        left: ox + ew - 58.0,
+                        top: filter_top + 6.0,
+                        right: ox + ew - 10.0,
+                        bottom: filter_top + 32.0,
+                    };
+                    if app.ui.hover == HoverTarget::ShelfClearAll {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: clear_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                            &b_hover,
+                        );
+                    }
+                    draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
                 } else {
                     let usable_w = ew - 84.0;
                     let tab_w = usable_w / FilterTab::ALL.len() as f32;
@@ -4188,12 +4838,302 @@ fn render_and_present(app: &mut AppRuntime) {
                 }
             }
 
-            // 4. Content: Notifications Center OR Clipboard (Empty / Horizontal 4-Card Shelf / Vertical Rows)
+            // 4. Content: Top File Drop Shelf OR Notifications Center OR Clipboard
             let list_top = oy + app.ui.list_top_y(paused, fs);
             let list_bot = oy + eh - IslandUiModel::FOOTER_HEIGHT;
             let visible = app.ui.visible_rows_with_state(paused, fs);
 
-            if app.ui.is_notifications_view() {
+            if app.ui.is_shelf_view() {
+                if app.ui.shelf_items.is_empty() {
+                    let mid_x = ox + ew * 0.5;
+                    let mid_y = (list_top + list_bot) * 0.5;
+                    draw_inbox(&rt, mid_x - 8.0, mid_y - 30.0, false, &b_accent, stroke);
+                    let empty_title = if !app.engine.config().shelf.enabled {
+                        "顶部文件中转站已关闭 · 可在「设置 → 桌面整理」中开启"
+                    } else if !app.ui.search_query.is_empty() {
+                        "未找到匹配文件 · 按 Esc 清空搜索"
+                    } else {
+                        "将任意文件或文件夹拖到屏幕顶部即可暂存"
+                    };
+                    draw_text(
+                        &rt,
+                        &d2d.font_medium,
+                        empty_title,
+                        D2D_RECT_F {
+                            left: ox + 24.0,
+                            top: mid_y - 4.0,
+                            right: ox + ew - 24.0,
+                            bottom: mid_y + 20.0,
+                        },
+                        &b_c_ink2,
+                    );
+                    draw_text(
+                        &rt,
+                        &d2d.font_small_center,
+                        "仅保存轻量路径引用 · 支持单项或批量拖出至微信 / 飞书 / 浏览器 / 文件夹",
+                        D2D_RECT_F {
+                            left: ox + 24.0,
+                            top: mid_y + 20.0,
+                            right: ox + ew - 24.0,
+                            bottom: mid_y + 42.0,
+                        },
+                        &b_c_ink3,
+                    );
+                } else if horiz {
+                    let card_top = list_top + 10.0;
+                    let card_bot = list_bot - 12.0;
+                    let cw = IslandUiModel::HORIZ_CARD_WIDTH;
+                    let stride = cw + IslandUiModel::HORIZ_CARD_GAP;
+
+                    for (col_idx, item) in app
+                        .ui
+                        .shelf_items
+                        .iter()
+                        .skip(app.ui.shelf_scroll_offset)
+                        .take(visible)
+                        .enumerate()
+                    {
+                        let s_idx = app.ui.shelf_scroll_offset + col_idx;
+                        let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + col_idx as f32 * stride;
+                        let is_sel = s_idx == app.ui.shelf_selected_index;
+                        let is_hov = matches!(
+                            app.ui.hover,
+                            HoverTarget::ShelfRow(i) | HoverTarget::ShelfRemove(i) if i == s_idx
+                        );
+                        let card_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx,
+                                top: card_top,
+                                right: cx + cw,
+                                bottom: card_bot,
+                            },
+                            radiusX: UiRadius::CARD,
+                            radiusY: UiRadius::CARD,
+                        };
+                        let fill_brush = if is_sel {
+                            &b_sel
+                        } else if is_hov {
+                            &b_hover
+                        } else {
+                            &b_card_bg
+                        };
+                        rt.FillRoundedRectangle(&card_rr, fill_brush);
+
+                        // Top row: folder/file icon + ext badge + size
+                        if item.is_dir {
+                            draw_folder(&rt, cx + 12.0, card_top + 12.0, &b_accent, stroke);
+                        } else {
+                            icons::draw_kubai_icon(
+                                &rt,
+                                crate::kubai_icons::KubaiIcon::FileText,
+                                cx + 12.0,
+                                card_top + 12.0,
+                                16.0,
+                                &b_accent,
+                                stroke,
+                                false,
+                            );
+                        }
+                        let meta_tag = if !item.exists {
+                            "已移动".to_string()
+                        } else if item.is_dir {
+                            "文件夹".to_string()
+                        } else {
+                            format_bytes(item.size_bytes as usize)
+                        };
+                        let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        draw_text(
+                            &rt,
+                            &d2d.font_small,
+                            &meta_tag,
+                            D2D_RECT_F {
+                                left: cx + 40.0,
+                                top: card_top + 12.0,
+                                right: cx + cw - 12.0,
+                                bottom: card_top + 29.0,
+                            },
+                            if item.exists { &b_c_ink3 } else { &b_danger },
+                        );
+                        let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+                        // Filename (wrapped up to 2 lines)
+                        draw_text(
+                            &rt,
+                            &d2d.font_card_wrap,
+                            &item.name,
+                            D2D_RECT_F {
+                                left: cx + 12.0,
+                                top: card_top + 38.0,
+                                right: cx + cw - 12.0,
+                                bottom: card_top + 82.0,
+                            },
+                            &b_c_ink1,
+                        );
+
+                        // Parent directory hint
+                        let parent_str = item
+                            .path
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        draw_text(
+                            &rt,
+                            &d2d.font_small,
+                            &parent_str,
+                            D2D_RECT_F {
+                                left: cx + 12.0,
+                                top: card_top + 88.0,
+                                right: cx + cw - 12.0,
+                                bottom: card_bot - 36.0,
+                            },
+                            &b_c_ink3,
+                        );
+
+                        // Bottom hint + remove button
+                        draw_text(
+                            &rt,
+                            &d2d.font_small,
+                            "拖拽直出 · 点击复制",
+                            D2D_RECT_F {
+                                left: cx + 12.0,
+                                top: card_bot - 26.0,
+                                right: cx + cw - 36.0,
+                                bottom: card_bot - 8.0,
+                            },
+                            &b_c_ink3,
+                        );
+                        if is_sel || is_hov {
+                            let ax = cx + cw - 30.0;
+                            let ay = card_bot - 30.0;
+                            let del_hov = app.ui.hover == HoverTarget::ShelfRemove(s_idx);
+                            if del_hov {
+                                draw_icon_hover_pill(&rt, ax, ay, 24.0, &b_btn_hov);
+                            }
+                            draw_trash(
+                                &rt,
+                                ax + 4.0,
+                                ay + 4.0,
+                                if del_hov { &b_danger } else { &b_c_ink2 },
+                                stroke,
+                            );
+                        }
+                        rt.DrawRoundedRectangle(
+                            &card_rr,
+                            if is_sel { &b_accent } else { &b_card_border },
+                            if is_sel { 1.35 } else { 0.8 },
+                            None,
+                        );
+                    }
+                } else {
+                    // Vertical Shelf List Rows
+                    for (row_idx, item) in app
+                        .ui
+                        .shelf_items
+                        .iter()
+                        .skip(app.ui.shelf_scroll_offset)
+                        .take(visible)
+                        .enumerate()
+                    {
+                        let s_idx = app.ui.shelf_scroll_offset + row_idx;
+                        let ry = list_top + row_idx as f32 * IslandUiModel::ROW_HEIGHT;
+                        let is_sel = s_idx == app.ui.shelf_selected_index;
+                        let is_hov = matches!(
+                            app.ui.hover,
+                            HoverTarget::ShelfRow(i) | HoverTarget::ShelfRemove(i) if i == s_idx
+                        );
+                        if is_sel || is_hov {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: ox + 8.0,
+                                    top: ry + 2.0,
+                                    right: ox + ew - 10.0,
+                                    bottom: ry + IslandUiModel::ROW_HEIGHT - 2.0,
+                                },
+                                radiusX: UiRadius::ITEM,
+                                radiusY: UiRadius::ITEM,
+                            };
+                            rt.FillRoundedRectangle(&rr, if is_sel { &b_sel } else { &b_hover });
+                        }
+
+                        if item.is_dir {
+                            draw_folder(&rt, ox + 20.0, ry + 23.0, &b_accent, stroke);
+                        } else {
+                            icons::draw_kubai_icon(
+                                &rt,
+                                crate::kubai_icons::KubaiIcon::FileText,
+                                ox + 20.0,
+                                ry + 23.0,
+                                16.0,
+                                &b_accent,
+                                stroke,
+                                false,
+                            );
+                        }
+
+                        let text_left = ox + 46.0;
+                        let text_right = if is_sel || is_hov {
+                            ox + ew - 46.0
+                        } else {
+                            ox + ew - 18.0
+                        };
+                        draw_text(
+                            &rt,
+                            &d2d.font_medium,
+                            &item.name,
+                            D2D_RECT_F {
+                                left: text_left,
+                                top: ry + 11.0,
+                                right: text_right,
+                                bottom: ry + 32.0,
+                            },
+                            if item.exists { &b_c_ink1 } else { &b_danger },
+                        );
+                        let sub = if !item.exists {
+                            "原文件已移动或删除".to_string()
+                        } else {
+                            let size_lbl = if item.is_dir {
+                                "文件夹".to_string()
+                            } else {
+                                format_bytes(item.size_bytes as usize)
+                            };
+                            let parent = item
+                                .path
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            format!("{size_lbl}  ·  {parent}")
+                        };
+                        draw_text(
+                            &rt,
+                            &d2d.font_small,
+                            &sub,
+                            D2D_RECT_F {
+                                left: text_left,
+                                top: ry + 34.0,
+                                right: text_right,
+                                bottom: ry + 53.0,
+                            },
+                            &b_c_ink3,
+                        );
+
+                        if is_sel || is_hov {
+                            let ax = ox + ew - 38.0;
+                            let ay = ry + 19.0;
+                            let del_hov = app.ui.hover == HoverTarget::ShelfRemove(s_idx);
+                            if del_hov {
+                                draw_icon_hover_pill(&rt, ax, ay, 24.0, &b_btn_hov);
+                            }
+                            draw_trash(
+                                &rt,
+                                ax + 4.0,
+                                ay + 4.0,
+                                if del_hov { &b_danger } else { &b_c_ink2 },
+                                stroke,
+                            );
+                        }
+                    }
+                }
+            } else if app.ui.is_notifications_view() {
                 if app.ui.notifications.is_empty() {
                     let mid_x = ox + ew * 0.5;
                     let mid_y = (list_top + list_bot) * 0.5;
@@ -5322,7 +6262,12 @@ fn render_and_present(app: &mut AppRuntime) {
                 1.0,
                 None,
             );
-            let (footer_hint, quota) = if app.ui.is_notifications_view() {
+            let (footer_hint, quota) = if app.ui.is_shelf_view() {
+                let hint = "拖拽单项或「全部拖出」至任意应用   Enter 打开   Shift+Enter 定位   Del 移除"
+                    .to_string();
+                let count = format!("{} / 64 文件", app.shelf.len());
+                (hint, count)
+            } else if app.ui.is_notifications_view() {
                 let hint = if app
                     .ui
                     .selected_notification()
@@ -5371,7 +6316,11 @@ fn render_and_present(app: &mut AppRuntime) {
                 );
                 (hint, count)
             };
-            let right_reserve = if app.ui.is_notifications_view() { 116.0 } else { 76.0 };
+            let right_reserve = if app.ui.is_notifications_view() || app.ui.is_shelf_view() {
+                116.0
+            } else {
+                76.0
+            };
             draw_text(
                 &rt,
                 &d2d.font_small,
@@ -5398,6 +6347,58 @@ fn render_and_present(app: &mut AppRuntime) {
                 &b_c_ink3,
             );
             let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+            // Live Drop-Target landing overlay when dragging files over the Island
+            if app.ui.drop_hover_active {
+                let drop_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 8.0,
+                        top: oy + IslandUiModel::HEADER_HEIGHT + 6.0,
+                        right: ox + ew - 8.0,
+                        bottom: oy + eh - IslandUiModel::FOOTER_HEIGHT - 6.0,
+                    },
+                    radiusX: UiRadius::CARD,
+                    radiusY: UiRadius::CARD,
+                };
+                rt.FillRoundedRectangle(&drop_rr, &b_accent_soft);
+                let dash_stroke = d2d
+                    .d2d_factory
+                    .CreateStrokeStyle(
+                        &D2D1_STROKE_STYLE_PROPERTIES {
+                            dashStyle: D2D1_DASH_STYLE_DASH,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .ok();
+                rt.DrawRoundedRectangle(&drop_rr, &b_accent, 2.0, dash_stroke.as_ref());
+
+                let pill_w = 226.0;
+                let pill_h = 34.0;
+                let pill_l = ox + (ew - pill_w) * 0.5;
+                let pill_t = (drop_rr.rect.top + drop_rr.rect.bottom - pill_h) * 0.5;
+                let pill_rect = D2D_RECT_F {
+                    left: pill_l,
+                    top: pill_t,
+                    right: pill_l + pill_w,
+                    bottom: pill_t + pill_h,
+                };
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: pill_rect,
+                        radiusX: UiRadius::pill(pill_h),
+                        radiusY: UiRadius::pill(pill_h),
+                    },
+                    &b_accent,
+                );
+                draw_text(
+                    &rt,
+                    &d2d.font_small_center,
+                    "松手放入顶部文件中转站",
+                    pill_rect,
+                    &b_white,
+                );
+            }
         }
 
         if clip_geom.is_some() {

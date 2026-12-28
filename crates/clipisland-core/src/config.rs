@@ -1,3 +1,4 @@
+use crate::desktop_zones::DesktopZonesConfig;
 use crate::model::Result;
 use crate::widgets::DesktopWidgetsConfig;
 use serde::{Deserialize, Serialize};
@@ -286,6 +287,25 @@ impl Default for NotificationConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ShelfConfig {
+    /// Enable dragging files to the top edge to park them in the temporary Drop Shelf.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Automatically remove items from the shelf right after dragging them out.
+    pub auto_clear_after_drag: bool,
+}
+
+impl Default for ShelfConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_clear_after_drag: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub autostart: bool,
     #[serde(default = "default_true")]
@@ -301,8 +321,14 @@ pub struct AppConfig {
     /// Windows notification center integration & Dynamic Island live banners.
     #[serde(default)]
     pub notifications: NotificationConfig,
+    /// Top temporary file staging tray (Drop Shelf).
+    #[serde(default)]
+    pub shelf: ShelfConfig,
     /// Desktop tabs (free-floating text / data cards) placed on the desktop.
     pub desktop_widgets: DesktopWidgetsConfig,
+    /// Smart categorized desktop organizer zones with roll-up folding.
+    #[serde(default)]
+    pub desktop_zones: DesktopZonesConfig,
 }
 
 impl Default for AppConfig {
@@ -319,7 +345,9 @@ impl Default for AppConfig {
             appearance: AppearanceConfig::default(),
             hotkey: HotkeyConfig::default(),
             notifications: NotificationConfig::default(),
+            shelf: ShelfConfig::default(),
             desktop_widgets: DesktopWidgetsConfig::default(),
+            desktop_zones: DesktopZonesConfig::default(),
         }
     }
 }
@@ -345,6 +373,7 @@ impl AppConfig {
             self.notifications.banner_duration_ms.clamp(2000, 10000);
         self.notifications.max_items = self.notifications.max_items.clamp(20, 200);
         self.desktop_widgets.normalize();
+        self.desktop_zones.normalize();
     }
 
     pub fn load_or_default(path: &Path) -> Self {

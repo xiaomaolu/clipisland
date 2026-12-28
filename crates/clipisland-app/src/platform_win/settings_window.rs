@@ -60,6 +60,8 @@ pub const WM_SETTINGS_ACTION_OPEN_RELEASES: u32 = WM_APP + 36;
 pub const WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY: u32 = WM_APP + 37;
 pub const WM_SETTINGS_HOTKEY_RECORDING: u32 = WM_APP + 38;
 pub const WM_SETTINGS_ACTION_TEST_NOTIFICATION: u32 = WM_APP + 39;
+pub const WM_SETTINGS_ACTION_RESET_ZONES: u32 = WM_APP + 41;
+pub const WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS: u32 = WM_APP + 42;
 
 /// Logical DIP client dimensions (automatically scaled by Per-Monitor V2 DPI and user-resizable).
 const CLIENT_W_DIP: i32 = 760;
@@ -73,6 +75,7 @@ enum SettingsTab {
     Trigger,
     Shortcuts,
     Appearance,
+    DesktopZones,
     DesktopWidgets,
     Notifications,
     Storage,
@@ -82,10 +85,11 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 9] = [
+    const ALL: [SettingsTab; 10] = [
         SettingsTab::Trigger,
         SettingsTab::Shortcuts,
         SettingsTab::Appearance,
+        SettingsTab::DesktopZones,
         SettingsTab::DesktopWidgets,
         SettingsTab::Notifications,
         SettingsTab::Storage,
@@ -99,6 +103,7 @@ impl SettingsTab {
             SettingsTab::Trigger => "顶部触发",
             SettingsTab::Shortcuts => "快捷键与粘贴",
             SettingsTab::Appearance => "外观与启动",
+            SettingsTab::DesktopZones => "桌面整理",
             SettingsTab::DesktopWidgets => "桌面页签",
             SettingsTab::Notifications => "消息通知",
             SettingsTab::Storage => "存储与限额",
@@ -113,6 +118,7 @@ impl SettingsTab {
             SettingsTab::Trigger => KubaiIcon::LayoutPanelTop,
             SettingsTab::Shortcuts => KubaiIcon::Keyboard,
             SettingsTab::Appearance => KubaiIcon::Palette,
+            SettingsTab::DesktopZones => KubaiIcon::Folder,
             SettingsTab::DesktopWidgets => KubaiIcon::ListChecks,
             SettingsTab::Notifications => KubaiIcon::Bell,
             SettingsTab::Storage => KubaiIcon::HardDrive,
@@ -593,6 +599,25 @@ pub fn open_desktop_widgets_settings(
         update_state,
         SettingsTab::DesktopWidgets,
         start_editor,
+    );
+}
+
+/// Opens settings on the "桌面整理" (Desktop Smart Organizer Zones & Top File Shelf) tab.
+pub fn open_desktop_zones_settings(
+    owner_hwnd: HWND,
+    config: AppConfig,
+    perf: PerfSnapshot,
+    hotkey_status: HotkeyRegistrationStatus,
+    update_state: UpdateState,
+) {
+    open_settings_internal(
+        owner_hwnd,
+        config,
+        perf,
+        hotkey_status,
+        update_state,
+        SettingsTab::DesktopZones,
+        None,
     );
 }
 
@@ -1157,7 +1182,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             let _ = InvalidateRect(hwnd, None, false);
                             return;
                         }
-                        let idx = ((y - 46.0) / 36.0).floor() as isize;
+                        let idx = ((y - 46.0) / 34.0).floor() as isize;
                         if idx >= 0 && (idx as usize) < SettingsTab::ALL.len() {
                             st.tab = SettingsTab::ALL[idx as usize];
                             let _ = InvalidateRect(hwnd, None, false);
@@ -1349,6 +1374,48 @@ unsafe extern "system" fn settings_wnd_proc(
                                 }
                             }
                         }
+                        SettingsTab::DesktopZones => match row {
+                            0 => {
+                                st.config.desktop_zones.enabled = !st.config.desktop_zones.enabled;
+                                changed = true;
+                            }
+                            1 => {
+                                st.config.desktop_zones.hide_native_icons =
+                                    !st.config.desktop_zones.hide_native_icons;
+                                changed = true;
+                            }
+                            2 => {
+                                st.config.desktop_zones.hover_peek_rolled_up =
+                                    !st.config.desktop_zones.hover_peek_rolled_up;
+                                changed = true;
+                            }
+                            3 => {
+                                st.config.shelf.enabled = !st.config.shelf.enabled;
+                                changed = true;
+                            }
+                            4 => {
+                                st.config.shelf.auto_clear_after_drag =
+                                    !st.config.shelf.auto_clear_after_drag;
+                                changed = true;
+                            }
+                            5 => {
+                                let _ = PostMessageW(
+                                    st.owner_hwnd,
+                                    WM_SETTINGS_ACTION_RESET_ZONES,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            6 => {
+                                let _ = PostMessageW(
+                                    st.owner_hwnd,
+                                    WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            _ => {}
+                        },
                         SettingsTab::Notifications => match row {
                             0 => {
                                 st.config.notifications.enabled = !st.config.notifications.enabled;
@@ -1699,7 +1766,7 @@ fn paint_settings(st: &SettingsState) {
         );
 
         for (i, tab) in SettingsTab::ALL.iter().enumerate() {
-            let ty = 46.0 + i as f32 * 36.0;
+            let ty = 46.0 + i as f32 * 34.0;
             let active = *tab == st.tab;
             if active {
                 let rr = D2D1_ROUNDED_RECT {
@@ -1707,7 +1774,7 @@ fn paint_settings(st: &SettingsState) {
                         left: 10.0,
                         top: ty,
                         right: SIDEBAR_W - 10.0,
-                        bottom: ty + 30.0,
+                        bottom: ty + 28.0,
                     },
                     radiusX: UiRadius::CONTROL,
                     radiusY: UiRadius::CONTROL,
@@ -1718,7 +1785,7 @@ fn paint_settings(st: &SettingsState) {
                 rt,
                 tab.icon(),
                 19.0,
-                ty + 7.5,
+                ty + 6.5,
                 15.0,
                 if active { &b_accent } else { &b_ink2 },
                 stroke,
@@ -1730,9 +1797,9 @@ fn paint_settings(st: &SettingsState) {
                 tab.label(),
                 D2D_RECT_F {
                     left: 41.0,
-                    top: ty + 6.0,
+                    top: ty + 5.0,
                     right: SIDEBAR_W - 18.0,
-                    bottom: ty + 28.0,
+                    bottom: ty + 26.0,
                 },
                 if active { &b_ink1 } else { &b_ink2 },
             );
@@ -1741,7 +1808,7 @@ fn paint_settings(st: &SettingsState) {
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F {
                             x: SIDEBAR_W - 22.0,
-                            y: ty + 15.0,
+                            y: ty + 14.0,
                         },
                         radiusX: 3.5,
                         radiusY: 3.5,
@@ -2374,6 +2441,116 @@ fn paint_settings(st: &SettingsState) {
                         );
                     }
                 }
+            }
+            SettingsTab::DesktopZones => {
+                draw_switch_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    62.0,
+                    "启用桌面智能分区",
+                    "自动按「常用应用 / 文档资料 / 图片素材 / 文件夹与其它」归拢桌面，不移动原文件",
+                    st.config.desktop_zones.enabled,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                draw_switch_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    118.0,
+                    "隐藏系统原生桌面图标",
+                    "仅展示干净分区；关闭此项或退出布吉岛时自动恢复系统桌面图标",
+                    st.config.desktop_zones.hide_native_icons,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                draw_switch_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    174.0,
+                    "卷帘折叠悬停预览",
+                    "双击分区标题或点击箭头卷帘收起，鼠标悬停标题栏临时展开",
+                    st.config.desktop_zones.hover_peek_rolled_up,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                draw_switch_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    230.0,
+                    "启用顶部文件中转站",
+                    "拖拽任意临时文件到屏幕顶部即可暂存，支持单项或「全部拖出」",
+                    st.config.shelf.enabled,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                draw_switch_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    286.0,
+                    "拖出中转站后自动清空",
+                    "文件成功拖放到目标应用后，自动从顶部中转站移除对应条目",
+                    st.config.shelf.auto_clear_after_drag,
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                );
+                draw_value_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    342.0,
+                    "重置默认 4 分区布局",
+                    "将常用应用、文档资料、图片素材、文件夹与其它恢复默认位置并展开",
+                    "立即重置",
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_accent,
+                );
+                draw_value_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    398.0,
+                    "紧急恢复系统原生桌面图标",
+                    "如系统桌面图标被隐藏，点击立即强制恢复显示",
+                    "立即恢复",
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_accent,
+                );
             }
             SettingsTab::Notifications => {
                 draw_switch_row(

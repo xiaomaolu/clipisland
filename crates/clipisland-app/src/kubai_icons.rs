@@ -93,11 +93,15 @@ pub enum KubaiIcon {
     CloudDownload,
     /// Kubai Icons `bell`
     Bell,
+    /// Kubai Icons `inbox` (Top File Drop Shelf)
+    Inbox,
+    /// Kubai Icons `folder` (Desktop Smart Zones)
+    Folder,
 }
 
 impl KubaiIcon {
     #[allow(dead_code)]
-    pub const ALL: [KubaiIcon; 31] = [
+    pub const ALL: [KubaiIcon; 33] = [
         KubaiIcon::Clipboard,
         KubaiIcon::Search,
         KubaiIcon::Close,
@@ -129,6 +133,8 @@ impl KubaiIcon {
         KubaiIcon::Activity,
         KubaiIcon::CloudDownload,
         KubaiIcon::Bell,
+        KubaiIcon::Inbox,
+        KubaiIcon::Folder,
     ];
 
     #[allow(dead_code)]
@@ -165,6 +171,8 @@ impl KubaiIcon {
             KubaiIcon::Activity => "activity",
             KubaiIcon::CloudDownload => "cloud-download",
             KubaiIcon::Bell => "bell",
+            KubaiIcon::Inbox => "inbox",
+            KubaiIcon::Folder => "folder",
         }
     }
 
@@ -313,6 +321,13 @@ impl KubaiIcon {
             KubaiIcon::Bell => &[
                 IconLayer { role: LayerRole::Shell, key: "body", path: "M6 8A6 6 0 0 1 18 8C18 15 21 17 21 17L3 17C3 17 6 15 6 8Z" },
                 IconLayer { role: LayerRole::Line, key: "clapper", path: "M10.3 21A1.94 1.94 0 0 0 13.7 21" },
+            ],
+            KubaiIcon::Inbox => &[
+                IconLayer { role: LayerRole::Shell, key: "tray", path: "M3 13L5.2 5.4C5.5 4.4 6.4 3.7 7.5 3.7L16.5 3.7C17.6 3.7 18.5 4.4 18.8 5.4L21 13L21 17.5C21 19.2 19.6 20.5 18 20.5L6 20.5C4.4 20.5 3 19.2 3 17.5Z" },
+                IconLayer { role: LayerRole::Line, key: "divider", path: "M3 13L8.2 13L9.6 15.6C9.9 16.2 10.5 16.5 11.2 16.5L12.8 16.5C13.5 16.5 14.1 16.2 14.4 15.6L15.8 13L21 13" },
+            ],
+            KubaiIcon::Folder => &[
+                IconLayer { role: LayerRole::Shell, key: "body", path: "M3 7C3 5.3 4.3 4 6 4L9.2 4C9.9 4 10.6 4.4 11 5L12 6.5C12.4 7.1 13.1 7.5 13.8 7.5L18 7.5C19.7 7.5 21 8.8 21 10.5L21 17C21 18.7 19.7 20 18 20L6 20C4.3 20 3 18.7 3 17Z" },
             ],
         }
     }

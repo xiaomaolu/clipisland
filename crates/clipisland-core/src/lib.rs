@@ -1,4 +1,5 @@
 pub mod config;
+pub mod desktop_zones;
 pub mod diagnostics;
 pub mod model;
 pub mod normalizer;
@@ -6,6 +7,7 @@ pub mod notifications;
 pub mod preview;
 pub mod privacy;
 pub mod search;
+pub mod shelf;
 pub mod smart;
 pub mod storage;
 pub mod trigger;

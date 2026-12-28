@@ -26,6 +26,8 @@ pub const MENU_ID_QUIT: usize = 1008;
 pub const MENU_ID_CHECK_UPDATE: usize = 1009;
 pub const MENU_ID_DESKTOP_WIDGETS: usize = 1010;
 pub const MENU_ID_TRIGGER_OVERLAY: usize = 1011;
+pub const MENU_ID_DESKTOP_ZONES: usize = 1012;
+pub const MENU_ID_RESTORE_DESKTOP_ICONS: usize = 1013;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -65,6 +67,8 @@ impl TrayIcon {
             );
             append_item(menu, MENU_ID_TRIGGER_OVERLAY, "调整顶部触发区...");
             append_item(menu, MENU_ID_SETTINGS, "设置与性能诊断...");
+            append_item(menu, MENU_ID_DESKTOP_ZONES, "桌面整理与中转站...");
+            append_item(menu, MENU_ID_RESTORE_DESKTOP_ICONS, "恢复系统原生桌面图标");
             append_item(menu, MENU_ID_DESKTOP_WIDGETS, "桌面页签设置...");
             append_item(menu, MENU_ID_CHECK_UPDATE, &format!("检查更新 (v{CURRENT_VERSION})..."));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());

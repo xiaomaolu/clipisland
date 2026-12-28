@@ -3,6 +3,7 @@
 use clipisland_core::config::LayoutMode;
 use clipisland_core::model::{ClipboardItem, ItemType, ListQuery, SortOrder};
 use clipisland_core::notifications::SystemNotification;
+use clipisland_core::shelf::ShelfItem;
 use clipisland_core::trigger::IslandVisibility;
 use std::collections::HashSet;
 
@@ -38,6 +39,7 @@ pub enum IslandView {
     #[default]
     Clipboard,
     Notifications,
+    Shelf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -91,6 +93,7 @@ pub enum RowAction {
 pub enum HoverTarget {
     #[default]
     None,
+    HeaderShelf,
     HeaderNotifications,
     HeaderPause,
     HeaderBatch,
@@ -105,6 +108,10 @@ pub enum HoverTarget {
     NotifRow(usize),
     NotifDismiss(usize),
     NotifCopyOtp(usize),
+    ShelfDragAll,
+    ShelfClearAll,
+    ShelfRow(usize),
+    ShelfRemove(usize),
     Row(usize),
     RowAction(usize, RowAction),
     PreviewPin,
@@ -455,6 +462,10 @@ pub struct IslandUiModel {
     pub notif_selected_index: usize,
     pub notif_scroll_offset: usize,
     pub active_banner: Option<SystemNotification>,
+    pub shelf_items: Vec<ShelfItem>,
+    pub shelf_selected_index: usize,
+    pub shelf_scroll_offset: usize,
+    pub drop_hover_active: bool,
     pub preview_open: bool,
     pub preview_left: bool,
     pub preview_pinned: bool,
@@ -496,6 +507,10 @@ impl Default for IslandUiModel {
             notif_selected_index: 0,
             notif_scroll_offset: 0,
             active_banner: None,
+            shelf_items: Vec::new(),
+            shelf_selected_index: 0,
+            shelf_scroll_offset: 0,
+            drop_hover_active: false,
             preview_open: false,
             preview_left: false,
             preview_pinned: false,
@@ -563,6 +578,11 @@ impl IslandUiModel {
     #[inline]
     pub fn is_notifications_view(&self) -> bool {
         self.active_view == IslandView::Notifications
+    }
+
+    #[inline]
+    pub fn is_shelf_view(&self) -> bool {
+        self.active_view == IslandView::Shelf
     }
 
     #[inline]
@@ -659,14 +679,18 @@ impl IslandUiModel {
         if self.is_horizontal() {
             return None;
         }
-        let (len, sel, off) = if self.is_notifications_view() {
-            (
+        let (len, sel, off) = match self.active_view {
+            IslandView::Notifications => (
                 self.notifications.len(),
                 self.notif_selected_index,
                 self.notif_scroll_offset,
-            )
-        } else {
-            (self.items.len(), self.selected_index, self.scroll_offset)
+            ),
+            IslandView::Shelf => (
+                self.shelf_items.len(),
+                self.shelf_selected_index,
+                self.shelf_scroll_offset,
+            ),
+            IslandView::Clipboard => (self.items.len(), self.selected_index, self.scroll_offset),
         };
         if len == 0 || sel < off {
             return None;
@@ -954,6 +978,52 @@ impl IslandUiModel {
             }
         }
     }
+
+    pub fn selected_shelf_item(&self) -> Option<&ShelfItem> {
+        self.shelf_items.get(self.shelf_selected_index)
+    }
+
+    pub fn move_shelf_selection(&mut self, delta: isize) {
+        if self.shelf_items.is_empty() {
+            self.shelf_selected_index = 0;
+            self.shelf_scroll_offset = 0;
+            return;
+        }
+        let len = self.shelf_items.len() as isize;
+        self.shelf_selected_index =
+            ((self.shelf_selected_index as isize + delta).rem_euclid(len)) as usize;
+        let vis = self.visible_rows().max(1);
+        let pad = if vis > 2 && !self.is_horizontal() { 1 } else { 0 };
+        if self.shelf_selected_index < self.shelf_scroll_offset + pad {
+            self.shelf_scroll_offset = self.shelf_selected_index.saturating_sub(pad);
+        } else if self.shelf_selected_index + pad >= self.shelf_scroll_offset + vis {
+            let max_off = self.shelf_items.len().saturating_sub(vis);
+            self.shelf_scroll_offset = (self.shelf_selected_index + pad + 1)
+                .saturating_sub(vis)
+                .min(max_off);
+        }
+    }
+
+    pub fn scroll_shelf_by(&mut self, rows_delta: isize) {
+        let vis = self.visible_rows().max(1);
+        let max_off = self.shelf_items.len().saturating_sub(vis);
+        self.shelf_scroll_offset =
+            (self.shelf_scroll_offset as isize + rows_delta).clamp(0, max_off as isize) as usize;
+    }
+
+    pub fn clamp_shelf_selection(&mut self) {
+        if self.shelf_items.is_empty() {
+            self.shelf_selected_index = 0;
+            self.shelf_scroll_offset = 0;
+        } else {
+            self.shelf_scroll_offset = self
+                .shelf_scroll_offset
+                .min(self.shelf_items.len().saturating_sub(self.visible_rows()));
+            if self.shelf_selected_index >= self.shelf_items.len() {
+                self.shelf_selected_index = self.shelf_items.len() - 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1213,5 +1283,30 @@ mod tests {
         assert!(UiRadius::CONTROL > UiRadius::CONTROL_INNER);
         assert_eq!(UiRadius::PANEL_INNER_HL, UiRadius::PANEL - 1.0);
         assert_eq!(UiRadius::pill(32.0), 16.0);
+    }
+
+    #[test]
+    fn shelf_view_navigation_and_clamping() {
+        let mut ui = IslandUiModel::default();
+        ui.active_view = IslandView::Shelf;
+        assert!(ui.is_shelf_view());
+        ui.shelf_items = (0..10)
+            .map(|i| ShelfItem {
+                path: std::path::PathBuf::from(format!("C:\\temp\\file_{i}.txt")),
+                name: format!("file_{i}.txt"),
+                ext_lower: "txt".to_string(),
+                size_bytes: 1024 * (i as u64 + 1),
+                is_dir: false,
+                exists: true,
+                added_at_ms: i as i64 * 1000,
+            })
+            .collect();
+        ui.clamp_shelf_selection();
+        ui.move_shelf_selection(7);
+        assert_eq!(ui.shelf_selected_index, 7);
+        assert!(ui.shelf_scroll_offset > 0);
+        assert_eq!(ui.selected_shelf_item().unwrap().name, "file_7.txt");
+        ui.move_shelf_selection(-8);
+        assert_eq!(ui.shelf_selected_index, 9);
     }
 }
