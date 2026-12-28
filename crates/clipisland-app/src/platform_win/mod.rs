@@ -1,6 +1,8 @@
 pub mod autostart;
 pub mod bitmap_cache;
 pub mod clipboard;
+pub mod desktop_widget_editor;
+pub mod desktop_widgets;
 pub mod dpapi;
 pub mod drag_drop;
 pub mod dwm;

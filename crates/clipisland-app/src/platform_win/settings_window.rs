@@ -1,11 +1,18 @@
 use crate::kubai_icons::KubaiIcon;
 use crate::platform_win::dwm::{apply_window_material, is_system_dark_mode};
+use crate::platform_win::desktop_widget_editor::{
+    open_editor as open_widget_editor, take_result as take_widget_editor_result,
+    WM_WIDGET_EDITOR_DONE,
+};
 use crate::platform_win::hotkey::HotkeyRegistrationStatus;
 use crate::platform_win::icons;
 use crate::ui_model::{format_bytes, ThemePalette};
 use clipisland_core::config::{AppConfig, LayoutMode, ThemeMode, TriggerConfig};
 use clipisland_core::model::PerfSnapshot;
 use clipisland_core::updater::{UpdateState, CURRENT_VERSION};
+use clipisland_core::widgets::{
+    default_new_widget_position, DesktopWidgetConfig, WidgetLayer, MAX_DESKTOP_WIDGETS,
+};
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -56,6 +63,7 @@ enum SettingsTab {
     Trigger,
     Shortcuts,
     Appearance,
+    DesktopWidgets,
     Storage,
     Privacy,
     Perf,
@@ -63,10 +71,11 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 7] = [
+    const ALL: [SettingsTab; 8] = [
         SettingsTab::Trigger,
         SettingsTab::Shortcuts,
         SettingsTab::Appearance,
+        SettingsTab::DesktopWidgets,
         SettingsTab::Storage,
         SettingsTab::Privacy,
         SettingsTab::Perf,
@@ -78,6 +87,7 @@ impl SettingsTab {
             SettingsTab::Trigger => "顶部触发",
             SettingsTab::Shortcuts => "快捷键与粘贴",
             SettingsTab::Appearance => "外观与启动",
+            SettingsTab::DesktopWidgets => "桌面页签",
             SettingsTab::Storage => "存储与限额",
             SettingsTab::Privacy => "隐私与安全",
             SettingsTab::Perf => "性能诊断",
@@ -90,6 +100,7 @@ impl SettingsTab {
             SettingsTab::Trigger => KubaiIcon::LayoutPanelTop,
             SettingsTab::Shortcuts => KubaiIcon::Keyboard,
             SettingsTab::Appearance => KubaiIcon::Palette,
+            SettingsTab::DesktopWidgets => KubaiIcon::ListChecks,
             SettingsTab::Storage => KubaiIcon::HardDrive,
             SettingsTab::Privacy => KubaiIcon::ShieldCheck,
             SettingsTab::Perf => KubaiIcon::Activity,
@@ -99,6 +110,12 @@ impl SettingsTab {
 }
 
 const CHOICES_WIDTH: f32 = 312.0;
+/// Desktop-widget list layout inside the settings page (logical DIPs).
+const WIDGET_LIST_Y: f32 = 204.0;
+const WIDGET_ROW_H: f32 = 46.0;
+const WIDGET_ROWS_PER_PAGE: usize = 5;
+const WIDGET_BTN_W: f32 = 58.0;
+const WIDGET_BTN_GAP: f32 = 8.0;
 
 const OPEN_HOTKEY_CHOICES: [(&str, &str); 4] = [
     ("Alt+V", "Alt+V"),
@@ -221,6 +238,7 @@ struct SettingsState {
     hwnd: HWND,
     owner_hwnd: HWND,
     tab: SettingsTab,
+    widget_page: usize,
     config: AppConfig,
     save_failed: bool,
     hotkey_status: HotkeyRegistrationStatus,
@@ -269,23 +287,66 @@ pub fn open_settings_window(
     update_state: UpdateState,
     open_about: bool,
 ) {
+    open_settings_internal(
+        owner_hwnd,
+        config,
+        perf,
+        hotkey_status,
+        update_state,
+        if open_about { SettingsTab::About } else { SettingsTab::Trigger },
+        None,
+    );
+}
+
+/// Opens settings on the "桌面页签" tab, optionally launching the editor for one widget.
+pub fn open_desktop_widgets_settings(
+    owner_hwnd: HWND,
+    config: AppConfig,
+    perf: PerfSnapshot,
+    hotkey_status: HotkeyRegistrationStatus,
+    update_state: UpdateState,
+    start_editor: Option<Option<usize>>,
+) {
+    open_settings_internal(
+        owner_hwnd,
+        config,
+        perf,
+        hotkey_status,
+        update_state,
+        SettingsTab::DesktopWidgets,
+        start_editor,
+    );
+}
+
+fn open_settings_internal(
+    owner_hwnd: HWND,
+    config: AppConfig,
+    perf: PerfSnapshot,
+    hotkey_status: HotkeyRegistrationStatus,
+    update_state: UpdateState,
+    initial_tab: SettingsTab,
+    start_editor: Option<Option<usize>>,
+) {
     let existing = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
     if let Some(hwnd) = existing {
         SETTINGS_WIN.with(|slot| {
             if let Some(ref mut st) = *slot.borrow_mut() {
+                st.tab = initial_tab;
                 st.config = config;
                 st.perf = perf;
                 st.hotkey_status = hotkey_status;
                 st.update_state = update_state;
-                if open_about {
-                    st.tab = SettingsTab::About;
-                }
             }
         });
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
+        }
+        match start_editor {
+            Some(None) => open_new_widget_editor_for(hwnd),
+            Some(Some(idx)) => open_widget_editor_for(hwnd, idx),
+            None => {}
         }
         return;
     }
@@ -314,7 +375,7 @@ pub fn open_settings_window(
         let Ok(hwnd) = CreateWindowExW(
             ex_style,
             class_name,
-            w!("ClipIsland 设置与性能诊断"),
+            w!("布吉岛 设置与性能诊断"),
             style,
             100,
             100,
@@ -375,11 +436,8 @@ pub fn open_settings_window(
             *slot.borrow_mut() = Some(SettingsState {
                 hwnd,
                 owner_hwnd,
-                tab: if open_about {
-                    SettingsTab::About
-                } else {
-                    SettingsTab::Trigger
-                },
+                tab: initial_tab,
+                widget_page: 0,
                 config,
                 save_failed: false,
                 hotkey_status,
@@ -392,6 +450,54 @@ pub fn open_settings_window(
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
+        match start_editor {
+            Some(None) => open_new_widget_editor_for(hwnd),
+            Some(Some(idx)) => open_widget_editor_for(hwnd, idx),
+            None => {}
+        }
+    }
+}
+
+/// Refreshes the settings window's copy of the config after an external change (e.g. a widget
+/// dragged/resized directly on the desktop) so later clicks never push stale values.
+pub fn refresh_settings_config(config: &AppConfig) {
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            st.config = config.clone();
+            st.save_failed = false;
+            unsafe {
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
+}
+
+/// Opens the native widget editor owned by the settings window.
+pub fn open_widget_editor_for(settings_hwnd: HWND, index: usize) {
+    let target = SETTINGS_WIN.with(|slot| {
+        slot.borrow().as_ref().and_then(|st| {
+            st.config
+                .desktop_widgets
+                .widgets
+                .get(index)
+                .map(|w| (index, w.clone()))
+        })
+    });
+    if let Some((idx, cfg)) = target {
+        open_widget_editor(settings_hwnd, Some(idx), cfg);
+    }
+}
+
+/// Opens the editor for a brand-new text widget owned by the settings window.
+pub fn open_new_widget_editor_for(settings_hwnd: HWND) {
+    let count = SETTINGS_WIN.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|st| st.config.desktop_widgets.widgets.len())
+            .unwrap_or(0)
+    });
+    if count < MAX_DESKTOP_WIDGETS {
+        open_widget_editor(settings_hwnd, None, DesktopWidgetConfig::default());
     }
 }
 
@@ -597,6 +703,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let mut pending_editor: Option<Option<(usize, DesktopWidgetConfig)>> = None;
 
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
@@ -709,6 +816,47 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             _ => {}
                         },
+                        SettingsTab::DesktopWidgets => {
+                            if (62.0..118.0).contains(&y) {
+                                st.config.desktop_widgets.enabled =
+                                    !st.config.desktop_widgets.enabled;
+                                changed = true;
+                            } else if (118.0..174.0).contains(&y) {
+                                pending_editor = Some(None);
+                            } else if y >= WIDGET_LIST_Y
+                                && y < WIDGET_LIST_Y + WIDGET_ROW_H * WIDGET_ROWS_PER_PAGE as f32
+                            {
+                                let row = ((y - WIDGET_LIST_Y) / WIDGET_ROW_H).floor() as usize;
+                                let widgets_len = st.config.desktop_widgets.widgets.len();
+                                let pages = widgets_len.div_ceil(WIDGET_ROWS_PER_PAGE).max(1);
+                                let page = st.widget_page.min(pages - 1);
+                                let idx = page * WIDGET_ROWS_PER_PAGE + row;
+                                if idx < widgets_len {
+                                    let del_left = cr - WIDGET_BTN_W;
+                                    let edit_left = del_left - WIDGET_BTN_GAP - WIDGET_BTN_W;
+                                    if x >= del_left && x <= cr {
+                                        st.config.desktop_widgets.widgets.remove(idx);
+                                        let new_len = st.config.desktop_widgets.widgets.len();
+                                        let new_pages =
+                                            new_len.div_ceil(WIDGET_ROWS_PER_PAGE).max(1);
+                                        st.widget_page = st.widget_page.min(new_pages - 1);
+                                        changed = true;
+                                    } else if x >= SIDEBAR_W + 24.0 && x < edit_left + WIDGET_BTN_W {
+                                        pending_editor = Some(Some((
+                                            idx,
+                                            st.config.desktop_widgets.widgets[idx].clone(),
+                                        )));
+                                    }
+                                }
+                            } else if (436.0..458.0).contains(&y) {
+                                let len = st.config.desktop_widgets.widgets.len();
+                                let pages = len.div_ceil(WIDGET_ROWS_PER_PAGE).max(1);
+                                if pages > 1 && x >= cr - 210.0 && x <= cr {
+                                    st.widget_page = (st.widget_page + 1) % pages;
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                        }
                         SettingsTab::Storage => match row {
                             0 => {
                                 st.config.history.total_limit = match st.config.history.total_limit {
@@ -832,6 +980,54 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
             });
+            if let Some(target) = pending_editor {
+                match target {
+                    Some((idx, cfg)) => open_widget_editor(hwnd, Some(idx), cfg),
+                    None => {
+                        let count = SETTINGS_WIN.with(|slot| {
+                            slot.borrow()
+                                .as_ref()
+                                .map(|st| st.config.desktop_widgets.widgets.len())
+                                .unwrap_or(0)
+                        });
+                        if count < MAX_DESKTOP_WIDGETS {
+                            open_widget_editor(hwnd, None, DesktopWidgetConfig::default());
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_WIDGET_EDITOR_DONE => {
+            if let Some((index, mut cfg)) = take_widget_editor_result() {
+                SETTINGS_WIN.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        let n = st.config.desktop_widgets.widgets.len();
+                        match index {
+                            Some(i) if i < n => {
+                                st.config.desktop_widgets.widgets[i] = cfg;
+                            }
+                            _ => {
+                                if n < MAX_DESKTOP_WIDGETS {
+                                    let (dx, dy) = default_new_widget_position(n);
+                                    cfg.x = dx;
+                                    cfg.y = dy;
+                                    st.config.desktop_widgets.widgets.push(cfg);
+                                    st.config.desktop_widgets.enabled = true;
+                                    let pages = st.config.desktop_widgets.widgets.len()
+                                        .div_ceil(WIDGET_ROWS_PER_PAGE)
+                                        .max(1);
+                                    st.widget_page = pages - 1;
+                                }
+                            }
+                        }
+                        push_config_update(st);
+                        unsafe {
+                            let _ = InvalidateRect(st.hwnd, None, false);
+                        }
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_PAINT => {
@@ -940,7 +1136,7 @@ fn paint_settings(st: &SettingsState) {
         draw_str(
             rt,
             &d2d.font_small,
-            "ClipIsland 设置",
+            "布吉岛 设置",
             D2D_RECT_F { left: 38.0, top: 18.0, right: SIDEBAR_W - 10.0, bottom: 38.0 },
             &b_ink3,
         );
@@ -1176,6 +1372,120 @@ fn paint_settings(st: &SettingsState) {
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
             }
+            SettingsTab::DesktopWidgets => {
+                let widgets = &st.config.desktop_widgets.widgets;
+                draw_switch_row(
+                    rt, d2d, cx, cr, 62.0,
+                    "启用桌面页签",
+                    "在桌面显示自定义文本卡片；每张可独立配置位置、颜色、透明度与层级",
+                    st.config.desktop_widgets.enabled,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+                draw_value_row(
+                    rt, d2d, cx, cr, 118.0,
+                    "新增自定义文本页签",
+                    "创建一张新的文本卡片并打开编辑窗口",
+                    "＋ 添加",
+                    &b_ink1, &b_ink3, &b_hair, &b_accent,
+                );
+                draw_str(
+                    rt,
+                    &d2d.font_small,
+                    &format!("已添加的页签（{} / {}）", widgets.len(), MAX_DESKTOP_WIDGETS),
+                    D2D_RECT_F { left: cx, top: 180.0, right: cr, bottom: 200.0 },
+                    &b_ink3,
+                );
+                if widgets.is_empty() {
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        "还没有页签。点击上方「＋ 添加」创建第一张自定义文本卡片。",
+                        D2D_RECT_F { left: cx, top: 220.0, right: cr, bottom: 244.0 },
+                        &b_ink3,
+                    );
+                } else {
+                    let pages = widgets.len().div_ceil(WIDGET_ROWS_PER_PAGE).max(1);
+                    let page = st.widget_page.min(pages - 1);
+                    let b_row = mk_brush(
+                        rt,
+                        if resolve_dark(&st.config) {
+                            [1.0, 1.0, 1.0, 0.055]
+                        } else {
+                            [0.0, 0.0, 0.0, 0.045]
+                        },
+                    );
+                    let b_danger = mk_brush(rt, pal.status_danger);
+                    for i in 0..WIDGET_ROWS_PER_PAGE {
+                        let idx = page * WIDGET_ROWS_PER_PAGE + i;
+                        let Some(w) = widgets.get(idx) else {
+                            break;
+                        };
+                        let y = WIDGET_LIST_Y + i as f32 * WIDGET_ROW_H;
+                        let row_rect = D2D_RECT_F { left: cx, top: y, right: cr, bottom: y + 42.0 };
+                        if let Some(ref b) = b_row {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: row_rect, radiusX: 8.0, radiusY: 8.0 },
+                                b,
+                            );
+                        }
+                        let del_left = cr - WIDGET_BTN_W;
+                        let edit_left = del_left - WIDGET_BTN_GAP - WIDGET_BTN_W;
+                        let title_text = if w.title.trim().is_empty() {
+                            "（无标题）".to_string()
+                        } else {
+                            w.title.trim().to_string()
+                        };
+                        draw_str(
+                            rt,
+                            &d2d.font_bold,
+                            &format!("#{}  {}", idx + 1, title_text),
+                            D2D_RECT_F { left: cx + 12.0, top: y + 5.0, right: edit_left - 8.0, bottom: y + 25.0 },
+                            &b_ink1,
+                        );
+                        let flat_body: String = w
+                            .body
+                            .chars()
+                            .map(|ch| if ch == '\n' || ch == '\r' || ch == '\t' { ' ' } else { ch })
+                            .collect::<String>()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let preview: String = flat_body.chars().take(20).collect();
+                        let suffix = if flat_body.chars().count() > 20 { "…" } else { "" };
+                        let meta = format!(
+                            "{}{} · {}×{} · {} · {}",
+                            preview,
+                            suffix,
+                            w.width,
+                            w.height,
+                            if w.layer == WidgetLayer::TopMost { "置顶" } else { "桌面层" },
+                            if w.click_through { "穿透" } else { "可交互" }
+                        );
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            &meta,
+                            D2D_RECT_F { left: cx + 12.0, top: y + 24.0, right: edit_left - 8.0, bottom: y + 40.0 },
+                            &b_ink3,
+                        );
+                        let edit_rect = D2D_RECT_F { left: edit_left, top: y + 8.0, right: edit_left + WIDGET_BTN_W, bottom: y + 34.0 };
+                        let del_rect = D2D_RECT_F { left: del_left, top: y + 8.0, right: cr, bottom: y + 34.0 };
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: edit_rect, radiusX: 6.0, radiusY: 6.0 }, &b_sel);
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: del_rect, radiusX: 6.0, radiusY: 6.0 }, &b_sel);
+                        draw_str(rt, &d2d.font_seg_center, "编辑", edit_rect, &b_ink1);
+                        draw_str(rt, &d2d.font_seg_center, "删除", del_rect, b_danger.as_ref().unwrap_or(&b_ink2));
+                    }
+                    if pages > 1 {
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            &format!("第 {}/{} 页 · 点击翻页", page + 1, pages),
+                            D2D_RECT_F { left: cr - 210.0, top: 438.0, right: cr, bottom: 458.0 },
+                            &b_ink3,
+                        );
+                    }
+                }
+            }
             SettingsTab::Storage => {
                 let lim = format!("{} 条", st.config.history.total_limit);
                 draw_value_row(
@@ -1295,7 +1605,7 @@ fn paint_settings(st: &SettingsState) {
                 rt.FillRoundedRectangle(&card_rr, &b_sel);
                 rt.DrawRoundedRectangle(&card_rr, &b_hair, 1.0, None);
 
-                let ver_title = format!("ClipIsland v{CURRENT_VERSION}");
+        let ver_title = format!("布吉岛 v{CURRENT_VERSION}");
                 draw_str(
                     rt,
                     &d2d.font_title,

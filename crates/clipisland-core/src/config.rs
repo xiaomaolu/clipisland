@@ -1,4 +1,5 @@
 use crate::model::Result;
+use crate::widgets::DesktopWidgetsConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -239,6 +240,8 @@ pub struct AppConfig {
     pub performance: PerformanceConfig,
     pub appearance: AppearanceConfig,
     pub hotkey: HotkeyConfig,
+    /// Desktop tabs (free-floating text / data cards) placed on the desktop.
+    pub desktop_widgets: DesktopWidgetsConfig,
 }
 
 impl Default for AppConfig {
@@ -254,6 +257,7 @@ impl Default for AppConfig {
             performance: PerformanceConfig::default(),
             appearance: AppearanceConfig::default(),
             hotkey: HotkeyConfig::default(),
+            desktop_widgets: DesktopWidgetsConfig::default(),
         }
     }
 }
@@ -274,6 +278,7 @@ impl AppConfig {
         self.trigger.auto_hide_ms = self.trigger.auto_hide_ms.clamp(100, 1500);
 
         self.appearance.expanded_height_px = self.appearance.expanded_height_px.clamp(380, 760);
+        self.desktop_widgets.normalize();
     }
 
     pub fn load_or_default(path: &Path) -> Self {

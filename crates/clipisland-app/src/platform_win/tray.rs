@@ -24,6 +24,7 @@ pub const MENU_ID_EXPORT_IMAGES: usize = 1006;
 pub const MENU_ID_CLEAR: usize = 1007;
 pub const MENU_ID_QUIT: usize = 1008;
 pub const MENU_ID_CHECK_UPDATE: usize = 1009;
+pub const MENU_ID_DESKTOP_WIDGETS: usize = 1010;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -51,9 +52,9 @@ impl TrayIcon {
                 return;
             };
             let open_label = if open_hotkey.trim().is_empty() {
-                "打开 ClipIsland".to_string()
+                "打开布吉岛".to_string()
             } else {
-                format!("打开 ClipIsland ({open_hotkey})")
+                format!("打开布吉岛 ({open_hotkey})")
             };
             append_item(menu, MENU_ID_OPEN, &open_label);
             append_item(
@@ -62,6 +63,7 @@ impl TrayIcon {
                 if paused { "恢复剪贴板记录" } else { "暂停剪贴板记录" },
             );
             append_item(menu, MENU_ID_SETTINGS, "设置与性能诊断...");
+            append_item(menu, MENU_ID_DESKTOP_WIDGETS, "桌面页签设置...");
             append_item(menu, MENU_ID_CHECK_UPDATE, &format!("检查更新 (v{CURRENT_VERSION})..."));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append_item(menu, MENU_ID_EXPORT_JSON, "导出历史 (JSON)");
@@ -69,7 +71,7 @@ impl TrayIcon {
             append_item(menu, MENU_ID_EXPORT_IMAGES, "导出图片包 (PNG)");
             append_item(menu, MENU_ID_CLEAR, "清空非收藏历史");
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(menu, MENU_ID_QUIT, "退出 ClipIsland");
+            append_item(menu, MENU_ID_QUIT, "退出布吉岛");
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -104,9 +106,9 @@ impl Drop for TrayIcon {
 
 fn build_nid(hwnd: HWND, paused: bool) -> NOTIFYICONDATAW {
     let tip = if paused {
-        format!("ClipIsland v{CURRENT_VERSION} — 已暂停记录")
+        format!("布吉岛 v{CURRENT_VERSION} — 已暂停记录")
     } else {
-        format!("ClipIsland v{CURRENT_VERSION} — 剪贴板监听中")
+        format!("布吉岛 v{CURRENT_VERSION} — 剪贴板监听中")
     };
     let mut tip_buf = [0u16; 128];
     for (dst, src) in tip_buf.iter_mut().zip(OsStr::new(&tip).encode_wide()) {

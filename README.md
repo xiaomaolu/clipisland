@@ -1,12 +1,14 @@
-# ClipIsland — Windows 原生灵动岛剪贴板管理工具
+# 布吉岛 — Windows 原生灵动岛剪贴板管理工具
 
 原生 Rust + Win32 + Direct2D/DirectWrite + SQLite WAL/FTS5 实现，**零 Electron / 零 WebView2 主界面依赖**，本地优先、低内存常驻。
+
+> 正式名称为 **布吉岛**；代码仓库、crate、可执行文件名与数据目录仍沿用 `ClipIsland` 标识以保持兼容。
 
 ## 自定义顶部触发
 
 在托盘菜单或展开面板中打开 **设置 → 顶部触发**。更改立即生效，旧配置保留原来的触发范围和停留时间。
 
-![ClipIsland 顶部触发设置](docs/trigger-settings.png)
+![布吉岛 顶部触发设置](docs/trigger-settings.png)
 
 | 打开方式 | 收起时 | 如何展开 |
 | --- | --- | --- |
@@ -20,6 +22,17 @@
 - 顶部位置按当前显示器的宽度定位，热区宽高使用屏幕像素。选择全宽时，位置只影响图标和面板。靠右展开时，竖版预览可自动停靠到左侧。
 - 快捷键和托盘入口在所有模式下均保留。**外观与启动** 页可调整排版、主题、低功耗和开机启动。
 
+## 桌面页签
+
+在托盘菜单或展开面板中打开 **设置 → 桌面页签**，或在托盘菜单点击 **桌面页签设置...**。
+桌面页签是独立于顶部灵动岛的桌面卡片，首期提供 **自定义文本** 模块（天气、网速等模块后续在同一套卡片框架中扩展）。
+
+- **新增 / 编辑 / 删除**：在设置页点击「＋ 添加」或已有页签行；右键页签也可编辑、删除或打开设置。
+- **文字与外观**：标题（可选，带强调色小条）、多行正文、宽度/高度、圆角、背景色/标题色/正文色/强调色（十六进制或系统取色器）、整体不透明度、标题/正文字号。
+- **显示层级**：每张页签可单独选择「置顶显示」（浮于所有窗口之上）或「桌面层」（被普通窗口遮挡，回到桌面时可见）。
+- **鼠标穿透**：可单独开启/关闭；开启后完全穿透鼠标输入，关闭时可拖动卡片、拖任意边或边角缩放尺寸，并支持右键菜单。
+- **位置与数据**：位置保存在 `config.json` 的 `desktop_widgets` 字段中（`config.json` 需为无 BOM 的 UTF-8）；配置位于 `AppConfig` 内，不改变既有剪贴板数据。
+
 ## 架构概览
 
 ```text
@@ -28,6 +41,7 @@ clipisland/
 │   ├── clipisland-core/   # 跨平台可测核心引擎
 │   │   ├── model.rs       # 数据模型、查询与性能指标
 │   │   ├── config.rs      # PRD 默认配置、边界校验与便携模式路径
+│   │   ├── widgets.rs     # 桌面页签配置模型、默认值与校验（首期自定义文本）
 │   │   ├── normalizer.rs  # CF_HDROP > Image > Rich > Text/URL 归一化与缩略图
 │   │   ├── search.rs      # 中文 bigram + ASCII 前缀 FTS5 分词器（支持 2 字中文检索）
 │   │   ├── storage.rs     # SQLite WAL + FTS5 + 外置 Blobs/Thumbs + 分类限额淘汰 + 3 份数据库快照与恢复校验
@@ -47,6 +61,8 @@ clipisland/
 │               ├── hotkey.rs          # Ctrl+Shift+V / Ctrl+Shift+Alt+V 全局热键
 │               ├── tray.rs            # 系统托盘与右键菜单
 │               ├── autostart.rs       # 可选开机自启（默认关）
+│               ├── desktop_widgets.rs # 桌面页签：独立分层窗口、Direct2D 卡片渲染、拖动/缩放/穿透/右键
+│               ├── desktop_widget_editor.rs # 桌面页签编辑对话框（原生控件 + 取色器）
 │               └── island_window.rs   # 非激活置顶 HWND + Direct2D 灵动岛与自适应预览渲染
 └── .github/workflows/windows-ci.yml   # Windows x64 构建、测试与无 Electron/WebView2 扫描
 ```
