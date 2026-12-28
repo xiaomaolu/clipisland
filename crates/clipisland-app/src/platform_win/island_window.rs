@@ -1884,7 +1884,7 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     let list_bottom = eh - IslandUiModel::FOOTER_HEIGHT;
     if horiz {
         let cy = list_top + 10.0;
-        let cy_bot = list_bottom - 10.0;
+        let cy_bot = list_bottom - 12.0;
         if y >= cy && y <= cy_bot && x >= IslandUiModel::HORIZ_CARD_PAD_X {
             let stride = IslandUiModel::HORIZ_CARD_WIDTH + IslandUiModel::HORIZ_CARD_GAP;
             let rel_x = x - IslandUiModel::HORIZ_CARD_PAD_X;
@@ -1895,7 +1895,7 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
             {
                 let idx = rt.ui.scroll_offset + col;
                 if idx < rt.ui.items.len() {
-                    if !rt.ui.batch_mode && y >= cy_bot - 34.0 && y <= cy_bot - 4.0 {
+                    if !rt.ui.batch_mode && y >= cy_bot - 34.0 && y <= cy_bot - 6.0 {
                         let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                         if in_card_x >= cw - 30.0 && in_card_x <= cw - 6.0 {
                             return HoverTarget::RowAction(idx, RowAction::Delete);
@@ -2113,7 +2113,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
     let list_bottom = eh - IslandUiModel::FOOTER_HEIGHT;
     if horiz {
         let cy = list_top + 10.0;
-        let cy_bot = list_bottom - 10.0;
+        let cy_bot = list_bottom - 12.0;
         if y >= cy && y <= cy_bot && x >= IslandUiModel::HORIZ_CARD_PAD_X {
             let stride = IslandUiModel::HORIZ_CARD_WIDTH + IslandUiModel::HORIZ_CARD_GAP;
             let rel_x = x - IslandUiModel::HORIZ_CARD_PAD_X;
@@ -2134,7 +2134,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                         return;
                     }
 
-                    if y >= cy_bot - 34.0 && y <= cy_bot - 4.0 {
+                    if y >= cy_bot - 34.0 && y <= cy_bot - 6.0 {
                         let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                         if in_card_x >= cw - 30.0 && in_card_x <= cw - 6.0 {
                             delete_item_with_undo(rt, &item.id);
