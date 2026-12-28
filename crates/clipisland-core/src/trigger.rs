@@ -148,7 +148,25 @@ impl EdgeTriggerStateMachine {
             return TriggerAction::None;
         }
 
-        let in_hotzone = edge || (self.config.show_icon && inside_island_bounds);
+        // Once the cursor enters the top hot-zone, keep a small vertical exit hysteresis
+        // (+8px) matching the rendered blue edge bar height so 1-4px vertical jitter while
+        // hovering the bar never causes rapid ShowMicroCue <-> HideMicroCue flickering.
+        let in_edge_with_hysteresis = if edge {
+            true
+        } else if self.entered_hotzone_at_ms.is_some()
+            && self.config.enabled
+            && !(self.config.show_icon && self.config.icon_only)
+        {
+            let (left, width) = self.config.edge_bounds(monitor_width);
+            rel_y >= 0
+                && rel_y <= self.config.edge_height_px + 8
+                && monitor_x >= left
+                && monitor_x < left + width
+        } else {
+            false
+        };
+
+        let in_hotzone = in_edge_with_hysteresis || (self.config.show_icon && inside_island_bounds);
         if in_hotzone {
             // Fast upward flick triggers immediately without waiting for dwell
             if edge && self.config.flick_enabled && velocity_up >= self.config.flick_velocity_px_per_sec {
@@ -315,5 +333,25 @@ mod tests {
         assert!((sm.dwell_progress(200) - 0.50).abs() < 0.01);
         assert_eq!(sm.on_cursor_move(250, 80, 1000, false, 220), TriggerAction::HideMicroCue);
         assert_eq!(sm.dwell_progress(220), 0.0);
+    }
+
+    #[test]
+    fn edge_hover_hysteresis_prevents_micro_jitter_flicker() {
+        let cfg = TriggerConfig {
+            show_icon: false,
+            show_edge_bar: true,
+            edge_height_px: 4,
+            dwell_ms: 200,
+            flick_enabled: false,
+            ..Default::default()
+        };
+        let mut sm = EdgeTriggerStateMachine::new(cfg);
+        assert_eq!(sm.on_cursor_move(500, 2, 1920, false, 100), TriggerAction::ShowMicroCue);
+        // Micro-jitter down to y=8 (still visually over the blue bar) must NOT flicker-cancel
+        assert_eq!(sm.on_cursor_move(500, 8, 1920, false, 140), TriggerAction::None);
+        assert!(sm.dwell_progress(140) > 0.15);
+        // Moving clearly away (y=24) cleanly hides micro-cue
+        assert_eq!(sm.on_cursor_move(500, 24, 1920, false, 160), TriggerAction::HideMicroCue);
+        assert_eq!(sm.dwell_progress(160), 0.0);
     }
 }

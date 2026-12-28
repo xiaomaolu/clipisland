@@ -2,8 +2,50 @@
 
 use clipisland_core::config::LayoutMode;
 use clipisland_core::model::{ClipboardItem, ItemType, ListQuery, SortOrder};
+use clipisland_core::notifications::SystemNotification;
 use clipisland_core::trigger::IslandVisibility;
 use std::collections::HashSet;
+
+/// Unified concentric corner-radius design tokens (logical DIPs) shared across
+/// the Dynamic Island panel, preview popover, settings window, and trigger HUD.
+///
+/// Follows the concentric nesting rule (`inner = max(outer - padding, min)`)
+/// so desktop surfaces stay crisp and structured instead of bloated:
+/// - `PANEL` (`14px`): expanded main panel, preview popover, floating HUD, widget default
+/// - `CARD` (`10px`): horizontal cards, preview media canvas, settings cards & dropdown menus
+/// - `ITEM` (`8px`): vertical list selection/hover rows, widget list rows, card swatches
+/// - `CONTROL` (`6px`): filter tabs, buttons, icon hover pills, OTP chips, segmented tracks, sidebar tabs
+/// - `CONTROL_INNER` (`4px`): segmented active thumb (`CONTROL - 2px`), list thumbnails, image badges
+/// - `pill(height)`: full capsule (`height / 2`) reserved for collapsed Dynamic Island / notification pills & switches
+pub struct UiRadius;
+
+impl UiRadius {
+    pub const PANEL: f32 = 14.0;
+    pub const PANEL_INNER_HL: f32 = Self::PANEL - 1.0;
+    pub const CARD: f32 = 10.0;
+    pub const ITEM: f32 = 8.0;
+    pub const CONTROL: f32 = 6.0;
+    pub const CONTROL_INNER: f32 = 4.0;
+
+    #[inline]
+    pub const fn pill(height: f32) -> f32 {
+        height * 0.5
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IslandView {
+    #[default]
+    Clipboard,
+    Notifications,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotifFilter {
+    #[default]
+    All,
+    Unread,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterTab {
@@ -49,6 +91,7 @@ pub enum RowAction {
 pub enum HoverTarget {
     #[default]
     None,
+    HeaderNotifications,
     HeaderPause,
     HeaderBatch,
     HeaderSettings,
@@ -56,6 +99,12 @@ pub enum HoverTarget {
     SearchClear,
     FilterTab(usize),
     SortBtn,
+    NotifFilter(usize),
+    NotifMarkAllRead,
+    NotifClearAll,
+    NotifRow(usize),
+    NotifDismiss(usize),
+    NotifCopyOtp(usize),
     Row(usize),
     RowAction(usize, RowAction),
     PreviewPin,
@@ -109,9 +158,9 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// macOS Dynamic Island Obsidian black glass — crisp on both light and dark wallpapers.
+    /// macOS Dynamic Island Obsidian black — crisp on both light and dark wallpapers.
     pub const OBSIDIAN: Self = Self {
-        island_bg: [0.047, 0.051, 0.063, 0.96],
+        island_bg: [0.047, 0.051, 0.063, 1.0],
         island_border: [1.0, 1.0, 1.0, 0.14],
         island_inner_hl: [1.0, 1.0, 1.0, 0.07],
         row_hover: [1.0, 1.0, 1.0, 0.065],
@@ -132,9 +181,9 @@ impl ThemePalette {
     pub const DARK: Self = Self::OBSIDIAN;
 
     pub const LIGHT: Self = Self {
-        island_bg: [0.984, 0.988, 0.996, 0.96],
-        island_border: [0.059, 0.090, 0.165, 0.11],
-        island_inner_hl: [1.0, 1.0, 1.0, 0.92],
+        island_bg: [1.0, 1.0, 1.0, 1.0],
+        island_border: [0.059, 0.090, 0.165, 0.12],
+        island_inner_hl: [1.0, 1.0, 1.0, 0.96],
         row_hover: [0.059, 0.090, 0.165, 0.045],
         row_selected: [0.059, 0.090, 0.165, 0.082],
         btn_hover: [0.059, 0.090, 0.165, 0.075],
@@ -153,6 +202,7 @@ impl ThemePalette {
 /// Interruptible, on-demand 60fps animation state for macOS Dynamic Island morphing:
 /// - `expand_t`: 0.0 (compact icon pill) <-> 1.0 (full expanded island)
 /// - `toast_t`: 0.0 (64px icon-only pill) <-> 1.0 (156px Live-Activity toast pill)
+/// - `notif_banner_t`: 0.0 <-> 1.0 Live-Activity Windows notification banner pill (316x48px)
 /// - `pill_hover_t`: 0.0 <-> 1.0 subtle breathing enlargement when hovering the icon pill
 /// - `preview_t`: 0.0 <-> 1.0 right-side preview popover slide + fade
 /// - `cue_t`: 0.0 <-> 1.0 top hot-zone dwell accent feedback
@@ -163,6 +213,8 @@ pub struct IslandAnimState {
     pub expand_target: f32,
     pub toast_t: f32,
     pub toast_target: f32,
+    pub notif_banner_t: f32,
+    pub notif_banner_target: f32,
     pub pill_hover_t: f32,
     pub pill_hover_target: f32,
     pub preview_t: f32,
@@ -181,6 +233,8 @@ impl Default for IslandAnimState {
             expand_target: 0.0,
             toast_t: 0.0,
             toast_target: 0.0,
+            notif_banner_t: 0.0,
+            notif_banner_target: 0.0,
             pill_hover_t: 0.0,
             pill_hover_target: 0.0,
             preview_t: 0.0,
@@ -200,6 +254,7 @@ impl IslandAnimState {
         if instant {
             self.expand_t = self.expand_target;
             self.toast_t = self.toast_target;
+            self.notif_banner_t = self.notif_banner_target;
             self.pill_hover_t = self.pill_hover_target;
             self.preview_t = self.preview_target;
             self.cue_t = self.cue_target;
@@ -231,6 +286,18 @@ impl IslandAnimState {
             1.0 / 0.16
         };
         active |= move_towards(&mut self.toast_t, self.toast_target, toast_speed * dt);
+
+        // Live-Activity Windows notification banner pill stretch/retract (220ms / 170ms)
+        let notif_speed = if self.notif_banner_target > self.notif_banner_t {
+            1.0 / 0.22
+        } else {
+            1.0 / 0.17
+        };
+        active |= move_towards(
+            &mut self.notif_banner_t,
+            self.notif_banner_target,
+            notif_speed * dt,
+        );
 
         // Subtle hover breathing on the compact icon pill (140ms)
         active |= move_towards(&mut self.pill_hover_t, self.pill_hover_target, (1.0 / 0.14) * dt);
@@ -281,6 +348,7 @@ impl IslandAnimState {
         };
         (self.expand_t - self.expand_target).abs() > 0.001
             || (self.toast_t - self.toast_target).abs() > 0.001
+            || (self.notif_banner_t - self.notif_banner_target).abs() > 0.001
             || (self.pill_hover_t - self.pill_hover_target).abs() > 0.001
             || (self.preview_t - self.preview_target).abs() > 0.001
             || (self.cue_t - self.cue_target).abs() > 0.001
@@ -295,6 +363,10 @@ impl IslandAnimState {
 
     pub fn eased_toast(&self) -> f32 {
         ease_out_cubic(self.toast_t)
+    }
+
+    pub fn eased_notif_banner(&self) -> f32 {
+        ease_out_cubic(self.notif_banner_t)
     }
 
     pub fn eased_pill_hover(&self) -> f32 {
@@ -366,16 +438,23 @@ pub fn format_relative_time(created_at_ms: i64, now_ms: i64) -> String {
 /// Cross-platform layout & interaction state for the ClipIsland macOS-style Dynamic Island UI.
 pub struct IslandUiModel {
     pub visibility: IslandVisibility,
+    pub active_view: IslandView,
     pub layout_mode: LayoutMode,
     pub anim: IslandAnimState,
     pub hover: HoverTarget,
     pub active_filter: FilterTab,
+    pub notif_filter: NotifFilter,
     pub sort_order: SortOrder,
     pub search_query: String,
     pub items: Vec<ClipboardItem>,
     pub total_items: usize,
     pub selected_index: usize,
     pub scroll_offset: usize,
+    pub notifications: Vec<SystemNotification>,
+    pub unread_notifications: usize,
+    pub notif_selected_index: usize,
+    pub notif_scroll_offset: usize,
+    pub active_banner: Option<SystemNotification>,
     pub preview_open: bool,
     pub preview_left: bool,
     pub preview_pinned: bool,
@@ -392,6 +471,7 @@ pub struct IslandUiModel {
     pub toast_message: Option<String>,
     pub caret_visible: bool,
     pub dark_mode: bool,
+    pub bg_opacity_percent: u8,
     pub low_power: bool,
 }
 
@@ -399,16 +479,23 @@ impl Default for IslandUiModel {
     fn default() -> Self {
         Self {
             visibility: IslandVisibility::Pill,
+            active_view: IslandView::Clipboard,
             layout_mode: LayoutMode::Vertical,
             anim: IslandAnimState::default(),
             hover: HoverTarget::None,
             active_filter: FilterTab::All,
+            notif_filter: NotifFilter::All,
             sort_order: SortOrder::Newest,
             search_query: String::new(),
             items: Vec::new(),
             total_items: 0,
             selected_index: 0,
             scroll_offset: 0,
+            notifications: Vec::new(),
+            unread_notifications: 0,
+            notif_selected_index: 0,
+            notif_scroll_offset: 0,
+            active_banner: None,
             preview_open: false,
             preview_left: false,
             preview_pinned: false,
@@ -424,7 +511,8 @@ impl Default for IslandUiModel {
             undo_banner_active: false,
             toast_message: None,
             caret_visible: true,
-            dark_mode: true, // Default macOS obsidian Dynamic Island
+            dark_mode: false,
+            bg_opacity_percent: 100,
             low_power: false,
         }
     }
@@ -441,6 +529,9 @@ impl IslandUiModel {
     pub const PILL_HOVER_WIDTH: i32 = 76;
     pub const PILL_TOAST_WIDTH: i32 = 156;
     pub const PILL_HEIGHT: i32 = 32;
+    /// Live-Activity Windows notification banner pill dimensions.
+    pub const PILL_NOTIF_WIDTH: i32 = 316;
+    pub const PILL_NOTIF_HEIGHT: i32 = 48;
 
     /// Vertical list island geometry
     pub const EXPANDED_WIDTH: i32 = 424;
@@ -467,6 +558,17 @@ impl IslandUiModel {
     #[inline]
     pub fn is_horizontal(&self) -> bool {
         self.layout_mode == LayoutMode::Horizontal
+    }
+
+    #[inline]
+    pub fn is_notifications_view(&self) -> bool {
+        self.active_view == IslandView::Notifications
+    }
+
+    #[inline]
+    pub fn has_active_notif_banner(&self) -> bool {
+        self.active_banner.is_some()
+            && (self.anim.notif_banner_t > 0.005 || self.anim.notif_banner_target > 0.005)
     }
 
     pub fn expanded_size(&self) -> (f32, f32) {
@@ -511,11 +613,13 @@ impl IslandUiModel {
     }
 
     pub fn palette(&self) -> ThemePalette {
-        if self.dark_mode {
+        let mut pal = if self.dark_mode {
             ThemePalette::OBSIDIAN
         } else {
             ThemePalette::LIGHT
-        }
+        };
+        pal.island_bg[3] = (self.bg_opacity_percent.clamp(40, 100) as f32) / 100.0;
+        pal
     }
 
     pub fn has_status_banner(&self, paused: bool, fullscreen: bool) -> bool {
@@ -555,10 +659,19 @@ impl IslandUiModel {
         if self.is_horizontal() {
             return None;
         }
-        if self.items.is_empty() || self.selected_index < self.scroll_offset {
+        let (len, sel, off) = if self.is_notifications_view() {
+            (
+                self.notifications.len(),
+                self.notif_selected_index,
+                self.notif_scroll_offset,
+            )
+        } else {
+            (self.items.len(), self.selected_index, self.scroll_offset)
+        };
+        if len == 0 || sel < off {
             return None;
         }
-        let rel = self.selected_index - self.scroll_offset;
+        let rel = sel - off;
         if rel >= self.visible_rows_with_state(paused, fullscreen) {
             return None;
         }
@@ -573,16 +686,19 @@ impl IslandUiModel {
             Self::PILL_HOVER_WIDTH as f32,
             self.anim.eased_pill_hover().max(self.anim.cue_t),
         );
-        let collapsed_w = lerp(
+        let toast_w = lerp(
             hover_w,
             Self::PILL_TOAST_WIDTH as f32,
             self.anim.eased_toast(),
         );
-        let collapsed_h = lerp(
+        let notif_e = self.anim.eased_notif_banner();
+        let collapsed_w = lerp(toast_w, Self::PILL_NOTIF_WIDTH as f32, notif_e);
+        let base_h = lerp(
             Self::PILL_HEIGHT as f32,
             Self::PILL_HEIGHT as f32 + 2.0,
             self.anim.eased_pill_hover().max(self.anim.cue_t),
         );
+        let collapsed_h = lerp(base_h, Self::PILL_NOTIF_HEIGHT as f32, notif_e);
 
         let (ew, eh) = self.expanded_size();
         let w = lerp(collapsed_w, ew, e);
@@ -789,6 +905,52 @@ impl IslandUiModel {
                 if ov >= self.items.len() {
                     self.preview_override_idx = None;
                 }
+            }
+        }
+    }
+
+    pub fn selected_notification(&self) -> Option<&SystemNotification> {
+        self.notifications.get(self.notif_selected_index)
+    }
+
+    pub fn move_notif_selection(&mut self, delta: isize) {
+        if self.notifications.is_empty() {
+            self.notif_selected_index = 0;
+            self.notif_scroll_offset = 0;
+            return;
+        }
+        let len = self.notifications.len() as isize;
+        self.notif_selected_index =
+            ((self.notif_selected_index as isize + delta).rem_euclid(len)) as usize;
+        let vis = self.visible_rows().max(1);
+        let pad = if vis > 2 && !self.is_horizontal() { 1 } else { 0 };
+        if self.notif_selected_index < self.notif_scroll_offset + pad {
+            self.notif_scroll_offset = self.notif_selected_index.saturating_sub(pad);
+        } else if self.notif_selected_index + pad >= self.notif_scroll_offset + vis {
+            let max_off = self.notifications.len().saturating_sub(vis);
+            self.notif_scroll_offset = (self.notif_selected_index + pad + 1)
+                .saturating_sub(vis)
+                .min(max_off);
+        }
+    }
+
+    pub fn scroll_notifs_by(&mut self, rows_delta: isize) {
+        let vis = self.visible_rows().max(1);
+        let max_off = self.notifications.len().saturating_sub(vis);
+        self.notif_scroll_offset =
+            (self.notif_scroll_offset as isize + rows_delta).clamp(0, max_off as isize) as usize;
+    }
+
+    pub fn clamp_notif_selection(&mut self) {
+        if self.notifications.is_empty() {
+            self.notif_selected_index = 0;
+            self.notif_scroll_offset = 0;
+        } else {
+            self.notif_scroll_offset = self
+                .notif_scroll_offset
+                .min(self.notifications.len().saturating_sub(self.visible_rows()));
+            if self.notif_selected_index >= self.notifications.len() {
+                self.notif_selected_index = self.notifications.len() - 1;
             }
         }
     }
@@ -1007,5 +1169,49 @@ mod tests {
             .map(|i| i.id.as_str())
             .collect();
         assert_eq!(visible_ids, vec!["id-0", "id-2", "id-3", "id-4"]);
+    }
+
+    #[test]
+    fn notif_banner_morphs_pill_and_notifications_navigation() {
+        let mut ui = IslandUiModel::default();
+        ui.anim.notif_banner_t = 1.0;
+        ui.anim.notif_banner_target = 1.0;
+        let (w, h) = ui.current_island_size();
+        assert!((w - IslandUiModel::PILL_NOTIF_WIDTH as f32).abs() < 0.5);
+        assert!((h - IslandUiModel::PILL_NOTIF_HEIGHT as f32).abs() < 0.5);
+
+        ui.active_view = IslandView::Notifications;
+        ui.notifications = (1..=10)
+            .map(|id| clipisland_core::notifications::SystemNotification {
+                id,
+                app_id: "WeChat".to_string(),
+                app_name: "微信".to_string(),
+                title: format!("消息 {id}"),
+                body: "测试正文".to_string(),
+                attribution: None,
+                otp_code: None,
+                arrived_at_ms: id * 1000,
+                read: false,
+            })
+            .collect();
+        ui.clamp_notif_selection();
+        ui.move_notif_selection(7);
+        assert_eq!(ui.notif_selected_index, 7);
+        assert!(ui.notif_scroll_offset > 0);
+        ui.move_notif_selection(3);
+        assert_eq!(ui.notif_selected_index, 0);
+        assert_eq!(ui.notif_scroll_offset, 0);
+        ui.move_notif_selection(-1);
+        assert_eq!(ui.notif_selected_index, 9);
+    }
+
+    #[test]
+    fn ui_radius_tokens_follow_concentric_hierarchy() {
+        assert!(UiRadius::PANEL > UiRadius::CARD);
+        assert!(UiRadius::CARD > UiRadius::ITEM);
+        assert!(UiRadius::ITEM > UiRadius::CONTROL);
+        assert!(UiRadius::CONTROL > UiRadius::CONTROL_INNER);
+        assert_eq!(UiRadius::PANEL_INNER_HL, UiRadius::PANEL - 1.0);
+        assert_eq!(UiRadius::pill(32.0), 16.0);
     }
 }

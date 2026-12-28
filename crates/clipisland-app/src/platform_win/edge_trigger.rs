@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -15,14 +15,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const WM_EDGE_CURSOR: u32 = WM_APP + 20;
 
 static TARGET_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static LATEST_CURSOR_XY: AtomicU32 = AtomicU32::new(0);
+static CURSOR_MSG_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Consumes the latest coalesced cursor coordinates `(x, y)` posted by `WH_MOUSE_LL`
+/// and rearms notification for subsequent mouse moves.
+#[inline]
+pub fn take_latest_cursor_xy() -> (i32, i32) {
+    CURSOR_MSG_PENDING.store(false, Ordering::Release);
+    let raw = LATEST_CURSOR_XY.load(Ordering::Acquire);
+    let x = (raw & 0xFFFF) as u16 as i16 as i32;
+    let y = ((raw >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
 
 pub struct MouseEdgeHook {
     hook: HHOOK,
 }
 
 impl MouseEdgeHook {
-    /// Installs a minimal `WH_MOUSE_LL` hook that posts cursor coordinates without blocking input.
+    /// Installs a minimal `WH_MOUSE_LL` hook that coalesces cursor coordinates lock-free
+    /// so even 8000 Hz gaming mice post at most one `WM_EDGE_CURSOR` per UI drain cycle.
     pub fn install(target_hwnd: HWND) -> Option<Self> {
+        CURSOR_MSG_PENDING.store(false, Ordering::Release);
         TARGET_HWND_RAW.store(target_hwnd.0 as isize, Ordering::Release);
         unsafe {
             let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0).ok()?;
@@ -34,6 +49,7 @@ impl MouseEdgeHook {
 impl Drop for MouseEdgeHook {
     fn drop(&mut self) {
         TARGET_HWND_RAW.store(0, Ordering::Release);
+        CURSOR_MSG_PENDING.store(false, Ordering::Release);
         unsafe {
             let _ = UnhookWindowsHookEx(self.hook);
         }
@@ -47,12 +63,20 @@ unsafe extern "system" fn low_level_mouse_proc(
 ) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_MOUSEMOVE {
         let info = *(lparam.0 as *const MSLLHOOKSTRUCT);
-        let hwnd_raw = TARGET_HWND_RAW.load(Ordering::Acquire);
-        if hwnd_raw != 0 {
-            let hwnd = HWND(hwnd_raw as *mut _);
-            let packed_xy = ((info.pt.x as i16 as u16 as usize)
-                | ((info.pt.y as i16 as u16 as usize) << 16)) as isize;
-            let _ = PostMessageW(hwnd, WM_EDGE_CURSOR, WPARAM(0), LPARAM(packed_xy));
+        let packed_xy = (info.pt.x as i16 as u16 as u32)
+            | ((info.pt.y as i16 as u16 as u32) << 16);
+        LATEST_CURSOR_XY.store(packed_xy, Ordering::Release);
+        // Coalesce burst moves: only post a Win32 message on the false -> true edge.
+        if !CURSOR_MSG_PENDING.swap(true, Ordering::AcqRel) {
+            let hwnd_raw = TARGET_HWND_RAW.load(Ordering::Acquire);
+            if hwnd_raw != 0 {
+                let hwnd = HWND(hwnd_raw as *mut _);
+                if PostMessageW(hwnd, WM_EDGE_CURSOR, WPARAM(0), LPARAM(packed_xy as isize)).is_err() {
+                    CURSOR_MSG_PENDING.store(false, Ordering::Release);
+                }
+            } else {
+                CURSOR_MSG_PENDING.store(false, Ordering::Release);
+            }
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)

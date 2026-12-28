@@ -20,7 +20,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteInMemoryFontFileLoader, IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextFormat1,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PIXEL_GEOMETRY_FLAT,
-    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_UNICODE_RANGE,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_UNICODE_RANGE,
 };
 
 #[derive(Clone)]
@@ -37,6 +38,22 @@ pub struct TypographyContext {
 
 thread_local! {
     static SHARED_TYPOGRAPHY: RefCell<Option<TypographyContext>> = const { RefCell::new(None) };
+    static WIDE_SCRATCH: RefCell<Vec<u16>> = RefCell::new(Vec::with_capacity(256));
+}
+
+/// Encodes `text` into UTF-16 inside a reusable thread-local scratch buffer (zero heap
+/// allocations on steady-state rendering frames).
+pub fn with_wide_scratch<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    WIDE_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+            buf.extend(text.encode_utf16());
+            f(&buf)
+        } else {
+            let tmp: Vec<u16> = text.encode_utf16().collect();
+            f(&tmp)
+        }
+    })
 }
 
 impl TypographyContext {
@@ -169,6 +186,37 @@ impl TypographyContext {
                 rt.SetTextRenderingParams(p);
             }
         }
+    }
+
+    /// Attaches a DirectWrite character-granularity ellipsis trimming sign (`…`) to a text format
+    /// so overflowing single-line labels truncate cleanly instead of slicing glyphs mid-character.
+    pub fn apply_ellipsis_trimming(&self, fmt: &IDWriteTextFormat) {
+        unsafe {
+            if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(fmt) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trimming, &sign);
+            }
+        }
+    }
+
+    /// Measures single-line layout width (DIPs) using the reusable UTF-16 scratch buffer.
+    pub fn measure_text_width(&self, fmt: &IDWriteTextFormat, text: &str, max_width: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        with_wide_scratch(text, |wide| unsafe {
+            if let Ok(layout) = self.dwrite.CreateTextLayout(wide, fmt, max_width, 28.0) {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    return metrics.widthIncludingTrailingWhitespace.min(max_width);
+                }
+            }
+            0.0
+        })
     }
 }
 
