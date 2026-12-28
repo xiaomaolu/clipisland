@@ -1,0 +1,130 @@
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
+    TrackPopupMenu, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, WM_APP,
+};
+
+pub const WM_TRAY_ICON: u32 = WM_APP + 10;
+
+pub const MENU_ID_OPEN: usize = 1001;
+pub const MENU_ID_PAUSE: usize = 1002;
+pub const MENU_ID_SETTINGS: usize = 1003;
+pub const MENU_ID_EXPORT_JSON: usize = 1004;
+pub const MENU_ID_EXPORT_CSV: usize = 1005;
+pub const MENU_ID_EXPORT_IMAGES: usize = 1006;
+pub const MENU_ID_CLEAR: usize = 1007;
+pub const MENU_ID_QUIT: usize = 1008;
+
+pub struct TrayIcon {
+    hwnd: HWND,
+}
+
+impl TrayIcon {
+    pub fn install(hwnd: HWND, paused: bool) -> Self {
+        let mut nid = build_nid(hwnd, paused);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
+        }
+        Self { hwnd }
+    }
+
+    pub fn update_status(&self, paused: bool) {
+        let mut nid = build_nid(self.hwnd, paused);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+        }
+    }
+
+    pub fn show_context_menu(&self, paused: bool) {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            append_item(menu, MENU_ID_OPEN, "打开 ClipIsland (Ctrl+Shift+V)");
+            append_item(
+                menu,
+                MENU_ID_PAUSE,
+                if paused { "恢复剪贴板记录" } else { "暂停剪贴板记录" },
+            );
+            append_item(menu, MENU_ID_SETTINGS, "设置与性能诊断...");
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(menu, MENU_ID_EXPORT_JSON, "导出历史 (JSON)");
+            append_item(menu, MENU_ID_EXPORT_CSV, "导出历史 (CSV)");
+            append_item(menu, MENU_ID_EXPORT_IMAGES, "导出图片包 (PNG)");
+            append_item(menu, MENU_ID_CLEAR, "清空非收藏历史");
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(menu, MENU_ID_QUIT, "退出 ClipIsland");
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+        }
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+        }
+    }
+}
+
+fn build_nid(hwnd: HWND, paused: bool) -> NOTIFYICONDATAW {
+    let tip = if paused {
+        "ClipIsland — 已暂停记录"
+    } else {
+        "ClipIsland — 剪贴板监听中"
+    };
+    let mut tip_buf = [0u16; 128];
+    for (dst, src) in tip_buf.iter_mut().zip(OsStr::new(tip).encode_wide()) {
+        *dst = src;
+    }
+
+    let hicon = unsafe {
+        let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok();
+        hinst
+            .and_then(|h| LoadIconW(h, PCWSTR(1 as *const u16)).ok())
+            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+            .unwrap_or_default()
+    };
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: hicon,
+        szTip: tip_buf,
+        ..Default::default()
+    }
+}
+
+unsafe fn append_item(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, id: usize, label: &str) {
+    let w: Vec<u16> = OsStr::new(label).encode_wide().chain(Some(0)).collect();
+    let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
+}

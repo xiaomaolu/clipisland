@@ -1,0 +1,811 @@
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use clipisland_core::config::LayoutMode;
+use clipisland_core::model::{ClipboardItem, ItemType, ListQuery, SortOrder};
+use clipisland_core::trigger::IslandVisibility;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterTab {
+    All,
+    Text,
+    Image,
+    Link,
+    File,
+    Favorite,
+}
+
+impl FilterTab {
+    pub const ALL: [FilterTab; 6] = [
+        FilterTab::All,
+        FilterTab::Text,
+        FilterTab::Image,
+        FilterTab::Link,
+        FilterTab::File,
+        FilterTab::Favorite,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            FilterTab::All => "全部",
+            FilterTab::Text => "文本",
+            FilterTab::Image => "图片",
+            FilterTab::Link => "链接",
+            FilterTab::File => "文件",
+            FilterTab::Favorite => "收藏",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    Preview,
+    Pin,
+    Favorite,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HoverTarget {
+    #[default]
+    None,
+    HeaderPause,
+    HeaderBatch,
+    HeaderSettings,
+    HeaderCollapse,
+    FilterTab(usize),
+    SortBtn,
+    Row(usize),
+    RowAction(usize, RowAction),
+    PreviewPin,
+    PreviewClose,
+    PreviewZoomOut,
+    PreviewZoomIn,
+    PreviewRotate,
+    PreviewCopyPrimary,
+    PreviewCopySecondary,
+    PreviewReveal,
+    PreviewBody,
+    BannerUndo,
+}
+
+impl HoverTarget {
+    pub fn is_preview(self) -> bool {
+        matches!(
+            self,
+            HoverTarget::PreviewPin
+                | HoverTarget::PreviewClose
+                | HoverTarget::PreviewZoomOut
+                | HoverTarget::PreviewZoomIn
+                | HoverTarget::PreviewRotate
+                | HoverTarget::PreviewCopyPrimary
+                | HoverTarget::PreviewCopySecondary
+                | HoverTarget::PreviewReveal
+                | HoverTarget::PreviewBody
+        )
+    }
+}
+
+/// macOS Dynamic Island obsidian palette (default) + optional Light theme.
+/// Concentric radii: 26px outer island -> 14px list rows -> 8px buttons/thumbs.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub island_bg: [f32; 4],
+    pub island_border: [f32; 4],
+    pub island_inner_hl: [f32; 4],
+    pub row_hover: [f32; 4],
+    pub row_selected: [f32; 4],
+    pub btn_hover: [f32; 4],
+    pub ink_primary: [f32; 4],
+    pub ink_secondary: [f32; 4],
+    pub ink_muted: [f32; 4],
+    pub hairline: [f32; 4],
+    pub accent: [f32; 4],
+    pub accent_soft: [f32; 4],
+    pub status_ok: [f32; 4],
+    pub status_warn: [f32; 4],
+    pub status_danger: [f32; 4],
+}
+
+impl ThemePalette {
+    /// macOS Dynamic Island Obsidian black glass — crisp on both light and dark wallpapers.
+    pub const OBSIDIAN: Self = Self {
+        island_bg: [0.047, 0.051, 0.063, 0.96],
+        island_border: [1.0, 1.0, 1.0, 0.14],
+        island_inner_hl: [1.0, 1.0, 1.0, 0.07],
+        row_hover: [1.0, 1.0, 1.0, 0.065],
+        row_selected: [1.0, 1.0, 1.0, 0.115],
+        btn_hover: [1.0, 1.0, 1.0, 0.12],
+        ink_primary: [0.965, 0.972, 0.985, 1.0],
+        ink_secondary: [0.920, 0.935, 0.960, 0.72],
+        ink_muted: [0.870, 0.895, 0.930, 0.48],
+        hairline: [1.0, 1.0, 1.0, 0.085],
+        accent: [0.239, 0.569, 1.0, 1.0],
+        accent_soft: [0.239, 0.569, 1.0, 0.18],
+        status_ok: [0.204, 0.827, 0.600, 1.0],
+        status_warn: [0.984, 0.749, 0.141, 1.0],
+        status_danger: [1.0, 0.376, 0.376, 1.0],
+    };
+
+    /// Keep alias for Settings window compatibility.
+    pub const DARK: Self = Self::OBSIDIAN;
+
+    pub const LIGHT: Self = Self {
+        island_bg: [0.984, 0.988, 0.996, 0.96],
+        island_border: [0.059, 0.090, 0.165, 0.11],
+        island_inner_hl: [1.0, 1.0, 1.0, 0.92],
+        row_hover: [0.059, 0.090, 0.165, 0.045],
+        row_selected: [0.059, 0.090, 0.165, 0.082],
+        btn_hover: [0.059, 0.090, 0.165, 0.075],
+        ink_primary: [0.075, 0.086, 0.110, 1.0],
+        ink_secondary: [0.075, 0.086, 0.110, 0.66],
+        ink_muted: [0.075, 0.086, 0.110, 0.48],
+        hairline: [0.059, 0.090, 0.165, 0.08],
+        accent: [0.114, 0.392, 0.847, 1.0],
+        accent_soft: [0.114, 0.392, 0.847, 0.12],
+        status_ok: [0.020, 0.588, 0.412, 1.0],
+        status_warn: [0.851, 0.467, 0.024, 1.0],
+        status_danger: [0.863, 0.149, 0.149, 1.0],
+    };
+}
+
+/// Interruptible, on-demand 60fps animation state for macOS Dynamic Island morphing:
+/// - `expand_t`: 0.0 (compact icon pill) <-> 1.0 (full expanded island)
+/// - `toast_t`: 0.0 (64px icon-only pill) <-> 1.0 (156px Live-Activity toast pill)
+/// - `pill_hover_t`: 0.0 <-> 1.0 subtle breathing enlargement when hovering the icon pill
+/// - `preview_t`: 0.0 <-> 1.0 right-side preview popover slide + fade
+/// - `cue_t`: 0.0 <-> 1.0 top hot-zone dwell accent feedback
+/// - `sel_y`: silky exponential glide for list selection pill
+#[derive(Debug, Clone)]
+pub struct IslandAnimState {
+    pub expand_t: f32,
+    pub expand_target: f32,
+    pub toast_t: f32,
+    pub toast_target: f32,
+    pub pill_hover_t: f32,
+    pub pill_hover_target: f32,
+    pub preview_t: f32,
+    pub preview_target: f32,
+    pub cue_t: f32,
+    pub cue_target: f32,
+    pub sel_y: f32,
+    pub sel_y_initialized: bool,
+}
+
+impl Default for IslandAnimState {
+    fn default() -> Self {
+        Self {
+            expand_t: 0.0,
+            expand_target: 0.0,
+            toast_t: 0.0,
+            toast_target: 0.0,
+            pill_hover_t: 0.0,
+            pill_hover_target: 0.0,
+            preview_t: 0.0,
+            preview_target: 0.0,
+            cue_t: 0.0,
+            cue_target: 0.0,
+            sel_y: 0.0,
+            sel_y_initialized: false,
+        }
+    }
+}
+
+impl IslandAnimState {
+    /// Advances animations by `dt_secs`. Returns `true` if another 16ms frame is needed.
+    pub fn step(&mut self, dt_secs: f32, sel_target_y: Option<f32>, instant: bool) -> bool {
+        if instant {
+            self.expand_t = self.expand_target;
+            self.toast_t = self.toast_target;
+            self.pill_hover_t = self.pill_hover_target;
+            self.preview_t = self.preview_target;
+            self.cue_t = self.cue_target;
+            if let Some(y) = sel_target_y {
+                self.sel_y = y;
+                self.sel_y_initialized = true;
+            }
+            return false;
+        }
+
+        let dt = dt_secs.clamp(0.001, 0.05);
+        let mut active = false;
+
+        // macOS Dynamic Island rhythm: crisp expand (250ms), snappy collapse (165ms)
+        let expand_speed = if self.expand_target > self.expand_t {
+            1.0 / 0.25
+        } else {
+            1.0 / 0.165
+        };
+        active |= move_towards(&mut self.expand_t, self.expand_target, expand_speed * dt);
+
+        // Live-Activity transient toast pill stretch/shrink (200ms / 160ms)
+        let toast_speed = if self.toast_target > self.toast_t {
+            1.0 / 0.20
+        } else {
+            1.0 / 0.16
+        };
+        active |= move_towards(&mut self.toast_t, self.toast_target, toast_speed * dt);
+
+        // Subtle hover breathing on the compact icon pill (140ms)
+        active |= move_towards(&mut self.pill_hover_t, self.pill_hover_target, (1.0 / 0.14) * dt);
+
+        // Preview popover slide + fade
+        let prev_speed = if self.preview_target > self.preview_t {
+            1.0 / 0.19
+        } else {
+            1.0 / 0.13
+        };
+        active |= move_towards(&mut self.preview_t, self.preview_target, prev_speed * dt);
+
+        // Top hot-zone micro-cue
+        active |= move_towards(&mut self.cue_t, self.cue_target, (1.0 / 0.14) * dt);
+
+        // Selection highlight glide
+        if let Some(target_y) = sel_target_y {
+            if !self.sel_y_initialized {
+                self.sel_y = target_y;
+                self.sel_y_initialized = true;
+            } else {
+                let diff = target_y - self.sel_y;
+                if diff.abs() < 0.4 {
+                    self.sel_y = target_y;
+                } else {
+                    let factor = 1.0 - (-24.0 * dt).exp();
+                    self.sel_y += diff * factor;
+                    active = true;
+                }
+            }
+        }
+
+        active
+    }
+
+    pub fn is_animating(&self, sel_target_y: Option<f32>) -> bool {
+        let sel_moving = match sel_target_y {
+            Some(y) if self.sel_y_initialized => (y - self.sel_y).abs() >= 0.4,
+            _ => false,
+        };
+        (self.expand_t - self.expand_target).abs() > 0.001
+            || (self.toast_t - self.toast_target).abs() > 0.001
+            || (self.pill_hover_t - self.pill_hover_target).abs() > 0.001
+            || (self.preview_t - self.preview_target).abs() > 0.001
+            || (self.cue_t - self.cue_target).abs() > 0.001
+            || sel_moving
+    }
+
+    /// Smooth macOS Dynamic Island curve (quintic ease-out with ultra-gentle settling).
+    pub fn eased_expand(&self) -> f32 {
+        ease_out_quint(self.expand_t)
+    }
+
+    pub fn eased_toast(&self) -> f32 {
+        ease_out_cubic(self.toast_t)
+    }
+
+    pub fn eased_pill_hover(&self) -> f32 {
+        ease_out_cubic(self.pill_hover_t)
+    }
+
+    pub fn eased_preview(&self) -> f32 {
+        ease_out_cubic(self.preview_t)
+    }
+}
+
+fn move_towards(val: &mut f32, target: f32, max_delta: f32) -> bool {
+    let diff = target - *val;
+    if diff.abs() <= max_delta {
+        *val = target;
+        false
+    } else {
+        *val += diff.signum() * max_delta;
+        true
+    }
+}
+
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - x).powi(3)
+}
+
+#[inline]
+pub fn ease_out_quint(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - x).powi(5)
+}
+
+#[inline]
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+pub fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub fn format_relative_time(created_at_ms: i64, now_ms: i64) -> String {
+    let diff_secs = ((now_ms - created_at_ms) / 1000).max(0);
+    if diff_secs < 45 {
+        "刚刚".to_string()
+    } else if diff_secs < 3600 {
+        format!("{} 分钟前", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("{} 小时前", diff_secs / 3600)
+    } else if diff_secs < 172_800 {
+        "昨天".to_string()
+    } else {
+        format!("{} 天前", diff_secs / 86_400)
+    }
+}
+
+/// Cross-platform layout & interaction state for the ClipIsland macOS-style Dynamic Island UI.
+pub struct IslandUiModel {
+    pub visibility: IslandVisibility,
+    pub layout_mode: LayoutMode,
+    pub anim: IslandAnimState,
+    pub hover: HoverTarget,
+    pub active_filter: FilterTab,
+    pub sort_order: SortOrder,
+    pub search_query: String,
+    pub items: Vec<ClipboardItem>,
+    pub total_items: usize,
+    pub selected_index: usize,
+    pub scroll_offset: usize,
+    pub preview_open: bool,
+    pub preview_pinned: bool,
+    pub preview_from_hover: bool,
+    pub preview_override_idx: Option<usize>,
+    pub hover_preview_candidate: Option<usize>,
+    pub preview_text: Option<String>,
+    pub preview_zoom: f32,
+    pub preview_rotation: u32,
+    pub revealed_sensitive: HashSet<String>,
+    pub batch_mode: bool,
+    pub batch_selected: Vec<String>,
+    pub undo_banner_active: bool,
+    pub toast_message: Option<String>,
+    pub dark_mode: bool,
+    pub low_power: bool,
+}
+
+impl Default for IslandUiModel {
+    fn default() -> Self {
+        Self {
+            visibility: IslandVisibility::Pill,
+            layout_mode: LayoutMode::Vertical,
+            anim: IslandAnimState::default(),
+            hover: HoverTarget::None,
+            active_filter: FilterTab::All,
+            sort_order: SortOrder::Newest,
+            search_query: String::new(),
+            items: Vec::new(),
+            total_items: 0,
+            selected_index: 0,
+            scroll_offset: 0,
+            preview_open: false,
+            preview_pinned: false,
+            preview_from_hover: false,
+            preview_override_idx: None,
+            hover_preview_candidate: None,
+            preview_text: None,
+            preview_zoom: 1.0,
+            preview_rotation: 0,
+            revealed_sensitive: HashSet::new(),
+            batch_mode: false,
+            batch_selected: Vec::new(),
+            undo_banner_active: false,
+            toast_message: None,
+            dark_mode: true, // Default macOS obsidian Dynamic Island
+            low_power: false,
+        }
+    }
+}
+
+impl IslandUiModel {
+    /// Generous shadow margins so true Gaussian shadows (sigma 11-13px, offset_y 9px) never clip.
+    pub const SHADOW_PAD_X: i32 = 34;
+    pub const SHADOW_PAD_TOP: i32 = 14;
+    pub const SHADOW_PAD_BOTTOM: i32 = 44;
+
+    /// Compact icon-only collapsed Dynamic Island pill (64x32px) — no distracting text sentence!
+    pub const PILL_ICON_WIDTH: i32 = 64;
+    pub const PILL_HOVER_WIDTH: i32 = 76;
+    pub const PILL_TOAST_WIDTH: i32 = 156;
+    pub const PILL_HEIGHT: i32 = 32;
+
+    /// Vertical list island geometry
+    pub const EXPANDED_WIDTH: i32 = 424;
+    pub const EXPANDED_HEIGHT: i32 = 528;
+    pub const PREVIEW_WIDTH: i32 = 392;
+    pub const PREVIEW_GAP: i32 = 10;
+
+    /// Horizontal panoramic card-shelf island geometry (4 rich cards side-by-side)
+    pub const HORIZ_EXPANDED_WIDTH: i32 = 900;
+    pub const HORIZ_EXPANDED_HEIGHT: i32 = 278;
+    pub const HORIZ_VISIBLE_CARDS: usize = 4;
+    pub const HORIZ_CARD_PAD_X: f32 = 15.0;
+    pub const HORIZ_CARD_GAP: f32 = 10.0;
+    pub const HORIZ_CARD_WIDTH: f32 = 210.0;
+    pub const HORIZ_PREVIEW_WIDTH: i32 = 560;
+    pub const HORIZ_PREVIEW_HEIGHT: i32 = 340;
+
+    pub const HEADER_HEIGHT: f32 = 48.0;
+    pub const BANNER_HEIGHT: f32 = 32.0;
+    pub const FILTER_HEIGHT: f32 = 38.0;
+    pub const FOOTER_HEIGHT: f32 = 36.0;
+    pub const ROW_HEIGHT: f32 = 62.0;
+
+    #[inline]
+    pub fn is_horizontal(&self) -> bool {
+        self.layout_mode == LayoutMode::Horizontal
+    }
+
+    pub fn expanded_size(&self) -> (f32, f32) {
+        if self.is_horizontal() {
+            (
+                Self::HORIZ_EXPANDED_WIDTH as f32,
+                Self::HORIZ_EXPANDED_HEIGHT as f32,
+            )
+        } else {
+            (Self::EXPANDED_WIDTH as f32, Self::EXPANDED_HEIGHT as f32)
+        }
+    }
+
+    /// Preview popover logical rectangle `(x, y, w, h)` relative to `(ox, oy)` (the main island top-left).
+    /// - Vertical mode: docked to the right of the island.
+    /// - Horizontal mode: docked directly below the horizontal shelf, centered horizontally.
+    pub fn preview_rect_logical(&self) -> (f32, f32, f32, f32) {
+        let (ew, eh) = self.expanded_size();
+        if self.is_horizontal() {
+            let pw = Self::HORIZ_PREVIEW_WIDTH as f32;
+            let ph = Self::HORIZ_PREVIEW_HEIGHT as f32;
+            let px = (ew - pw) * 0.5;
+            let py = eh + Self::PREVIEW_GAP as f32;
+            (px, py, pw, ph)
+        } else {
+            let px = ew + Self::PREVIEW_GAP as f32;
+            (px, 0.0, Self::PREVIEW_WIDTH as f32, eh)
+        }
+    }
+
+    pub fn palette(&self) -> ThemePalette {
+        if self.dark_mode {
+            ThemePalette::OBSIDIAN
+        } else {
+            ThemePalette::LIGHT
+        }
+    }
+
+    pub fn has_status_banner(&self, paused: bool, fullscreen: bool) -> bool {
+        self.undo_banner_active || paused || fullscreen || self.batch_mode
+    }
+
+    pub fn list_top_y(&self, paused: bool, fullscreen: bool) -> f32 {
+        let banner = if self.has_status_banner(paused, fullscreen) {
+            Self::BANNER_HEIGHT
+        } else {
+            0.0
+        };
+        if self.is_horizontal() {
+            // In horizontal mode, search + filter tabs share the single top header row!
+            Self::HEADER_HEIGHT + banner
+        } else {
+            Self::HEADER_HEIGHT + banner + Self::FILTER_HEIGHT
+        }
+    }
+
+    pub fn visible_rows_with_state(&self, paused: bool, fullscreen: bool) -> usize {
+        if self.is_horizontal() {
+            return Self::HORIZ_VISIBLE_CARDS;
+        }
+        let list_h = (Self::EXPANDED_HEIGHT as f32
+            - self.list_top_y(paused, fullscreen)
+            - Self::FOOTER_HEIGHT)
+            .max(Self::ROW_HEIGHT);
+        (list_h / Self::ROW_HEIGHT).floor() as usize
+    }
+
+    pub fn visible_rows(&self) -> usize {
+        self.visible_rows_with_state(false, false)
+    }
+
+    pub fn selected_row_target_y(&self, paused: bool, fullscreen: bool) -> Option<f32> {
+        if self.is_horizontal() {
+            return None;
+        }
+        if self.items.is_empty() || self.selected_index < self.scroll_offset {
+            return None;
+        }
+        let rel = self.selected_index - self.scroll_offset;
+        if rel >= self.visible_rows_with_state(paused, fullscreen) {
+            return None;
+        }
+        Some(self.list_top_y(paused, fullscreen) + rel as f32 * Self::ROW_HEIGHT)
+    }
+
+    /// Current morphed logical dimensions of the primary island panel (excluding shadow margin).
+    pub fn current_island_size(&self) -> (f32, f32) {
+        let e = self.anim.eased_expand();
+        let hover_w = lerp(
+            Self::PILL_ICON_WIDTH as f32,
+            Self::PILL_HOVER_WIDTH as f32,
+            self.anim.eased_pill_hover().max(self.anim.cue_t),
+        );
+        let collapsed_w = lerp(
+            hover_w,
+            Self::PILL_TOAST_WIDTH as f32,
+            self.anim.eased_toast(),
+        );
+        let collapsed_h = lerp(
+            Self::PILL_HEIGHT as f32,
+            Self::PILL_HEIGHT as f32 + 2.0,
+            self.anim.eased_pill_hover().max(self.anim.cue_t),
+        );
+
+        let (ew, eh) = self.expanded_size();
+        let w = lerp(collapsed_w, ew, e);
+        let h = lerp(collapsed_h, eh, e);
+        (w, h)
+    }
+
+    /// Total layered HWND logical size including shadow margin and optional preview popover.
+    pub fn layered_window_logical_size(&self) -> (i32, i32) {
+        let (iw, ih) = self.current_island_size();
+        let has_preview = self.preview_open || self.anim.preview_t > 0.001;
+        let (extra_w, extra_h) = if has_preview {
+            if self.is_horizontal() {
+                (0, Self::PREVIEW_GAP + Self::HORIZ_PREVIEW_HEIGHT)
+            } else {
+                (Self::PREVIEW_GAP + Self::PREVIEW_WIDTH, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        let total_w = iw.ceil() as i32 + extra_w + Self::SHADOW_PAD_X * 2;
+        let total_h = ih.ceil() as i32 + extra_h + Self::SHADOW_PAD_TOP + Self::SHADOW_PAD_BOTTOM;
+        (total_w, total_h)
+    }
+
+    pub fn to_list_query(&self) -> ListQuery {
+        let item_type = match self.active_filter {
+            FilterTab::Text => Some(ItemType::Text),
+            FilterTab::Image => Some(ItemType::Image),
+            FilterTab::Link => Some(ItemType::Link),
+            FilterTab::File => Some(ItemType::File),
+            FilterTab::All | FilterTab::Favorite => None,
+        };
+        ListQuery {
+            keyword: if self.search_query.trim().is_empty() {
+                None
+            } else {
+                Some(self.search_query.clone())
+            },
+            item_type,
+            favorite_only: self.active_filter == FilterTab::Favorite,
+            sort: self.sort_order,
+            offset: 0,
+            limit: 200,
+            ..Default::default()
+        }
+    }
+
+    pub fn selected_item(&self) -> Option<&ClipboardItem> {
+        self.items.get(self.selected_index)
+    }
+
+    /// Item currently displayed in the Preview Popover (hovered image override or keyboard selection).
+    pub fn preview_item(&self) -> Option<&ClipboardItem> {
+        self.preview_override_idx
+            .and_then(|idx| self.items.get(idx))
+            .or_else(|| self.selected_item())
+    }
+
+    pub fn toggle_batch_item(&mut self, id: &str) {
+        if let Some(pos) = self.batch_selected.iter().position(|x| x == id) {
+            self.batch_selected.remove(pos);
+        } else {
+            self.batch_selected.push(id.to_string());
+        }
+    }
+
+    pub fn is_batch_selected(&self, id: &str) -> bool {
+        self.batch_selected.iter().any(|x| x == id)
+    }
+
+    pub fn clear_batch(&mut self) {
+        self.batch_mode = false;
+        self.batch_selected.clear();
+    }
+
+    pub fn cycle_sort(&mut self) {
+        self.sort_order = match self.sort_order {
+            SortOrder::Newest => SortOrder::MostUsed,
+            SortOrder::MostUsed => SortOrder::FavoriteFirst,
+            SortOrder::FavoriteFirst => SortOrder::Oldest,
+            SortOrder::Oldest => SortOrder::Newest,
+        };
+    }
+
+    pub fn sort_label(&self) -> &'static str {
+        match self.sort_order {
+            SortOrder::Newest => "最新",
+            SortOrder::MostUsed => "常用",
+            SortOrder::FavoriteFirst => "收藏优先",
+            SortOrder::Oldest => "最旧",
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            self.selected_index = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        let len = self.items.len() as isize;
+        self.selected_index = ((self.selected_index as isize + delta).rem_euclid(len)) as usize;
+        let vis = self.visible_rows().max(1);
+        let pad = if vis > 2 && !self.is_horizontal() { 1 } else { 0 };
+
+        if self.selected_index < self.scroll_offset + pad {
+            self.scroll_offset = self.selected_index.saturating_sub(pad);
+        } else if self.selected_index + pad >= self.scroll_offset + vis {
+            let max_off = self.items.len().saturating_sub(vis);
+            self.scroll_offset = (self.selected_index + pad + 1)
+                .saturating_sub(vis)
+                .min(max_off);
+        }
+        self.preview_override_idx = None;
+        self.preview_zoom = 1.0;
+        self.preview_rotation = 0;
+    }
+
+    pub fn scroll_by(&mut self, rows_delta: isize) {
+        let vis = self.visible_rows().max(1);
+        let max_off = self.items.len().saturating_sub(vis);
+        let next = (self.scroll_offset as isize + rows_delta).clamp(0, max_off as isize) as usize;
+        self.scroll_offset = next;
+    }
+
+    pub fn clamp_selection(&mut self) {
+        if self.items.is_empty() {
+            self.selected_index = 0;
+            self.scroll_offset = 0;
+            self.preview_open = false;
+            self.preview_from_hover = false;
+            self.preview_override_idx = None;
+            self.hover_preview_candidate = None;
+            self.anim.preview_target = 0.0;
+        } else {
+            if self.selected_index >= self.items.len() {
+                self.selected_index = self.items.len() - 1;
+            }
+            if let Some(ov) = self.preview_override_idx {
+                if ov >= self.items.len() {
+                    self.preview_override_idx = None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_item(i: usize) -> ClipboardItem {
+        ClipboardItem {
+            id: format!("id-{i}"),
+            item_type: ItemType::Text,
+            hash: format!("h-{i}"),
+            preview: format!("Item {i}"),
+            text_ref: None,
+            image_ref: None,
+            rich_ref: None,
+            thumb_ref: None,
+            link_url: None,
+            link_title: None,
+            source_app: None,
+            window_title: None,
+            created_at: i as i64,
+            last_used_at: None,
+            use_count: 0,
+            pinned: false,
+            favorite: false,
+            sensitive: false,
+            size_bytes: 10,
+            metadata_json: "{}".into(),
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn collapsed_pill_is_compact_icon_capsule_and_expands_on_toast() {
+        let mut ui = IslandUiModel::default();
+        assert_eq!(ui.current_island_size(), (64.0, 32.0));
+
+        ui.anim.toast_target = 1.0;
+        ui.anim.step(1.0, None, true);
+        assert_eq!(ui.current_island_size().0, 156.0);
+    }
+
+    #[test]
+    fn horizontal_layout_switches_dimensions_and_docks_preview_below() {
+        let mut ui = IslandUiModel::default();
+        ui.layout_mode = LayoutMode::Horizontal;
+        ui.anim.expand_target = 1.0;
+        ui.anim.step(1.0, None, true);
+        assert_eq!(
+            ui.current_island_size(),
+            (
+                IslandUiModel::HORIZ_EXPANDED_WIDTH as f32,
+                IslandUiModel::HORIZ_EXPANDED_HEIGHT as f32
+            )
+        );
+        let (px, py, pw, ph) = ui.preview_rect_logical();
+        assert_eq!(pw, IslandUiModel::HORIZ_PREVIEW_WIDTH as f32);
+        assert_eq!(ph, IslandUiModel::HORIZ_PREVIEW_HEIGHT as f32);
+        assert!(py > IslandUiModel::HORIZ_EXPANDED_HEIGHT as f32);
+        assert!((px - (900.0 - 560.0) * 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn selection_look_ahead_scrolls_before_viewport_edge() {
+        let mut ui = IslandUiModel::default();
+        ui.items = (0..15).map(mock_item).collect();
+        assert_eq!(ui.visible_rows(), 6);
+        for _ in 0..5 {
+            ui.move_selection(1);
+        }
+        assert_eq!(ui.selected_index, 5);
+        assert_eq!(ui.scroll_offset, 1);
+    }
+
+    #[test]
+    fn batch_selection_preserves_click_order() {
+        let mut ui = IslandUiModel::default();
+        ui.toggle_batch_item("b");
+        ui.toggle_batch_item("a");
+        ui.toggle_batch_item("c");
+        ui.toggle_batch_item("a");
+        assert_eq!(ui.batch_selected, vec!["b", "c"]);
+    }
+
+    #[test]
+    fn animation_controller_is_interruptible_and_settles_to_idle() {
+        let mut anim = IslandAnimState::default();
+        anim.expand_target = 1.0;
+        for _ in 0..6 {
+            assert!(anim.step(0.016, Some(100.0), false));
+        }
+        assert!(anim.expand_t > 0.2 && anim.expand_t < 0.7);
+
+        anim.expand_target = 0.0;
+        let mut steps = 0;
+        while anim.step(0.016, Some(100.0), false) && steps < 40 {
+            steps += 1;
+        }
+        assert_eq!(anim.expand_t, 0.0);
+        assert!(!anim.is_animating(Some(100.0)));
+    }
+
+    #[test]
+    fn hover_preview_override_falls_back_to_selection() {
+        let mut ui = IslandUiModel::default();
+        ui.items = (0..5).map(mock_item).collect();
+        ui.selected_index = 1;
+        assert_eq!(ui.preview_item().map(|i| i.id.as_str()), Some("id-1"));
+
+        ui.preview_override_idx = Some(3);
+        assert_eq!(ui.preview_item().map(|i| i.id.as_str()), Some("id-3"));
+
+        ui.move_selection(1);
+        assert_eq!(ui.preview_override_idx, None);
+        assert_eq!(ui.preview_item().map(|i| i.id.as_str()), Some("id-2"));
+    }
+}

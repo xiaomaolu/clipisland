@@ -1,0 +1,35 @@
+name: Windows x64 Build & Acceptance Audit
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Run unit & integration tests
+        run: cargo test --workspace
+      - name: Build Windows x64 Release binary
+        run: cargo build --release -p clipisland-app
+      - name: PRD 11.1 Native Constraint Audit (No Electron / WebView2)
+        shell: pwsh
+        run: |
+          $bin = "target/release/clipisland.exe"
+          if (-not (Test-Path $bin)) { throw "Binary missing" }
+          $sizeMB = [math]::Round((Get-Item $bin).Length / 1MB, 2)
+          Write-Host "Built native clipisland.exe ($sizeMB MB)"
+          $bad = Get-ChildItem target/release -Recurse | Where-Object { $_.Name -match "electron|webview2|libcef" }
+          if ($bad) {
+            throw "PRD violation: forbidden runtime artifact found: $($bad.Name -join ', ')"
+          }
+      - name: Upload ClipIsland x64 Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipisland-windows-x64-portable
+          path: target/release/clipisland.exe

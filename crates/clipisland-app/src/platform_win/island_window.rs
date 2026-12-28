@@ -1,0 +1,2996 @@
+use crate::platform_win::autostart::set_autostart;
+use crate::platform_win::bitmap_cache::D2dBitmapLru;
+use crate::platform_win::clipboard::{
+    attach_listener, detach_listener, read_current_payload, write_file_drop, write_image_png,
+    write_plain_text, write_rich_text, ClipboardFormats,
+};
+use crate::platform_win::dpapi::WindowsDpapiProtector;
+use crate::platform_win::dwm::{disable_dwm_frame, query_process_metrics};
+use crate::platform_win::edge_trigger::{
+    detect_fullscreen_and_rdp, monitor_for_point, MouseEdgeHook, WM_EDGE_CURSOR,
+};
+use crate::platform_win::hotkey::{
+    register_default_hotkeys, unregister_all_hotkeys, HOTKEY_ID_OPEN, HOTKEY_ID_PAUSE,
+};
+use crate::platform_win::icons::{
+    self, create_round_stroke_style, draw_batch, draw_brand_mark, draw_chevron_up, draw_close,
+    draw_eye, draw_item_bare_icon, draw_pause_or_play, draw_pin, draw_rotate, draw_search,
+    draw_settings, draw_star, draw_trash, draw_zoom,
+};
+use crate::platform_win::layered_surface::LayeredD2dSurface;
+use crate::platform_win::settings_window::{
+    close_settings_window, open_settings_window, take_updated_config,
+    WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
+    WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_APPLIED,
+};
+use crate::platform_win::tray::{
+    TrayIcon, MENU_ID_CLEAR, MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON,
+    MENU_ID_OPEN, MENU_ID_PAUSE, MENU_ID_QUIT, MENU_ID_SETTINGS, WM_TRAY_ICON,
+};
+use crate::ui_model::{
+    format_bytes, format_relative_time, lerp, FilterTab, HoverTarget, IslandUiModel, RowAction,
+};
+use clipisland_core::config::{AppConfig, ThemeMode};
+use clipisland_core::model::{ClipboardItem, ItemType};
+use clipisland_core::trigger::{EdgeTriggerStateMachine, IslandVisibility, TriggerAction};
+use clipisland_core::ClipIslandEngine;
+use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::time::Instant;
+use windows::core::{w, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_UP, VK_Z,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    IDC_ARROW, MSG, SW_SHOWNOACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
+};
+
+const TIMER_TRIGGER_TICK: usize = 1;
+const TIMER_FS_CHECK: usize = 2;
+const TIMER_BACKUP: usize = 3;
+const TIMER_ANIM: usize = 4;
+const TIMER_TOAST_HIDE: usize = 5;
+const TIMER_HOVER_PREVIEW_OPEN: usize = 6;
+const TIMER_HOVER_PREVIEW_CLOSE: usize = 7;
+
+struct D2dResources {
+    d2d_factory: ID2D1Factory,
+    _dwrite_factory: IDWriteFactory,
+    surface: LayeredD2dSurface,
+    round_stroke: Option<ID2D1StrokeStyle>,
+    font_body: IDWriteTextFormat,
+    font_card_wrap: IDWriteTextFormat,
+    font_medium: IDWriteTextFormat,
+    font_bold: IDWriteTextFormat,
+    font_small: IDWriteTextFormat,
+    font_small_center: IDWriteTextFormat,
+    font_mono: IDWriteTextFormat,
+}
+
+struct AppRuntime {
+    hwnd: HWND,
+    engine: ClipIslandEngine,
+    ui: IslandUiModel,
+    trigger: EdgeTriggerStateMachine,
+    formats: ClipboardFormats,
+    tray: Option<TrayIcon>,
+    _mouse_hook: Option<MouseEdgeHook>,
+    d2d: Option<D2dResources>,
+    thumb_bitmaps: D2dBitmapLru,
+    preview_bitmaps: D2dBitmapLru,
+    active_monitor: RECT,
+    prev_foreground: HWND,
+    boot_instant: Instant,
+    last_anim_instant: Instant,
+    anim_timer_running: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<AppRuntime>> = const { RefCell::new(None) };
+}
+
+pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinstance = GetModuleHandleW(None)?;
+        let class_name = w!("ClipIslandWindowClass");
+        let app_icon = LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default();
+
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            hIcon: app_icon,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        // True per-pixel alpha layered window (WS_EX_LAYERED) + DWM frame explicitly disabled!
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            class_name,
+            w!("ClipIsland"),
+            WS_POPUP,
+            600,
+            0,
+            IslandUiModel::PILL_ICON_WIDTH + IslandUiModel::SHADOW_PAD_X * 2,
+            IslandUiModel::PILL_HEIGHT
+                + IslandUiModel::SHADOW_PAD_TOP
+                + IslandUiModel::SHADOW_PAD_BOTTOM,
+            None,
+            None,
+            hinstance,
+            None,
+        )?;
+        disable_dwm_frame(hwnd);
+
+        let protector = WindowsDpapiProtector;
+        let mut engine = ClipIslandEngine::open(config.clone(), &protector)?;
+
+        let dark_mode = resolve_dark_mode(&config);
+        let mut ui = IslandUiModel::default();
+        ui.dark_mode = dark_mode;
+        ui.layout_mode = config.appearance.layout_mode;
+        ui.low_power = config.performance.low_power;
+        let page = engine
+            .list(&ui.to_list_query())
+            .unwrap_or(clipisland_core::model::Page {
+                items: Vec::new(),
+                total: 0,
+                query_ms: 0,
+            });
+        ui.items = page.items;
+        ui.total_items = page.total;
+
+        let formats = ClipboardFormats::register();
+        let _ = attach_listener(hwnd);
+        let hk = register_default_hotkeys(hwnd);
+        if !hk.open_registered || !hk.pause_registered {
+            engine.record_error("HOTKEY_CONFLICT");
+        }
+        if config.autostart {
+            let _ = set_autostart(true);
+        }
+        let tray = Some(TrayIcon::install(hwnd, false));
+        let mouse_hook = MouseEdgeHook::install(hwnd);
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let (active_monitor, _) = monitor_for_point(pt);
+
+        let d2d = init_d2d().ok();
+        let trigger = EdgeTriggerStateMachine::new(config.trigger.clone());
+        let now = Instant::now();
+
+        let mut runtime = AppRuntime {
+            hwnd,
+            engine,
+            ui,
+            trigger,
+            formats,
+            tray,
+            _mouse_hook: mouse_hook,
+            d2d,
+            thumb_bitmaps: D2dBitmapLru::new(64),
+            preview_bitmaps: D2dBitmapLru::new(4),
+            active_monitor,
+            prev_foreground: HWND::default(),
+            boot_instant: now,
+            last_anim_instant: now,
+            anim_timer_running: false,
+        };
+        render_and_present(&mut runtime);
+
+        APP.with(|slot| *slot.borrow_mut() = Some(runtime));
+
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetTimer(hwnd, TIMER_TRIGGER_TICK, 36, None);
+        let _ = SetTimer(hwnd, TIMER_FS_CHECK, 1500, None);
+        let _ = SetTimer(hwnd, TIMER_BACKUP, 300_000, None);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        close_settings_window();
+        APP.with(|slot| {
+            if let Some(rt) = slot.borrow_mut().take() {
+                detach_listener(rt.hwnd);
+                unregister_all_hotkeys(rt.hwnd);
+                let _ = KillTimer(rt.hwnd, TIMER_TRIGGER_TICK);
+                let _ = KillTimer(rt.hwnd, TIMER_FS_CHECK);
+                let _ = KillTimer(rt.hwnd, TIMER_BACKUP);
+                let _ = KillTimer(rt.hwnd, TIMER_TOAST_HIDE);
+                if rt.anim_timer_running {
+                    let _ = KillTimer(rt.hwnd, TIMER_ANIM);
+                }
+                let _ = rt.engine.create_backup();
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Defaults to macOS Dynamic Island obsidian dark aesthetic unless user explicitly chooses Light.
+fn resolve_dark_mode(config: &AppConfig) -> bool {
+    !matches!(config.appearance.theme, ThemeMode::Light)
+}
+
+fn attach_ellipsis(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat) {
+    unsafe {
+        if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(fmt) {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = fmt.SetTrimming(&trimming, &sign);
+        }
+    }
+}
+
+fn init_d2d() -> windows::core::Result<D2dResources> {
+    unsafe {
+        let d2d_factory: ID2D1Factory =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+        let surface = LayeredD2dSurface::new(&d2d_factory, 320, 80)?;
+        let round_stroke = create_round_stroke_style(&d2d_factory);
+
+        let font_body = dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            13.0,
+            w!("zh-CN"),
+        )?;
+        let _ = font_body.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = font_body.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        attach_ellipsis(&dwrite_factory, &font_body);
+
+        let font_card_wrap = dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.5,
+            w!("zh-CN"),
+        )?;
+        let _ = font_card_wrap.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let _ = font_card_wrap.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = font_card_wrap.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        attach_ellipsis(&dwrite_factory, &font_card_wrap);
+
+        let font_medium = dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable"),
+            None,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            13.0,
+            w!("zh-CN"),
+        )?;
+        let _ = font_medium.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        attach_ellipsis(&dwrite_factory, &font_medium);
+
+        let font_bold = dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable"),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            13.5,
+            w!("zh-CN"),
+        )?;
+        let _ = font_bold.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        attach_ellipsis(&dwrite_factory, &font_bold);
+
+        let font_small = dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.0,
+            w!("zh-CN"),
+        )?;
+        let _ = font_small.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        attach_ellipsis(&dwrite_factory, &font_small);
+
+        let font_small_center = dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable"),
+            None,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.0,
+            w!("zh-CN"),
+        )?;
+        let _ = font_small_center.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = font_small_center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = font_small_center.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        attach_ellipsis(&dwrite_factory, &font_small_center);
+
+        let font_mono = dwrite_factory.CreateTextFormat(
+            w!("Cascadia Mono"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.5,
+            w!("zh-CN"),
+        )?;
+        let _ = font_mono.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+
+        Ok(D2dResources {
+            d2d_factory,
+            _dwrite_factory: dwrite_factory,
+            surface,
+            round_stroke,
+            font_body,
+            font_card_wrap,
+            font_medium,
+            font_bold,
+            font_small,
+            font_small_center,
+            font_mono,
+        })
+    }
+}
+
+fn dpi_scale(hwnd: HWND) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
+}
+
+fn ensure_anim_timer(rt: &mut AppRuntime) {
+    let paused = rt.engine.is_paused();
+    let fs = rt.engine.runtime_state().fullscreen_detected;
+    let sel_y = rt.ui.selected_row_target_y(paused, fs);
+    let instant = rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
+
+    if instant {
+        rt.ui.anim.step(1.0, sel_y, true);
+        stop_anim_timer(rt);
+        render_and_present(rt);
+        return;
+    }
+
+    if rt.ui.anim.is_animating(sel_y) {
+        if !rt.anim_timer_running {
+            rt.last_anim_instant = Instant::now();
+            unsafe {
+                let _ = SetTimer(rt.hwnd, TIMER_ANIM, 16, None);
+            }
+            rt.anim_timer_running = true;
+        }
+    } else {
+        stop_anim_timer(rt);
+    }
+}
+
+fn stop_anim_timer(rt: &mut AppRuntime) {
+    if rt.anim_timer_running {
+        unsafe {
+            let _ = KillTimer(rt.hwnd, TIMER_ANIM);
+        }
+        rt.anim_timer_running = false;
+    }
+}
+
+fn refresh_list(rt: &mut AppRuntime) {
+    if let Ok(page) = rt.engine.list(&rt.ui.to_list_query()) {
+        rt.ui.items = page.items;
+        rt.ui.total_items = page.total;
+        rt.ui.clamp_selection();
+        refresh_preview_data(rt);
+    }
+}
+
+fn is_sensitive_locked(rt: &AppRuntime, item: &ClipboardItem) -> bool {
+    item.sensitive
+        && rt.engine.config().privacy.mask_by_default
+        && !rt.ui.revealed_sensitive.contains(&item.id)
+}
+
+fn refresh_preview_data(rt: &mut AppRuntime) {
+    if !rt.ui.preview_open {
+        rt.ui.preview_text = None;
+        return;
+    }
+    let Some(item) = rt.ui.preview_item().cloned() else {
+        rt.ui.preview_text = None;
+        return;
+    };
+    if is_sensitive_locked(rt, &item) {
+        rt.ui.preview_text = None;
+        return;
+    }
+
+    let text = match item.item_type {
+        ItemType::Text | ItemType::Rich => rt
+            .engine
+            .preview_text(&item.id)
+            .map(|p| {
+                if p.truncated {
+                    format!(
+                        "{}\n\n[仅显示前 {} 字符，总计 {}]",
+                        p.content,
+                        p.char_count,
+                        format_bytes(p.total_bytes)
+                    )
+                } else {
+                    p.content
+                }
+            })
+            .unwrap_or(item.preview),
+        ItemType::Link => rt
+            .engine
+            .preview_link(&item.id)
+            .map(|p| format!("{}\n\nMarkdown 链接：\n{}", p.url, p.markdown))
+            .unwrap_or(item.preview),
+        ItemType::File => rt
+            .engine
+            .preview_files(&item.id)
+            .map(|fp| {
+                fp.files
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "{}  [{}]\n{}  ({})",
+                            f.name,
+                            if f.exists { "有效" } else { "已移动/删除" },
+                            f.path,
+                            format_bytes(f.size as usize)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+            .unwrap_or(item.preview),
+        ItemType::Image => format!("{}  {}", item.preview, format_bytes(item.size_bytes)),
+    };
+    rt.ui.preview_text = Some(text);
+}
+
+fn copy_selected_item(rt: &mut AppRuntime, plain_alt: bool) {
+    let Some(item) = rt.ui.selected_item().cloned() else {
+        return;
+    };
+    copy_item(rt, item, plain_alt);
+}
+
+fn copy_item(rt: &mut AppRuntime, item: ClipboardItem, plain_alt: bool) {
+    let ok = match item.item_type {
+        ItemType::Image => rt
+            .engine
+            .read_copy_image_png(&item.id)
+            .map(|png| write_image_png(rt.hwnd, &rt.formats, &png))
+            .unwrap_or(false),
+        ItemType::File => {
+            let paths: Vec<String> = item.files.iter().map(|f| f.path.clone()).collect();
+            if plain_alt {
+                write_plain_text(rt.hwnd, &rt.formats, &paths.join("\n"))
+            } else {
+                write_file_drop(rt.hwnd, &rt.formats, &paths)
+            }
+        }
+        ItemType::Link => {
+            if plain_alt {
+                let md = rt
+                    .engine
+                    .preview_link(&item.id)
+                    .map(|p| p.markdown)
+                    .unwrap_or_else(|_| item.preview.clone());
+                write_plain_text(rt.hwnd, &rt.formats, &md)
+            } else {
+                let url = item.link_url.clone().unwrap_or(item.preview.clone());
+                write_plain_text(rt.hwnd, &rt.formats, &url)
+            }
+        }
+        ItemType::Rich => {
+            let plain = rt
+                .engine
+                .read_copy_text(&item.id)
+                .unwrap_or_else(|_| item.preview.clone());
+            if plain_alt {
+                write_plain_text(rt.hwnd, &rt.formats, &plain)
+            } else if let Ok(Some((ext, body))) = rt.engine.read_copy_rich(&item.id) {
+                write_rich_text(rt.hwnd, &rt.formats, &plain, &ext, &body)
+            } else {
+                write_plain_text(rt.hwnd, &rt.formats, &plain)
+            }
+        }
+        ItemType::Text => rt
+            .engine
+            .read_copy_text(&item.id)
+            .map(|t| write_plain_text(rt.hwnd, &rt.formats, &t))
+            .unwrap_or(false),
+    };
+
+    if ok {
+        let _ = rt.engine.mark_used(&item.id);
+        let msg = if plain_alt { "已复制纯文本" } else { "已复制" };
+        if !rt.ui.preview_pinned {
+            collapse_to_pill(rt);
+            trigger_pill_toast(rt, msg);
+        } else {
+            rt.ui.toast_message = Some(msg.into());
+            render_and_present(rt);
+        }
+    } else {
+        rt.engine.record_error("CLIPBOARD_WRITE_BUSY");
+    }
+}
+
+/// Briefly expands the compact 64x32 icon pill into a 156x32 macOS Live-Activity toast
+/// for 1.4s, then smoothly retracts back into the pure icon capsule.
+fn trigger_pill_toast(rt: &mut AppRuntime, message: &str) {
+    rt.ui.toast_message = Some(message.to_string());
+    rt.ui.anim.toast_target = 1.0;
+    unsafe {
+        let _ = SetTimer(rt.hwnd, TIMER_TOAST_HIDE, 1400, None);
+    }
+    ensure_anim_timer(rt);
+    render_and_present(rt);
+}
+
+fn delete_item_with_undo(rt: &mut AppRuntime, id: &str) {
+    if rt.engine.delete_with_undo(id).is_ok() {
+        rt.ui.undo_banner_active = true;
+        rt.ui.toast_message = Some("已删除 1 条记录".into());
+        refresh_list(rt);
+        render_and_present(rt);
+    }
+}
+
+fn trigger_undo_delete(rt: &mut AppRuntime) {
+    if let Ok(Some(_)) = rt.engine.undo_last_delete() {
+        rt.ui.undo_banner_active = false;
+        rt.ui.toast_message = Some("已撤销删除".into());
+        refresh_list(rt);
+        render_and_present(rt);
+    }
+}
+
+fn cancel_hover_preview_timers(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_HOVER_PREVIEW_OPEN);
+        let _ = KillTimer(hwnd, TIMER_HOVER_PREVIEW_CLOSE);
+    }
+}
+
+fn set_preview_open(rt: &mut AppRuntime, open: bool) {
+    cancel_hover_preview_timers(rt.hwnd);
+    rt.ui.hover_preview_candidate = None;
+    rt.ui.preview_from_hover = false;
+    rt.ui.preview_override_idx = None;
+    rt.ui.preview_open = open;
+    if !open {
+        rt.ui.preview_pinned = false;
+        rt.trigger.set_interaction_locks(false, false);
+    }
+    rt.ui.anim.preview_target = if open { 1.0 } else { 0.0 };
+    refresh_preview_data(rt);
+    ensure_anim_timer(rt);
+    render_and_present(rt);
+}
+
+/// Manages hover-to-zoom image preview:
+/// - Hovering an Image row/card opens an enlarged Preview Popover after a brief 180ms dwell.
+/// - Switching between Image items while already hover-previewing updates instantly (0ms).
+/// - Moving into the Preview Popover keeps it open (supports wheel zoom, rotate, save, copy).
+/// - Moving away closes smoothly after a 160ms grace period; manual or pinned previews are never auto-closed.
+fn handle_hover_image_zoom(rt: &mut AppRuntime, next_hover: HoverTarget) {
+    if rt.ui.visibility != IslandVisibility::Expanded || rt.ui.batch_mode {
+        return;
+    }
+    if rt.ui.preview_pinned || (rt.ui.preview_open && !rt.ui.preview_from_hover) {
+        return;
+    }
+
+    if let HoverTarget::Row(idx) = next_hover {
+        let is_image = rt
+            .ui
+            .items
+            .get(idx)
+            .map(|i| i.item_type == ItemType::Image)
+            .unwrap_or(false);
+        if is_image {
+            unsafe {
+                let _ = KillTimer(rt.hwnd, TIMER_HOVER_PREVIEW_CLOSE);
+            }
+            if rt.ui.preview_open && rt.ui.preview_from_hover {
+                if rt.ui.preview_override_idx != Some(idx) {
+                    rt.ui.preview_override_idx = Some(idx);
+                    rt.ui.preview_zoom = 1.0;
+                    rt.ui.preview_rotation = 0;
+                    refresh_preview_data(rt);
+                    render_and_present(rt);
+                }
+            } else if rt.ui.hover_preview_candidate != Some(idx) {
+                rt.ui.hover_preview_candidate = Some(idx);
+                unsafe {
+                    let _ = SetTimer(rt.hwnd, TIMER_HOVER_PREVIEW_OPEN, 180, None);
+                }
+            }
+            return;
+        }
+    }
+
+    if next_hover.is_preview() {
+        cancel_hover_preview_timers(rt.hwnd);
+        rt.ui.hover_preview_candidate = None;
+        return;
+    }
+
+    // Cursor moved onto a non-image row, action icon, header, or gap
+    unsafe {
+        let _ = KillTimer(rt.hwnd, TIMER_HOVER_PREVIEW_OPEN);
+    }
+    rt.ui.hover_preview_candidate = None;
+    if rt.ui.preview_open && rt.ui.preview_from_hover {
+        unsafe {
+            let _ = SetTimer(rt.hwnd, TIMER_HOVER_PREVIEW_CLOSE, 160, None);
+        }
+    }
+}
+
+fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
+    let started = Instant::now();
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && fg != rt.hwnd {
+            rt.prev_foreground = fg;
+        }
+        let _ = KillTimer(rt.hwnd, TIMER_TOAST_HIDE);
+    }
+    cancel_hover_preview_timers(rt.hwnd);
+    rt.ui.visibility = IslandVisibility::Expanded;
+    rt.ui.anim.expand_target = 1.0;
+    rt.ui.anim.toast_target = 0.0;
+    rt.ui.anim.pill_hover_target = 0.0;
+    rt.ui.anim.cue_target = 0.0;
+    rt.ui.toast_message = None;
+    rt.trigger.set_visibility(IslandVisibility::Expanded);
+    refresh_list(rt);
+    ensure_anim_timer(rt);
+    render_and_present(rt);
+    if acquire_focus {
+        unsafe {
+            let _ = SetForegroundWindow(rt.hwnd);
+        }
+    }
+    rt.engine
+        .record_trigger_latency(started.elapsed().as_millis() as u64);
+}
+
+fn collapse_to_pill(rt: &mut AppRuntime) {
+    cancel_hover_preview_timers(rt.hwnd);
+    rt.ui.visibility = IslandVisibility::Pill;
+    rt.ui.preview_open = false;
+    rt.ui.preview_pinned = false;
+    rt.ui.preview_from_hover = false;
+    rt.ui.preview_override_idx = None;
+    rt.ui.hover_preview_candidate = None;
+    rt.ui.hover = HoverTarget::None;
+    rt.ui.clear_batch();
+    rt.ui.anim.expand_target = 0.0;
+    rt.ui.anim.preview_target = 0.0;
+    rt.ui.anim.pill_hover_target = 0.0;
+    rt.ui.anim.cue_target = 0.0;
+    rt.trigger.set_visibility(IslandVisibility::Pill);
+    rt.trigger.set_interaction_locks(false, false);
+    ensure_anim_timer(rt);
+    render_and_present(rt);
+    if !rt.prev_foreground.0.is_null() {
+        unsafe {
+            let _ = SetForegroundWindow(rt.prev_foreground);
+        }
+    }
+}
+
+fn open_settings_from_runtime(rt: &AppRuntime) {
+    let (ws, handles) = query_process_metrics();
+    let perf = rt.engine.perf_snapshot(ws, handles);
+    open_settings_window(rt.hwnd, rt.engine.config().clone(), perf);
+}
+
+fn is_key_down(vk: u16) -> bool {
+    unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Converts window-client physical coords into Island-local logical DIPs (subtracting shadow margin).
+fn to_panel_coords(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
+    let scale = dpi_scale(hwnd);
+    let lx = (lparam.0 & 0xFFFF) as i16 as f32 / scale - IslandUiModel::SHADOW_PAD_X as f32;
+    let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale - IslandUiModel::SHADOW_PAD_TOP as f32;
+    (lx, ly)
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CLIPBOARDUPDATE => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    if let Some(payload) = read_current_payload(hwnd, &rt.formats) {
+                        if let Ok(Some(item)) = rt.engine.ingest(payload) {
+                            rt.ui.undo_banner_active = false;
+                            refresh_list(rt);
+                            if rt.ui.visibility == IslandVisibility::Pill {
+                                let tag = match item.item_type {
+                                    ItemType::Image => "已记录截图",
+                                    ItemType::Link => "已记录链接",
+                                    ItemType::File => "已记录文件",
+                                    _ => "已记录",
+                                };
+                                trigger_pill_toast(rt, tag);
+                            } else {
+                                render_and_present(rt);
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_EDGE_CURSOR => {
+            let raw = lparam.0 as usize;
+            let x = (raw & 0xFFFF) as u16 as i16 as i32;
+            let y = ((raw >> 16) & 0xFFFF) as u16 as i16 as i32;
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    let pt = POINT { x, y };
+                    let (mon_rect, rel_y) = monitor_for_point(pt);
+                    let mut wr = RECT::default();
+                    let scale = dpi_scale(hwnd);
+                    let pad_x = (IslandUiModel::SHADOW_PAD_X as f32 * scale) as i32;
+                    let pad_top = (IslandUiModel::SHADOW_PAD_TOP as f32 * scale) as i32;
+                    let pad_bot = (IslandUiModel::SHADOW_PAD_BOTTOM as f32 * scale) as i32;
+                    let inside = GetWindowRect(hwnd, &mut wr).is_ok()
+                        && x >= wr.left + pad_x
+                        && x <= wr.right - pad_x
+                        && y >= wr.top + pad_top
+                        && y <= wr.bottom - pad_bot;
+
+                    // Gentle breathing hover when cursor rests on the compact icon pill
+                    if rt.ui.visibility == IslandVisibility::Pill {
+                        let next_hover = if inside { 1.0 } else { 0.0 };
+                        if (rt.ui.anim.pill_hover_target - next_hover).abs() > 0.01 {
+                            rt.ui.anim.pill_hover_target = next_hover;
+                            ensure_anim_timer(rt);
+                        }
+                    } else if !inside {
+                        // Cursor left the expanded island/preview completely: clear hover & close hover-preview after grace period
+                        if rt.ui.hover != HoverTarget::None {
+                            rt.ui.hover = HoverTarget::None;
+                            render_and_present(rt);
+                        }
+                        if rt.ui.hover_preview_candidate.is_some() {
+                            let _ = KillTimer(hwnd, TIMER_HOVER_PREVIEW_OPEN);
+                            rt.ui.hover_preview_candidate = None;
+                        }
+                        if rt.ui.preview_open && rt.ui.preview_from_hover && !rt.ui.preview_pinned {
+                            let _ = SetTimer(hwnd, TIMER_HOVER_PREVIEW_CLOSE, 160, None);
+                        }
+                    }
+
+                    let now = rt.boot_instant.elapsed().as_millis() as u64;
+                    match rt.trigger.on_cursor_move(x, rel_y, inside, now) {
+                        TriggerAction::ShowMicroCue => {
+                            rt.active_monitor = mon_rect;
+                            rt.ui.anim.cue_target = 1.0;
+                            ensure_anim_timer(rt);
+                        }
+                        TriggerAction::HideMicroCue => {
+                            rt.ui.anim.cue_target = 0.0;
+                            ensure_anim_timer(rt);
+                        }
+                        TriggerAction::Expand { .. } => {
+                            rt.active_monitor = mon_rect;
+                            expand_island(rt, false);
+                        }
+                        TriggerAction::CollapseToPill => collapse_to_pill(rt),
+                        TriggerAction::None => {}
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETTINGS_APPLIED => {
+            if let Some(next_cfg) = take_updated_config() {
+                APP.with(|slot| {
+                    if let Some(ref mut rt) = *slot.borrow_mut() {
+                        let protector = WindowsDpapiProtector;
+                        if rt.engine.update_config(next_cfg.clone(), &protector).is_ok() {
+                            let _ = set_autostart(next_cfg.autostart);
+                            rt.trigger.update_config(next_cfg.trigger.clone());
+                            rt.ui.dark_mode = resolve_dark_mode(&next_cfg);
+                            rt.ui.layout_mode = next_cfg.appearance.layout_mode;
+                            rt.ui.low_power = next_cfg.performance.low_power;
+                            rt.ui.scroll_offset = 0;
+                            rt.ui.anim.sel_y_initialized = false;
+                            rt.thumb_bitmaps.clear();
+                            rt.preview_bitmaps.clear();
+                            refresh_list(rt);
+                            render_and_present(rt);
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGS_ACTION_REBUILD_FTS => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    let _ = rt.engine.rebuild_index();
+                    trigger_pill_toast(rt, "已重建索引");
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETTINGS_ACTION_CLEAR_THUMBS => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    let _ = rt.engine.clear_thumb_cache();
+                    rt.thumb_bitmaps.clear();
+                    rt.preview_bitmaps.clear();
+                    trigger_pill_toast(rt, "已清空缓存");
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETTINGS_ACTION_EXPORT_CSV => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    let _ = rt.engine.export_csv(None);
+                    trigger_pill_toast(rt, "已导出 CSV");
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let id = wparam.0;
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    if id == TIMER_ANIM {
+                        let now = Instant::now();
+                        let dt = (now - rt.last_anim_instant).as_secs_f32();
+                        rt.last_anim_instant = now;
+                        let paused = rt.engine.is_paused();
+                        let fs = rt.engine.runtime_state().fullscreen_detected;
+                        let sel_y = rt.ui.selected_row_target_y(paused, fs);
+                        let instant =
+                            rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
+                        let still_going = rt.ui.anim.step(dt, sel_y, instant);
+                        render_and_present(rt);
+                        if !still_going {
+                            stop_anim_timer(rt);
+                        }
+                    } else if id == TIMER_TOAST_HIDE {
+                        let _ = KillTimer(hwnd, TIMER_TOAST_HIDE);
+                        rt.ui.anim.toast_target = 0.0;
+                        ensure_anim_timer(rt);
+                    } else if id == TIMER_HOVER_PREVIEW_OPEN {
+                        let _ = KillTimer(hwnd, TIMER_HOVER_PREVIEW_OPEN);
+                        if rt.ui.visibility == IslandVisibility::Expanded && !rt.ui.batch_mode {
+                            if let Some(idx) = rt.ui.hover_preview_candidate.take() {
+                                let still_same = rt.ui.hover == HoverTarget::Row(idx);
+                                let is_img = rt
+                                    .ui
+                                    .items
+                                    .get(idx)
+                                    .map(|i| i.item_type == ItemType::Image)
+                                    .unwrap_or(false);
+                                if still_same && is_img && !rt.ui.preview_pinned {
+                                    rt.ui.preview_open = true;
+                                    rt.ui.preview_from_hover = true;
+                                    rt.ui.preview_override_idx = Some(idx);
+                                    rt.ui.preview_zoom = 1.0;
+                                    rt.ui.preview_rotation = 0;
+                                    rt.ui.anim.preview_target = 1.0;
+                                    refresh_preview_data(rt);
+                                    ensure_anim_timer(rt);
+                                    render_and_present(rt);
+                                }
+                            }
+                        }
+                    } else if id == TIMER_HOVER_PREVIEW_CLOSE {
+                        let _ = KillTimer(hwnd, TIMER_HOVER_PREVIEW_CLOSE);
+                        if rt.ui.preview_open
+                            && rt.ui.preview_from_hover
+                            && !rt.ui.preview_pinned
+                            && !rt.ui.hover.is_preview()
+                        {
+                            let hovered_img = matches!(rt.ui.hover, HoverTarget::Row(i) if rt.ui.items.get(i).map(|x| x.item_type == ItemType::Image).unwrap_or(false));
+                            if !hovered_img {
+                                rt.ui.preview_open = false;
+                                rt.ui.preview_from_hover = false;
+                                rt.ui.preview_override_idx = None;
+                                rt.ui.anim.preview_target = 0.0;
+                                ensure_anim_timer(rt);
+                                render_and_present(rt);
+                            }
+                        }
+                    } else if id == TIMER_TRIGGER_TICK {
+                        let now = rt.boot_instant.elapsed().as_millis() as u64;
+                        match rt.trigger.on_tick(0, now) {
+                            TriggerAction::Expand { .. } => {
+                                let mut pt = POINT::default();
+                                let _ = GetCursorPos(&mut pt);
+                                rt.active_monitor = monitor_for_point(pt).0;
+                                expand_island(rt, false);
+                            }
+                            TriggerAction::CollapseToPill => collapse_to_pill(rt),
+                            _ => {}
+                        }
+                    } else if id == TIMER_FS_CHECK {
+                        let (fs, rdp) = detect_fullscreen_and_rdp(hwnd);
+                        rt.trigger.set_environment(fs, rdp);
+                        rt.engine.set_fullscreen_detected(fs);
+                        let (ws, handles) = query_process_metrics();
+                        let _ = rt.engine.perf_snapshot(ws, handles);
+                    } else if id == TIMER_BACKUP {
+                        let _ = rt.engine.create_backup();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    let id = wparam.0 as i32;
+                    if id == HOTKEY_ID_OPEN {
+                        if rt.ui.visibility == IslandVisibility::Expanded {
+                            collapse_to_pill(rt);
+                        } else {
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            rt.active_monitor = monitor_for_point(pt).0;
+                            expand_island(rt, true);
+                        }
+                    } else if id == HOTKEY_ID_PAUSE {
+                        let next = !rt.engine.is_paused();
+                        rt.engine.set_paused(next);
+                        if let Some(ref tray) = rt.tray {
+                            tray.update_status(next);
+                        }
+                        render_and_present(rt);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            if lparam.0 as u32 == WM_RBUTTONUP {
+                APP.with(|slot| {
+                    if let Some(ref rt) = *slot.borrow() {
+                        if let Some(ref tray) = rt.tray {
+                            tray.show_context_menu(rt.engine.is_paused());
+                        }
+                    }
+                });
+            } else if lparam.0 as u32 == WM_LBUTTONDOWN {
+                APP.with(|slot| {
+                    if let Some(ref mut rt) = *slot.borrow_mut() {
+                        expand_island(rt, true);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    match cmd {
+                        MENU_ID_OPEN => expand_island(rt, true),
+                        MENU_ID_PAUSE => {
+                            let next = !rt.engine.is_paused();
+                            rt.engine.set_paused(next);
+                            if let Some(ref tray) = rt.tray {
+                                tray.update_status(next);
+                            }
+                            render_and_present(rt);
+                        }
+                        MENU_ID_SETTINGS => open_settings_from_runtime(rt),
+                        MENU_ID_EXPORT_JSON => {
+                            let _ = rt.engine.export_json();
+                        }
+                        MENU_ID_EXPORT_CSV => {
+                            let _ = rt.engine.export_csv(None);
+                        }
+                        MENU_ID_EXPORT_IMAGES => {
+                            let _ = rt.engine.export_images_bundle(None);
+                        }
+                        MENU_ID_CLEAR => {
+                            let _ = rt.engine.clear_all(false);
+                            rt.thumb_bitmaps.clear();
+                            rt.preview_bitmaps.clear();
+                            refresh_list(rt);
+                            render_and_present(rt);
+                        }
+                        MENU_ID_QUIT => PostQuitMessage(0),
+                        _ => {}
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = to_panel_coords(hwnd, lparam);
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    handle_left_click(rt, x, y);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = to_panel_coords(hwnd, lparam);
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    let next_hover = hit_test_hover(rt, x, y);
+                    let changed = rt.ui.hover != next_hover;
+                    if changed {
+                        rt.ui.hover = next_hover;
+                        render_and_present(rt);
+                    }
+                    handle_hover_image_zoom(rt, next_hover);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    if rt.ui.visibility == IslandVisibility::Expanded {
+                        let zooming_preview = rt.ui.preview_open
+                            && rt.ui.hover.is_preview()
+                            && rt
+                                .ui
+                                .preview_item()
+                                .map(|i| i.item_type == ItemType::Image)
+                                .unwrap_or(false);
+                        if zooming_preview {
+                            let step = if delta > 0 { 0.15 } else { -0.15 };
+                            rt.ui.preview_zoom = (rt.ui.preview_zoom + step).clamp(0.5, 2.5);
+                            render_and_present(rt);
+                        } else {
+                            rt.ui.scroll_by(if delta > 0 { -1 } else { 1 });
+                            ensure_anim_timer(rt);
+                            render_and_present(rt);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    if rt.ui.visibility != IslandVisibility::Expanded {
+                        return;
+                    }
+                    if vk == VK_Z.0 && is_key_down(VK_CONTROL.0) && rt.engine.can_undo_delete() {
+                        trigger_undo_delete(rt);
+                        return;
+                    }
+                    if vk == VK_ESCAPE.0 {
+                        if rt.ui.preview_open {
+                            set_preview_open(rt, false);
+                        } else if rt.ui.batch_mode {
+                            rt.ui.clear_batch();
+                            render_and_present(rt);
+                        } else {
+                            collapse_to_pill(rt);
+                        }
+                    } else if vk == VK_DOWN.0 || vk == VK_RIGHT.0 {
+                        rt.ui.move_selection(1);
+                        refresh_preview_data(rt);
+                        ensure_anim_timer(rt);
+                        render_and_present(rt);
+                    } else if vk == VK_UP.0 || vk == VK_LEFT.0 {
+                        rt.ui.move_selection(-1);
+                        refresh_preview_data(rt);
+                        ensure_anim_timer(rt);
+                        render_and_present(rt);
+                    } else if vk == VK_RETURN.0 {
+                        copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                    } else if vk == VK_DELETE.0 && rt.ui.search_query.is_empty() {
+                        if let Some(item) = rt.ui.selected_item().cloned() {
+                            delete_item_with_undo(rt, &item.id);
+                        }
+                    } else if vk == VK_SPACE.0 && rt.ui.search_query.is_empty() {
+                        set_preview_open(rt, !rt.ui.preview_open);
+                    } else if vk == VK_BACK.0 && !rt.ui.search_query.is_empty() {
+                        rt.ui.search_query.pop();
+                        refresh_list(rt);
+                        render_and_present(rt);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if !ch.is_control() {
+                    APP.with(|slot| {
+                        if let Some(ref mut rt) = *slot.borrow_mut() {
+                            if rt.ui.visibility == IslandVisibility::Expanded {
+                                rt.ui.search_query.push(ch);
+                                refresh_list(rt);
+                                render_and_present(rt);
+                            }
+                        }
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    render_and_present(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
+    if rt.ui.visibility != IslandVisibility::Expanded || rt.ui.anim.expand_t < 0.85 {
+        return HoverTarget::None;
+    }
+
+    let (ew, eh) = rt.ui.expanded_size();
+    let horiz = rt.ui.is_horizontal();
+    let paused = rt.engine.is_paused();
+    let fs = rt.engine.runtime_state().fullscreen_detected;
+    let has_banner = rt.ui.has_status_banner(paused, fs);
+
+    // 1. Header icons (+ inline filter tabs & sort in Horizontal mode)
+    if x >= 0.0 && x < ew && y >= 0.0 && y < IslandUiModel::HEADER_HEIGHT {
+        if x >= ew - 38.0 && x <= ew - 10.0 {
+            return HoverTarget::HeaderCollapse;
+        }
+        if x >= ew - 70.0 && x <= ew - 42.0 {
+            return HoverTarget::HeaderSettings;
+        }
+        if x >= ew - 102.0 && x <= ew - 74.0 {
+            return HoverTarget::HeaderBatch;
+        }
+        if x >= ew - 134.0 && x <= ew - 106.0 {
+            return HoverTarget::HeaderPause;
+        }
+        if horiz {
+            if x >= 644.0 && x <= 748.0 {
+                return HoverTarget::SortBtn;
+            }
+            if x >= 286.0 && x < 286.0 + 58.0 * FilterTab::ALL.len() as f32 {
+                let idx = ((x - 286.0) / 58.0).floor() as usize;
+                if idx < FilterTab::ALL.len() {
+                    return HoverTarget::FilterTab(idx);
+                }
+            }
+        }
+        return HoverTarget::None;
+    }
+
+    // 2. Status Banner
+    if has_banner
+        && x >= 0.0
+        && x < ew
+        && y >= IslandUiModel::HEADER_HEIGHT
+        && y < IslandUiModel::HEADER_HEIGHT + IslandUiModel::BANNER_HEIGHT
+    {
+        if rt.ui.undo_banner_active && x >= ew - 104.0 {
+            return HoverTarget::BannerUndo;
+        }
+        return HoverTarget::None;
+    }
+
+    // 3. Filter strip (Vertical mode only; in Horizontal mode tabs live inside Header)
+    if !horiz {
+        let filter_top = IslandUiModel::HEADER_HEIGHT
+            + if has_banner {
+                IslandUiModel::BANNER_HEIGHT
+            } else {
+                0.0
+            };
+        if x >= 0.0 && x < ew && y >= filter_top && y < filter_top + IslandUiModel::FILTER_HEIGHT {
+            if x >= ew - 74.0 {
+                return HoverTarget::SortBtn;
+            }
+            let usable = ew - 84.0;
+            let tab_w = usable / FilterTab::ALL.len() as f32;
+            let idx = ((x - 10.0) / tab_w).floor() as isize;
+            if idx >= 0 && (idx as usize) < FilterTab::ALL.len() {
+                return HoverTarget::FilterTab(idx as usize);
+            }
+            return HoverTarget::None;
+        }
+    }
+
+    // 4. Content area: Horizontal 4-Card Shelf OR Vertical List Rows
+    let list_top = rt.ui.list_top_y(paused, fs);
+    let list_bottom = eh - IslandUiModel::FOOTER_HEIGHT;
+    if horiz {
+        let cy = list_top + 10.0;
+        let cy_bot = list_bottom - 10.0;
+        if y >= cy && y <= cy_bot && x >= IslandUiModel::HORIZ_CARD_PAD_X {
+            let stride = IslandUiModel::HORIZ_CARD_WIDTH + IslandUiModel::HORIZ_CARD_GAP;
+            let rel_x = x - IslandUiModel::HORIZ_CARD_PAD_X;
+            let col = (rel_x / stride).floor() as usize;
+            let in_card_x = rel_x - col as f32 * stride;
+            if col < IslandUiModel::HORIZ_VISIBLE_CARDS
+                && in_card_x <= IslandUiModel::HORIZ_CARD_WIDTH
+            {
+                let idx = rt.ui.scroll_offset + col;
+                if idx < rt.ui.items.len() {
+                    if !rt.ui.batch_mode && y >= cy_bot - 34.0 && y <= cy_bot - 4.0 {
+                        let cw = IslandUiModel::HORIZ_CARD_WIDTH;
+                        if in_card_x >= cw - 30.0 && in_card_x <= cw - 6.0 {
+                            return HoverTarget::RowAction(idx, RowAction::Delete);
+                        }
+                        if in_card_x >= cw - 56.0 && in_card_x <= cw - 32.0 {
+                            return HoverTarget::RowAction(idx, RowAction::Favorite);
+                        }
+                        if in_card_x >= cw - 82.0 && in_card_x <= cw - 58.0 {
+                            return HoverTarget::RowAction(idx, RowAction::Pin);
+                        }
+                        if in_card_x >= cw - 108.0 && in_card_x <= cw - 84.0 {
+                            return HoverTarget::RowAction(idx, RowAction::Preview);
+                        }
+                    }
+                    return HoverTarget::Row(idx);
+                }
+            }
+        }
+    } else if x >= 8.0 && x <= ew - 8.0 && y >= list_top && y < list_bottom {
+        let row = ((y - list_top) / IslandUiModel::ROW_HEIGHT).floor() as usize;
+        let idx = rt.ui.scroll_offset + row;
+        if idx < rt.ui.items.len() {
+            if !rt.ui.batch_mode {
+                if x >= ew - 40.0 && x <= ew - 14.0 {
+                    return HoverTarget::RowAction(idx, RowAction::Delete);
+                }
+                if x >= ew - 68.0 && x <= ew - 42.0 {
+                    return HoverTarget::RowAction(idx, RowAction::Favorite);
+                }
+                if x >= ew - 96.0 && x <= ew - 70.0 {
+                    return HoverTarget::RowAction(idx, RowAction::Pin);
+                }
+                if x >= ew - 124.0 && x <= ew - 98.0 {
+                    return HoverTarget::RowAction(idx, RowAction::Preview);
+                }
+            }
+            return HoverTarget::Row(idx);
+        }
+    }
+
+    // 5. Preview popover hit-testing (unified for Vertical right-dock & Horizontal bottom-dock)
+    let (px, py, pw, ph) = rt.ui.preview_rect_logical();
+    if rt.ui.preview_open && x >= px && x <= px + pw && y >= py && y <= py + ph {
+        let ly = y - py;
+        if ly < IslandUiModel::HEADER_HEIGHT {
+            if x >= px + pw - 38.0 {
+                return HoverTarget::PreviewClose;
+            }
+            if x >= px + pw - 70.0 {
+                return HoverTarget::PreviewPin;
+            }
+        }
+        if let Some(item) = rt.ui.preview_item() {
+            let reveal_top = (ph * 0.45).clamp(140.0, 200.0);
+            if is_sensitive_locked(rt, item) && ly >= reveal_top && ly <= reveal_top + 44.0 {
+                return HoverTarget::PreviewReveal;
+            }
+            if item.item_type == ItemType::Image
+                && ly >= IslandUiModel::HEADER_HEIGHT
+                && ly < IslandUiModel::HEADER_HEIGHT + 36.0
+            {
+                if x >= px + pw - 42.0 {
+                    return HoverTarget::PreviewRotate;
+                }
+                if x >= px + pw - 72.0 {
+                    return HoverTarget::PreviewZoomIn;
+                }
+                if x >= px + pw - 102.0 {
+                    return HoverTarget::PreviewZoomOut;
+                }
+            }
+            if ly >= ph - 44.0 {
+                if x >= px + pw - 120.0 {
+                    return HoverTarget::PreviewCopyPrimary;
+                }
+                if x >= px + 14.0 && x <= px + 148.0 {
+                    return HoverTarget::PreviewCopySecondary;
+                }
+            }
+        }
+        return HoverTarget::PreviewBody;
+    }
+
+    HoverTarget::None
+}
+
+fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
+    if rt.ui.visibility == IslandVisibility::Pill {
+        let (pw, ph) = rt.ui.current_island_size();
+        if x >= 0.0 && x <= pw && y >= 0.0 && y <= ph {
+            expand_island(rt, true);
+        }
+        return;
+    }
+
+    let (ew, eh) = rt.ui.expanded_size();
+    let horiz = rt.ui.is_horizontal();
+    let paused = rt.engine.is_paused();
+    let fs = rt.engine.runtime_state().fullscreen_detected;
+
+    // 1. Header icons (+ inline filter tabs & sort in Horizontal mode)
+    if x >= 0.0 && x < ew && y >= 0.0 && y < IslandUiModel::HEADER_HEIGHT {
+        if x >= ew - 38.0 {
+            collapse_to_pill(rt);
+        } else if x >= ew - 70.0 {
+            open_settings_from_runtime(rt);
+        } else if x >= ew - 102.0 {
+            rt.ui.batch_mode = !rt.ui.batch_mode;
+            if !rt.ui.batch_mode {
+                rt.ui.batch_selected.clear();
+            }
+            render_and_present(rt);
+        } else if x >= ew - 134.0 {
+            let next = !rt.engine.is_paused();
+            rt.engine.set_paused(next);
+            if let Some(ref tray) = rt.tray {
+                tray.update_status(next);
+            }
+            render_and_present(rt);
+        } else if horiz && x >= 644.0 && x <= 748.0 {
+            rt.ui.cycle_sort();
+            refresh_list(rt);
+            render_and_present(rt);
+        } else if horiz && x >= 286.0 && x < 286.0 + 58.0 * FilterTab::ALL.len() as f32 {
+            let idx = ((x - 286.0) / 58.0).floor() as usize;
+            if idx < FilterTab::ALL.len() {
+                rt.ui.active_filter = FilterTab::ALL[idx];
+                refresh_list(rt);
+                render_and_present(rt);
+            }
+        } else {
+            unsafe {
+                let _ = SetForegroundWindow(rt.hwnd);
+            }
+        }
+        return;
+    }
+
+    // 2. Banner clicks
+    let has_banner = rt.ui.has_status_banner(paused, fs);
+    if has_banner
+        && x >= 0.0
+        && x < ew
+        && y >= IslandUiModel::HEADER_HEIGHT
+        && y < IslandUiModel::HEADER_HEIGHT + IslandUiModel::BANNER_HEIGHT
+    {
+        if rt.ui.batch_mode {
+            if x >= ew - 54.0 {
+                rt.ui.clear_batch();
+            } else if x >= ew - 106.0 && !rt.ui.batch_selected.is_empty() {
+                let ids = rt.ui.batch_selected.clone();
+                let _ = rt.engine.delete(&ids);
+                rt.ui.clear_batch();
+                refresh_list(rt);
+            } else if x >= ew - 160.0 && !rt.ui.batch_selected.is_empty() {
+                let _ = rt.engine.export_selected_json(&rt.ui.batch_selected);
+                trigger_pill_toast(rt, "已导出选中项");
+                rt.ui.clear_batch();
+            } else if x >= ew - 224.0 && !rt.ui.batch_selected.is_empty() {
+                if let Ok(joined) = rt.engine.batch_join_text(&rt.ui.batch_selected) {
+                    let _ = write_plain_text(rt.hwnd, &rt.formats, &joined);
+                    trigger_pill_toast(rt, "已按序批量复制");
+                    rt.ui.clear_batch();
+                }
+            }
+        } else if rt.ui.undo_banner_active && x >= ew - 104.0 {
+            trigger_undo_delete(rt);
+            return;
+        } else if paused && x >= ew - 72.0 {
+            rt.engine.set_paused(false);
+            if let Some(ref tray) = rt.tray {
+                tray.update_status(false);
+            }
+        }
+        render_and_present(rt);
+        return;
+    }
+
+    // 3. Filter strip + sort (Vertical mode only)
+    if !horiz {
+        let filter_top = IslandUiModel::HEADER_HEIGHT
+            + if has_banner {
+                IslandUiModel::BANNER_HEIGHT
+            } else {
+                0.0
+            };
+        if x >= 0.0 && x < ew && y >= filter_top && y < filter_top + IslandUiModel::FILTER_HEIGHT {
+            if x >= ew - 74.0 {
+                rt.ui.cycle_sort();
+                refresh_list(rt);
+            } else {
+                let usable = ew - 84.0;
+                let tab_w = usable / FilterTab::ALL.len() as f32;
+                let idx = ((x - 10.0) / tab_w).floor() as isize;
+                if idx >= 0 && (idx as usize) < FilterTab::ALL.len() {
+                    rt.ui.active_filter = FilterTab::ALL[idx as usize];
+                    refresh_list(rt);
+                }
+            }
+            render_and_present(rt);
+            return;
+        }
+    }
+
+    // 4. Content area: Horizontal cards OR Vertical list rows
+    let list_top = rt.ui.list_top_y(paused, fs);
+    let list_bottom = eh - IslandUiModel::FOOTER_HEIGHT;
+    if horiz {
+        let cy = list_top + 10.0;
+        let cy_bot = list_bottom - 10.0;
+        if y >= cy && y <= cy_bot && x >= IslandUiModel::HORIZ_CARD_PAD_X {
+            let stride = IslandUiModel::HORIZ_CARD_WIDTH + IslandUiModel::HORIZ_CARD_GAP;
+            let rel_x = x - IslandUiModel::HORIZ_CARD_PAD_X;
+            let col = (rel_x / stride).floor() as usize;
+            let in_card_x = rel_x - col as f32 * stride;
+            if col < IslandUiModel::HORIZ_VISIBLE_CARDS
+                && in_card_x <= IslandUiModel::HORIZ_CARD_WIDTH
+            {
+                let idx = rt.ui.scroll_offset + col;
+                if let Some(item) = rt.ui.items.get(idx).cloned() {
+                    rt.ui.selected_index = idx;
+                    ensure_anim_timer(rt);
+
+                    if rt.ui.batch_mode || is_key_down(VK_CONTROL.0) {
+                        rt.ui.batch_mode = true;
+                        rt.ui.toggle_batch_item(&item.id);
+                        render_and_present(rt);
+                        return;
+                    }
+
+                    if y >= cy_bot - 34.0 && y <= cy_bot - 4.0 {
+                        let cw = IslandUiModel::HORIZ_CARD_WIDTH;
+                        if in_card_x >= cw - 30.0 && in_card_x <= cw - 6.0 {
+                            delete_item_with_undo(rt, &item.id);
+                            return;
+                        } else if in_card_x >= cw - 56.0 && in_card_x <= cw - 32.0 {
+                            let _ = rt.engine.set_favorite(&item.id, !item.favorite);
+                            refresh_list(rt);
+                            render_and_present(rt);
+                            return;
+                        } else if in_card_x >= cw - 82.0 && in_card_x <= cw - 58.0 {
+                            let _ = rt.engine.set_pinned(&item.id, !item.pinned);
+                            refresh_list(rt);
+                            render_and_present(rt);
+                            return;
+                        } else if in_card_x >= cw - 108.0 && in_card_x <= cw - 84.0 {
+                            set_preview_open(rt, !rt.ui.preview_open);
+                            return;
+                        }
+                    }
+
+                    copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                }
+            }
+            return;
+        }
+    } else if x >= 8.0 && x <= ew - 8.0 && y >= list_top && y < list_bottom {
+        let row = ((y - list_top) / IslandUiModel::ROW_HEIGHT).floor() as usize;
+        let idx = rt.ui.scroll_offset + row;
+        if let Some(item) = rt.ui.items.get(idx).cloned() {
+            rt.ui.selected_index = idx;
+            ensure_anim_timer(rt);
+
+            if rt.ui.batch_mode || is_key_down(VK_CONTROL.0) {
+                rt.ui.batch_mode = true;
+                rt.ui.toggle_batch_item(&item.id);
+                render_and_present(rt);
+                return;
+            }
+
+            if x >= ew - 40.0 {
+                delete_item_with_undo(rt, &item.id);
+            } else if x >= ew - 68.0 {
+                let _ = rt.engine.set_favorite(&item.id, !item.favorite);
+                refresh_list(rt);
+                render_and_present(rt);
+            } else if x >= ew - 96.0 {
+                let _ = rt.engine.set_pinned(&item.id, !item.pinned);
+                refresh_list(rt);
+                render_and_present(rt);
+            } else if x >= ew - 124.0 {
+                set_preview_open(rt, !rt.ui.preview_open);
+            } else {
+                copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+            }
+        }
+        return;
+    }
+
+    // 5. Preview Popover (unified for Vertical right-dock & Horizontal bottom-dock)
+    let (px, py, pw, ph) = rt.ui.preview_rect_logical();
+    if rt.ui.preview_open && x >= px && x <= px + pw && y >= py && y <= py + ph {
+        let ly = y - py;
+        if ly < IslandUiModel::HEADER_HEIGHT {
+            if x >= px + pw - 38.0 {
+                set_preview_open(rt, false);
+            } else if x >= px + pw - 70.0 {
+                rt.ui.preview_pinned = !rt.ui.preview_pinned;
+                if rt.ui.preview_pinned {
+                    rt.ui.preview_from_hover = false;
+                }
+                rt.trigger.set_interaction_locks(rt.ui.preview_pinned, false);
+                render_and_present(rt);
+            }
+            return;
+        }
+
+        if let Some(item) = rt.ui.preview_item().cloned() {
+            let reveal_top = (ph * 0.45).clamp(140.0, 200.0);
+            if is_sensitive_locked(rt, &item) && ly >= reveal_top && ly <= reveal_top + 44.0 {
+                rt.ui.revealed_sensitive.insert(item.id);
+                refresh_preview_data(rt);
+                render_and_present(rt);
+                return;
+            }
+
+            if item.item_type == ItemType::Image
+                && ly >= IslandUiModel::HEADER_HEIGHT
+                && ly < IslandUiModel::HEADER_HEIGHT + 36.0
+            {
+                if x >= px + pw - 42.0 {
+                    rt.ui.preview_rotation = (rt.ui.preview_rotation + 90) % 360;
+                    rt.ui.preview_from_hover = false;
+                } else if x >= px + pw - 72.0 {
+                    rt.ui.preview_zoom = (rt.ui.preview_zoom + 0.25).min(2.5);
+                    rt.ui.preview_from_hover = false;
+                } else if x >= px + pw - 102.0 {
+                    rt.ui.preview_zoom = (rt.ui.preview_zoom - 0.25).max(0.5);
+                    rt.ui.preview_from_hover = false;
+                }
+                render_and_present(rt);
+                return;
+            }
+
+            if ly >= ph - 44.0 {
+                if x >= px + pw - 120.0 {
+                    copy_item(rt, item, false);
+                } else if x >= px + 14.0 && x <= px + 148.0 {
+                    if item.item_type == ItemType::Image {
+                        if rt.engine.save_image_to_exports(&item.id).is_ok() {
+                            trigger_pill_toast(rt, "已保存至 exports/");
+                        }
+                    } else {
+                        copy_item(rt, item, true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn color(rgba: [f32; 4]) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: rgba[0],
+        g: rgba[1],
+        b: rgba[2],
+        a: rgba[3],
+    }
+}
+
+fn scale_alpha(rgba: [f32; 4], mult: f32) -> [f32; 4] {
+    [rgba[0], rgba[1], rgba[2], (rgba[3] * mult).clamp(0.0, 1.0)]
+}
+
+unsafe fn make_brush(rt: &ID2D1RenderTarget, rgba: [f32; 4]) -> Option<ID2D1SolidColorBrush> {
+    rt.CreateSolidColorBrush(&color(rgba), None).ok()
+}
+
+unsafe fn draw_icon_hover_pill(
+    rt: &ID2D1RenderTarget,
+    x: f32,
+    y: f32,
+    size: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + size,
+            bottom: y + size,
+        },
+        radiusX: 7.0,
+        radiusY: 7.0,
+    };
+    rt.FillRoundedRectangle(&rr, brush);
+}
+
+/// Renders the entire per-pixel alpha layered Dynamic Island + optional Preview Popover
+/// and commits atomically via `UpdateLayeredWindow`.
+fn render_and_present(app: &mut AppRuntime) {
+    let scale = dpi_scale(app.hwnd);
+    let (lw, lh) = app.ui.layered_window_logical_size();
+    let pw_px = (lw as f32 * scale).round() as i32;
+    let ph_px = (lh as f32 * scale).round() as i32;
+
+    let (iw, ih) = app.ui.current_island_size();
+    let mr = app.active_monitor;
+    let mon_w = mr.right - mr.left;
+    // Keep the main island anchored horizontally centered on the active monitor even when Preview opens!
+    let panel_x_px = ((iw + IslandUiModel::SHADOW_PAD_X as f32 * 2.0) * scale).round() as i32;
+    let dst_x = mr.left + (mon_w - panel_x_px) / 2;
+    let cue_nudge_px = (app.ui.anim.cue_t * 2.5 * scale).round() as i32;
+    let dst_y = mr.top + cue_nudge_px;
+
+    let ox = IslandUiModel::SHADOW_PAD_X as f32;
+    let oy = IslandUiModel::SHADOW_PAD_TOP as f32;
+    let expand_e = app.ui.anim.eased_expand();
+    let prev_e = app.ui.anim.eased_preview();
+    let corner_r = lerp(ih * 0.5, 26.0, expand_e);
+    let horiz = app.ui.is_horizontal();
+    let (prev_rel_x, prev_rel_y, prev_w, prev_h) = app.ui.preview_rect_logical();
+    let prev_draw_x = ox + prev_rel_x + if horiz { 0.0 } else { lerp(-14.0, 0.0, prev_e) };
+    let prev_draw_y = oy + prev_rel_y + if horiz { lerp(-12.0, 0.0, prev_e) } else { 0.0 };
+
+    let Some(ref mut d2d) = app.d2d else {
+        return;
+    };
+    if d2d.surface.ensure_size(pw_px, ph_px, scale).is_err() {
+        return;
+    }
+
+    // Clear DIB to transparent and paint true C-infinity smooth Gaussian SDF drop shadows
+    // directly into the premultiplied BGRA buffer (zero concentric rings, zero banding!).
+    d2d.surface.clear_transparent();
+    if !app.ui.low_power {
+        let shadow_dy = lerp(3.5, 9.0, expand_e);
+        let shadow_sigma = lerp(5.5, 12.0, expand_e);
+        let shadow_alpha = if app.ui.dark_mode {
+            lerp(0.32, 0.38, expand_e)
+        } else {
+            lerp(0.18, 0.24, expand_e)
+        };
+        d2d.surface.paint_gaussian_shadow(
+            ox,
+            oy,
+            iw,
+            ih,
+            corner_r,
+            shadow_dy,
+            shadow_sigma,
+            shadow_alpha,
+        );
+        if prev_e > 0.01 && expand_e > 0.5 {
+            d2d.surface.paint_gaussian_shadow(
+                prev_draw_x,
+                prev_draw_y,
+                prev_w,
+                prev_h,
+                26.0,
+                9.0,
+                12.0,
+                shadow_alpha * prev_e,
+            );
+        }
+    }
+
+    let pal = app.ui.palette();
+    let rt: ID2D1RenderTarget = d2d.surface.rt.clone().into();
+    let d2d_factory = d2d.d2d_factory.clone();
+    let stroke = d2d.round_stroke.as_ref();
+    let paused = app.engine.is_paused();
+    let fs = app.engine.runtime_state().fullscreen_detected;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    unsafe {
+        // NOTE: Do NOT call rt.Clear() here so Direct2D composites cleanly onto our Gaussian shadow!
+        rt.BeginDraw();
+
+        let Some(b_bg) = make_brush(&rt, pal.island_bg) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_border) = make_brush(&rt, pal.island_border) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_inner_hl) = make_brush(&rt, pal.island_inner_hl) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_ink1) = make_brush(&rt, pal.ink_primary) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_ink2) = make_brush(&rt, pal.ink_secondary) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_ink3) = make_brush(&rt, pal.ink_muted) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_hair) = make_brush(&rt, pal.hairline) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_hover) = make_brush(&rt, pal.row_hover) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_sel) = make_brush(&rt, pal.row_selected) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_btn_hov) = make_brush(&rt, pal.btn_hover) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_accent) = make_brush(&rt, pal.accent) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_accent_soft) = make_brush(&rt, pal.accent_soft) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_ok) = make_brush(&rt, pal.status_ok) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_warn) = make_brush(&rt, pal.status_warn) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_danger) = make_brush(&rt, pal.status_danger) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+        let Some(b_white) = make_brush(&rt, [1.0, 1.0, 1.0, 1.0]) else {
+            let _ = rt.EndDraw(None, None);
+            return;
+        };
+
+        // Top hot-zone micro-cue glow bar (subtle accent indicator while dwelling)
+        if app.ui.anim.cue_t > 0.01 && expand_e < 0.25 {
+            if let Some(b_cue) = make_brush(&rt, scale_alpha(pal.accent, app.ui.anim.cue_t * 0.9)) {
+                let cue_w = lerp(34.0, 56.0, app.ui.anim.cue_t);
+                let cx = ox + iw * 0.5;
+                let cue_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - cue_w * 0.5,
+                        top: 2.0,
+                        right: cx + cue_w * 0.5,
+                        bottom: 5.0,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                rt.FillRoundedRectangle(&cue_rr, &b_cue);
+            }
+        }
+
+        // Anti-aliased Single Rounded Island Surface sitting on the smooth Gaussian shadow
+        let panel_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: ox,
+                top: oy,
+                right: ox + iw,
+                bottom: oy + ih,
+            },
+            radiusX: corner_r,
+            radiusY: corner_r,
+        };
+        rt.FillRoundedRectangle(&panel_rr, &b_bg);
+
+        // Clip all interior content cleanly to the exact rounded island geometry during morph
+        let clip_geom = d2d_factory.CreateRoundedRectangleGeometry(&panel_rr).ok();
+        if let Some(ref geom) = clip_geom {
+            let layer_params = D2D1_LAYER_PARAMETERS {
+                contentBounds: panel_rr.rect,
+                geometricMask: std::mem::ManuallyDrop::new(Some(geom.clone().into())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            rt.PushLayer(&layer_params, None);
+        }
+
+        // Render macOS Dynamic Island compact icon capsule when collapsed (crossfade out by expand_e 0.45)
+        if expand_e < 0.45 {
+            let pill_alpha = (1.0 - expand_e / 0.45).clamp(0.0, 1.0);
+            let toast_e = app.ui.anim.eased_toast();
+            let hover_e = app.ui.anim.eased_pill_hover().max(app.ui.anim.cue_t);
+
+            let icon_alpha = pill_alpha * lerp(0.90, 1.0, hover_e.max(toast_e));
+            let b_p_icon = make_brush(&rt, scale_alpha(pal.ink_primary, icon_alpha))
+                .unwrap_or(b_ink1.clone());
+            let b_p_clasp = make_brush(&rt, scale_alpha(pal.accent, icon_alpha))
+                .unwrap_or(b_accent.clone());
+            let b_p_lines = make_brush(&rt, scale_alpha(pal.ink_secondary, icon_alpha))
+                .unwrap_or(b_ink2.clone());
+            let b_p_dot = make_brush(
+                &rt,
+                scale_alpha(
+                    if paused {
+                        pal.status_warn
+                    } else if fs {
+                        pal.ink_muted
+                    } else {
+                        pal.status_ok
+                    },
+                    pill_alpha,
+                ),
+            )
+            .unwrap_or(b_ok.clone());
+
+            // Dead-center ClipIsland signature mark inside 64x32 capsule; glides left on toast
+            let icon_x = lerp(ox + iw * 0.5 - 8.0, ox + 14.0, toast_e);
+            let icon_y = oy + (ih - 16.0) * 0.5;
+            draw_brand_mark(&rt, icon_x, icon_y, &b_p_icon, &b_p_clasp, &b_p_lines, stroke);
+
+            // Tiny luminous emerald/amber status dot tucked at bottom-right with crisp cutout ring
+            let dot_cx = icon_x + 14.0;
+            let dot_cy = icon_y + 13.8;
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: dot_cx, y: dot_cy },
+                    radiusX: 3.7,
+                    radiusY: 3.7,
+                },
+                &b_bg,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: dot_cx, y: dot_cy },
+                    radiusX: 2.4,
+                    radiusY: 2.4,
+                },
+                &b_p_dot,
+            );
+
+            // Live-Activity transient toast label ONLY while toast is active (never when idle!)
+            if toast_e > 0.05 {
+                if let Some(ref msg) = app.ui.toast_message {
+                    let toast_alpha = ((toast_e - 0.15) / 0.85).clamp(0.0, 1.0) * pill_alpha;
+                    if toast_alpha > 0.01 {
+                        let b_toast = make_brush(&rt, scale_alpha(pal.ink_primary, toast_alpha))
+                            .unwrap_or(b_ink1.clone());
+                        draw_text(
+                            &rt,
+                            &d2d.font_small,
+                            msg,
+                            D2D_RECT_F {
+                                left: ox + 38.0,
+                                top: oy + (ih - 16.0) * 0.5 + 0.5,
+                                right: ox + iw - 14.0,
+                                bottom: oy + ih - 4.0,
+                            },
+                            &b_toast,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Render Expanded Island content smoothly fading in from expand_e 0.25 -> 1.0
+        if expand_e > 0.25 {
+            let content_alpha = ((expand_e - 0.25) / 0.75).clamp(0.0, 1.0);
+            let (ew, eh) = app.ui.expanded_size();
+
+            let b_c_ink1 = make_brush(&rt, scale_alpha(pal.ink_primary, content_alpha)).unwrap_or(b_ink1.clone());
+            let b_c_ink2 = make_brush(&rt, scale_alpha(pal.ink_secondary, content_alpha)).unwrap_or(b_ink2.clone());
+            let b_c_ink3 = make_brush(&rt, scale_alpha(pal.ink_muted, content_alpha)).unwrap_or(b_ink3.clone());
+            let b_card_bg = make_brush(
+                &rt,
+                if app.ui.dark_mode {
+                    [1.0, 1.0, 1.0, 0.042 * content_alpha]
+                } else {
+                    [0.059, 0.090, 0.165, 0.032 * content_alpha]
+                },
+            )
+            .unwrap_or(b_hover.clone());
+            let b_card_border = make_brush(&rt, scale_alpha(pal.island_border, content_alpha * 0.8))
+                .unwrap_or(b_hair.clone());
+
+            // 1. Header: Search magnifying glass + input (+ inline filter tabs & sort in Horizontal mode) + 4 toolbar icons
+            draw_search(&rt, ox + 14.0, oy + 16.0, &b_c_ink3, stroke);
+
+            let search_display = if app.ui.search_query.is_empty() {
+                "搜索剪贴板历史"
+            } else {
+                app.ui.search_query.as_str()
+            };
+            let search_right = if horiz { ox + 274.0 } else { ox + ew - 142.0 };
+            draw_text(
+                &rt,
+                &d2d.font_body,
+                search_display,
+                D2D_RECT_F {
+                    left: ox + 36.0,
+                    top: oy + 15.0,
+                    right: search_right,
+                    bottom: oy + 36.0,
+                },
+                if app.ui.search_query.is_empty() {
+                    &b_c_ink3
+                } else {
+                    &b_c_ink1
+                },
+            );
+
+            // Inline Filter Tabs + Sort inside Header when Horizontal panoramic mode is active
+            if horiz {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: ox + 278.0, y: oy + 14.0 },
+                    D2D_POINT_2F { x: ox + 278.0, y: oy + 34.0 },
+                    &b_hair,
+                    1.0,
+                    None,
+                );
+                let tab_w = 58.0;
+                for (idx, tab) in FilterTab::ALL.iter().enumerate() {
+                    let tx = ox + 286.0 + idx as f32 * tab_w;
+                    let ty = oy + 11.0;
+                    let is_active = *tab == app.ui.active_filter;
+                    let is_hovered = app.ui.hover == HoverTarget::FilterTab(idx);
+                    if is_active || is_hovered {
+                        let tab_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: tx + 2.0,
+                                top: ty,
+                                right: tx + tab_w - 2.0,
+                                bottom: ty + 26.0,
+                            },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        rt.FillRoundedRectangle(&tab_rr, if is_active { &b_sel } else { &b_hover });
+                    }
+                    draw_text(
+                        &rt,
+                        &d2d.font_small_center,
+                        tab.label(),
+                        D2D_RECT_F {
+                            left: tx + 2.0,
+                            top: ty,
+                            right: tx + tab_w - 2.0,
+                            bottom: ty + 26.0,
+                        },
+                        if is_active { &b_c_ink1 } else { &b_c_ink2 },
+                    );
+                }
+
+                if app.ui.hover == HoverTarget::SortBtn {
+                    let s_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ox + 644.0,
+                            top: oy + 11.0,
+                            right: ox + 748.0,
+                            bottom: oy + 37.0,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    rt.FillRoundedRectangle(&s_rr, &b_hover);
+                }
+                let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                draw_text(
+                    &rt,
+                    &d2d.font_small,
+                    app.ui.sort_label(),
+                    D2D_RECT_F {
+                        left: ox + 648.0,
+                        top: oy + 16.0,
+                        right: ox + 744.0,
+                        bottom: oy + 35.0,
+                    },
+                    &b_c_ink3,
+                );
+                let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+
+            // Subtle vertical hairline separating search/filters from toolbar icons
+            rt.DrawLine(
+                D2D_POINT_2F { x: ox + ew - 138.0, y: oy + 14.0 },
+                D2D_POINT_2F { x: ox + ew - 138.0, y: oy + 34.0 },
+                &b_hair,
+                1.0,
+                None,
+            );
+
+            // 4 Header icon buttons (28x28 each at y=10)
+            let hdr_y = oy + 10.0;
+            if app.ui.hover == HoverTarget::HeaderPause || paused {
+                draw_icon_hover_pill(&rt, ox + ew - 134.0, hdr_y, 28.0, if paused { &b_accent_soft } else { &b_btn_hov });
+            }
+            draw_pause_or_play(&rt, ox + ew - 128.0, hdr_y + 6.0, paused, if paused { &b_warn } else { &b_c_ink2 }, stroke);
+
+            if app.ui.hover == HoverTarget::HeaderBatch || app.ui.batch_mode {
+                draw_icon_hover_pill(&rt, ox + ew - 102.0, hdr_y, 28.0, if app.ui.batch_mode { &b_accent_soft } else { &b_btn_hov });
+            }
+            draw_batch(&rt, ox + ew - 96.0, hdr_y + 6.0, if app.ui.batch_mode { &b_accent } else { &b_c_ink2 }, stroke);
+
+            if app.ui.hover == HoverTarget::HeaderSettings {
+                draw_icon_hover_pill(&rt, ox + ew - 70.0, hdr_y, 28.0, &b_btn_hov);
+            }
+            draw_settings(&rt, ox + ew - 64.0, hdr_y + 6.0, &b_c_ink2, stroke);
+
+            if app.ui.hover == HoverTarget::HeaderCollapse {
+                draw_icon_hover_pill(&rt, ox + ew - 38.0, hdr_y, 28.0, &b_btn_hov);
+            }
+            draw_chevron_up(&rt, ox + ew - 32.0, hdr_y + 6.0, &b_c_ink2, stroke);
+
+            rt.DrawLine(
+                D2D_POINT_2F { x: ox, y: oy + IslandUiModel::HEADER_HEIGHT },
+                D2D_POINT_2F { x: ox + ew, y: oy + IslandUiModel::HEADER_HEIGHT },
+                &b_hair,
+                1.0,
+                None,
+            );
+
+            // 2. Contextual Banner (Batch / Undo / Paused / Fullscreen)
+            let has_banner = app.ui.has_status_banner(paused, fs);
+            if has_banner {
+                let by = oy + IslandUiModel::HEADER_HEIGHT;
+                rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: ox,
+                        top: by,
+                        right: ox + ew,
+                        bottom: by + IslandUiModel::BANNER_HEIGHT,
+                    },
+                    &b_accent_soft,
+                );
+                if app.ui.batch_mode {
+                    let msg = format!("已选 {} 项", app.ui.batch_selected.len());
+                    draw_text(&rt, &d2d.font_small, &msg, D2D_RECT_F { left: ox + 14.0, top: by + 8.0, right: ox + ew - 226.0, bottom: by + 28.0 }, &b_c_ink1);
+                    draw_text(&rt, &d2d.font_small, "批量复制", D2D_RECT_F { left: ox + ew - 224.0, top: by + 8.0, right: ox + ew - 162.0, bottom: by + 28.0 }, &b_accent);
+                    draw_text(&rt, &d2d.font_small, "导出", D2D_RECT_F { left: ox + ew - 156.0, top: by + 8.0, right: ox + ew - 110.0, bottom: by + 28.0 }, &b_c_ink1);
+                    draw_text(&rt, &d2d.font_small, "删除", D2D_RECT_F { left: ox + ew - 104.0, top: by + 8.0, right: ox + ew - 58.0, bottom: by + 28.0 }, &b_danger);
+                    draw_text(&rt, &d2d.font_small, "取消", D2D_RECT_F { left: ox + ew - 52.0, top: by + 8.0, right: ox + ew - 10.0, bottom: by + 28.0 }, &b_c_ink2);
+                } else if app.ui.undo_banner_active {
+                    draw_text(&rt, &d2d.font_small, "已删除 1 条记录", D2D_RECT_F { left: ox + 14.0, top: by + 8.0, right: ox + ew - 110.0, bottom: by + 28.0 }, &b_c_ink1);
+                    draw_text(&rt, &d2d.font_medium, "撤销 (Ctrl+Z)", D2D_RECT_F { left: ox + ew - 102.0, top: by + 7.5, right: ox + ew - 12.0, bottom: by + 28.0 }, &b_accent);
+                } else if paused {
+                    draw_text(&rt, &d2d.font_small, "剪贴板记录已暂停", D2D_RECT_F { left: ox + 14.0, top: by + 8.0, right: ox + ew - 72.0, bottom: by + 28.0 }, &b_warn);
+                    draw_text(&rt, &d2d.font_medium, "恢复", D2D_RECT_F { left: ox + ew - 50.0, top: by + 7.5, right: ox + ew - 14.0, bottom: by + 28.0 }, &b_accent);
+                } else if fs {
+                    draw_text(&rt, &d2d.font_small, "全屏模式已静音顶部边缘触发", D2D_RECT_F { left: ox + 14.0, top: by + 8.0, right: ox + ew - 14.0, bottom: by + 28.0 }, &b_c_ink2);
+                }
+            }
+
+            // 3. Centered Filter Tabs + Sort chip (Vertical mode only)
+            if !horiz {
+                let filter_top = oy
+                    + IslandUiModel::HEADER_HEIGHT
+                    + if has_banner {
+                        IslandUiModel::BANNER_HEIGHT
+                    } else {
+                        0.0
+                    };
+                let usable_w = ew - 84.0;
+                let tab_w = usable_w / FilterTab::ALL.len() as f32;
+                for (idx, tab) in FilterTab::ALL.iter().enumerate() {
+                    let tx = ox + 10.0 + idx as f32 * tab_w;
+                    let ty = filter_top + 6.0;
+                    let is_active = *tab == app.ui.active_filter;
+                    let is_hovered = app.ui.hover == HoverTarget::FilterTab(idx);
+                    if is_active || is_hovered {
+                        let tab_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: tx + 1.0,
+                                top: ty,
+                                right: tx + tab_w - 3.0,
+                                bottom: ty + 26.0,
+                            },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        rt.FillRoundedRectangle(&tab_rr, if is_active { &b_sel } else { &b_hover });
+                    }
+                    draw_text(
+                        &rt,
+                        &d2d.font_small_center,
+                        tab.label(),
+                        D2D_RECT_F {
+                            left: tx + 1.0,
+                            top: ty,
+                            right: tx + tab_w - 3.0,
+                            bottom: ty + 26.0,
+                        },
+                        if is_active { &b_c_ink1 } else { &b_c_ink2 },
+                    );
+                }
+                if app.ui.hover == HoverTarget::SortBtn {
+                    let s_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ox + ew - 70.0,
+                            top: filter_top + 6.0,
+                            right: ox + ew - 10.0,
+                            bottom: filter_top + 32.0,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    rt.FillRoundedRectangle(&s_rr, &b_hover);
+                }
+                let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                draw_text(
+                    &rt,
+                    &d2d.font_small,
+                    app.ui.sort_label(),
+                    D2D_RECT_F {
+                        left: ox + ew - 72.0,
+                        top: filter_top + 11.0,
+                        right: ox + ew - 14.0,
+                        bottom: filter_top + 30.0,
+                    },
+                    &b_c_ink3,
+                );
+                let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+
+            // 4. Content: Panoramic Horizontal 4-Card Shelf OR Vertical List Rows
+            let list_top = oy + app.ui.list_top_y(paused, fs);
+            let visible = app.ui.visible_rows_with_state(paused, fs);
+
+            if horiz {
+                let card_top = list_top + 10.0;
+                let card_bot = oy + eh - IslandUiModel::FOOTER_HEIGHT - 10.0;
+                let cw = IslandUiModel::HORIZ_CARD_WIDTH;
+                let stride = cw + IslandUiModel::HORIZ_CARD_GAP;
+
+                let cards_snapshot: Vec<ClipboardItem> = app
+                    .ui
+                    .items
+                    .iter()
+                    .skip(app.ui.scroll_offset)
+                    .take(visible)
+                    .cloned()
+                    .collect();
+
+                for (col_idx, item) in cards_snapshot.iter().enumerate() {
+                    let item_idx = app.ui.scroll_offset + col_idx;
+                    let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + col_idx as f32 * stride;
+                    let is_sel = item_idx == app.ui.selected_index;
+                    let is_hov = matches!(
+                        app.ui.hover,
+                        HoverTarget::Row(i) | HoverTarget::RowAction(i, _) if i == item_idx
+                    );
+                    let is_checked = app.ui.is_batch_selected(&item.id);
+
+                    let card_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx,
+                            top: card_top,
+                            right: cx + cw,
+                            bottom: card_bot,
+                        },
+                        radiusX: 16.0,
+                        radiusY: 16.0,
+                    };
+                    let fill_brush = if is_checked {
+                        &b_accent_soft
+                    } else if is_sel {
+                        &b_sel
+                    } else if is_hov {
+                        &b_hover
+                    } else {
+                        &b_card_bg
+                    };
+                    rt.FillRoundedRectangle(&card_rr, fill_brush);
+                    rt.DrawRoundedRectangle(
+                        &card_rr,
+                        if is_sel || is_checked { &b_accent } else { &b_card_border },
+                        if is_sel || is_checked { 1.25 } else { 0.8 },
+                        None,
+                    );
+
+                    // Card Header: bare type icon + source app + relative time
+                    let icon_brush = if item.sensitive {
+                        &b_danger
+                    } else {
+                        match item.item_type {
+                            ItemType::Image => &b_ok,
+                            ItemType::Link => &b_accent,
+                            ItemType::File => &b_warn,
+                            ItemType::Rich => &b_c_ink1,
+                            ItemType::Text => &b_c_ink2,
+                        }
+                    };
+                    draw_item_bare_icon(&rt, item, cx + 11.0, card_top + 10.0, icon_brush, stroke);
+
+                    let app_name = item
+                        .source_app
+                        .as_deref()
+                        .map(|s| s.strip_suffix(".exe").or_else(|| s.strip_suffix(".EXE")).unwrap_or(s))
+                        .unwrap_or("剪贴板");
+                    let rel_time = format_relative_time(item.created_at, now_ms);
+                    let hdr_meta = format!("{app_name} · {rel_time}");
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        &hdr_meta,
+                        D2D_RECT_F {
+                            left: cx + 32.0,
+                            top: card_top + 10.5,
+                            right: cx + cw - 10.0,
+                            bottom: card_top + 28.0,
+                        },
+                        &b_c_ink3,
+                    );
+
+                    // Card Body: large rounded image preview OR wrapped multi-line snippet
+                    let body_top = card_top + 34.0;
+                    let body_bot = card_bot - 36.0;
+                    if item.item_type == ItemType::Image {
+                        let engine_ref = &app.engine;
+                        if let Some((bmp, bw, bh)) = app.thumb_bitmaps.get_or_load(&rt, &item.id, || {
+                            engine_ref.read_thumb_png(&item.id).ok().flatten()
+                        }) {
+                            let thumb_rect = D2D_RECT_F {
+                                left: cx + 12.0,
+                                top: body_top,
+                                right: cx + cw - 12.0,
+                                bottom: body_bot,
+                            };
+                            let thumb_rr = D2D1_ROUNDED_RECT {
+                                rect: thumb_rect,
+                                radiusX: 10.0,
+                                radiusY: 10.0,
+                            };
+                            if let Ok(tgeom) = d2d_factory.CreateRoundedRectangleGeometry(&thumb_rr) {
+                                let lp = D2D1_LAYER_PARAMETERS {
+                                    contentBounds: thumb_rect,
+                                    geometricMask: std::mem::ManuallyDrop::new(Some(tgeom.into())),
+                                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                    maskTransform: Matrix3x2::identity(),
+                                    opacity: content_alpha,
+                                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                                };
+                                rt.PushLayer(&lp, None);
+                                let box_w = thumb_rect.right - thumb_rect.left;
+                                let box_h = thumb_rect.bottom - thumb_rect.top;
+                                let scale_fill = (box_w / bw.max(1) as f32).max(box_h / bh.max(1) as f32);
+                                let dw = bw as f32 * scale_fill;
+                                let dh = bh as f32 * scale_fill;
+                                let mcx = (thumb_rect.left + thumb_rect.right) * 0.5;
+                                let mcy = (thumb_rect.top + thumb_rect.bottom) * 0.5;
+                                let dest = D2D_RECT_F {
+                                    left: mcx - dw * 0.5,
+                                    top: mcy - dh * 0.5,
+                                    right: mcx + dw * 0.5,
+                                    bottom: mcy + dh * 0.5,
+                                };
+                                rt.DrawBitmap(
+                                    bmp,
+                                    Some(&dest),
+                                    1.0,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                                rt.PopLayer();
+                            }
+                            rt.DrawRoundedRectangle(&thumb_rr, &b_hair, 0.8, None);
+                        } else {
+                            draw_text(
+                                &rt,
+                                &d2d.font_card_wrap,
+                                &item.preview,
+                                D2D_RECT_F {
+                                    left: cx + 12.0,
+                                    top: body_top + 4.0,
+                                    right: cx + cw - 12.0,
+                                    bottom: body_bot,
+                                },
+                                &b_c_ink1,
+                            );
+                        }
+                    } else {
+                        draw_text(
+                            &rt,
+                            &d2d.font_card_wrap,
+                            &item.preview,
+                            D2D_RECT_F {
+                                left: cx + 12.0,
+                                top: body_top + 2.0,
+                                right: cx + cw - 12.0,
+                                bottom: body_bot,
+                            },
+                            &b_c_ink1,
+                        );
+                    }
+
+                    // Card Footer: size/badges on left + 4 crisp action buttons on hover/selection
+                    let show_actions = (is_sel || is_hov) && !app.ui.batch_mode;
+                    let size_str = format_bytes(item.size_bytes);
+                    let badge = if item.pinned {
+                        format!("{size_str} · 固定")
+                    } else if item.favorite {
+                        format!("{size_str} · 收藏")
+                    } else {
+                        size_str
+                    };
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        &badge,
+                        D2D_RECT_F {
+                            left: cx + 12.0,
+                            top: card_bot - 26.0,
+                            right: if show_actions { cx + cw - 110.0 } else { cx + cw - 12.0 },
+                            bottom: card_bot - 8.0,
+                        },
+                        &b_c_ink3,
+                    );
+
+                    if show_actions {
+                        let ay = card_bot - 30.0;
+                        let actions = [
+                            (cx + cw - 108.0, RowAction::Preview),
+                            (cx + cw - 82.0, RowAction::Pin),
+                            (cx + cw - 56.0, RowAction::Favorite),
+                            (cx + cw - 30.0, RowAction::Delete),
+                        ];
+                        for (ax, act) in actions {
+                            let btn_hovered = app.ui.hover == HoverTarget::RowAction(item_idx, act);
+                            if btn_hovered {
+                                draw_icon_hover_pill(&rt, ax, ay, 24.0, &b_btn_hov);
+                            }
+                            let ix = ax + 4.0;
+                            let iy = ay + 4.0;
+                            match act {
+                                RowAction::Preview => draw_eye(&rt, ix, iy, if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
+                                RowAction::Pin => draw_pin(&rt, ix, iy, item.pinned, if item.pinned { &b_accent } else if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
+                                RowAction::Favorite => draw_star(&rt, ix, iy, item.favorite, if item.favorite { &b_warn } else if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
+                                RowAction::Delete => draw_trash(&rt, ix, iy, if btn_hovered { &b_danger } else { &b_c_ink2 }, stroke),
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Vertical List Rows with smoothly gliding selection pill + bare icons + rounded thumbs
+                if !app.ui.batch_mode {
+                if let Some(target_y) = app.ui.selected_row_target_y(paused, fs) {
+                    let sy = if app.ui.anim.sel_y_initialized {
+                        oy + app.ui.anim.sel_y
+                    } else {
+                        oy + target_y
+                    };
+                    let sel_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ox + 8.0,
+                            top: sy + 2.0,
+                            right: ox + ew - 8.0,
+                            bottom: sy + IslandUiModel::ROW_HEIGHT - 2.0,
+                        },
+                        radiusX: 14.0,
+                        radiusY: 14.0,
+                    };
+                    rt.FillRoundedRectangle(&sel_rr, &b_sel);
+                }
+            }
+
+            let items_snapshot: Vec<ClipboardItem> = app
+                .ui
+                .items
+                .iter()
+                .skip(app.ui.scroll_offset)
+                .take(visible)
+                .cloned()
+                .collect();
+
+            for (row_idx, item) in items_snapshot.iter().enumerate() {
+                let item_idx = app.ui.scroll_offset + row_idx;
+                let ry = list_top + row_idx as f32 * IslandUiModel::ROW_HEIGHT;
+                let is_sel = item_idx == app.ui.selected_index;
+                let is_hov = matches!(
+                    app.ui.hover,
+                    HoverTarget::Row(i) | HoverTarget::RowAction(i, _) if i == item_idx
+                );
+                let is_checked = app.ui.is_batch_selected(&item.id);
+
+                if is_checked {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ox + 8.0,
+                            top: ry + 2.0,
+                            right: ox + ew - 8.0,
+                            bottom: ry + IslandUiModel::ROW_HEIGHT - 2.0,
+                        },
+                        radiusX: 14.0,
+                        radiusY: 14.0,
+                    };
+                    rt.FillRoundedRectangle(&rr, &b_accent_soft);
+                } else if is_hov && !is_sel {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ox + 8.0,
+                            top: ry + 2.0,
+                            right: ox + ew - 8.0,
+                            bottom: ry + IslandUiModel::ROW_HEIGHT - 2.0,
+                        },
+                        radiusX: 14.0,
+                        radiusY: 14.0,
+                    };
+                    rt.FillRoundedRectangle(&rr, &b_hover);
+                }
+
+                // Bare 16px rounded-cap item type icon (no background box)
+                let icon_brush = if item.sensitive {
+                    &b_danger
+                } else {
+                    match item.item_type {
+                        ItemType::Image => &b_ok,
+                        ItemType::Link => &b_accent,
+                        ItemType::File => &b_warn,
+                        ItemType::Rich => &b_c_ink1,
+                        ItemType::Text => &b_c_ink2,
+                    }
+                };
+                draw_item_bare_icon(&rt, item, ox + 18.0, ry + 14.0, icon_brush, stroke);
+
+                // Rounded-corner clipped image thumbnail (6px concentric inner radius)
+                let mut text_left = ox + 44.0;
+                if item.item_type == ItemType::Image {
+                    let engine_ref = &app.engine;
+                    if let Some((bmp, bw, bh)) = app.thumb_bitmaps.get_or_load(&rt, &item.id, || {
+                        engine_ref.read_thumb_png(&item.id).ok().flatten()
+                    }) {
+                        let thumb_rect = D2D_RECT_F {
+                            left: ox + 44.0,
+                            top: ry + 11.0,
+                            right: ox + 92.0,
+                            bottom: ry + 49.0,
+                        };
+                        let thumb_rr = D2D1_ROUNDED_RECT {
+                            rect: thumb_rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
+                        if let Ok(tgeom) = d2d_factory.CreateRoundedRectangleGeometry(&thumb_rr) {
+                            let lp = D2D1_LAYER_PARAMETERS {
+                                contentBounds: thumb_rect,
+                                geometricMask: std::mem::ManuallyDrop::new(Some(tgeom.into())),
+                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                maskTransform: Matrix3x2::identity(),
+                                opacity: content_alpha,
+                                opacityBrush: std::mem::ManuallyDrop::new(None),
+                                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                            };
+                            rt.PushLayer(&lp, None);
+                            // Aspect-fill crop so portrait/landscape screenshots look crisp & balanced
+                            let box_w = thumb_rect.right - thumb_rect.left;
+                            let box_h = thumb_rect.bottom - thumb_rect.top;
+                            let scale_fill = (box_w / bw.max(1) as f32).max(box_h / bh.max(1) as f32);
+                            let dw = bw as f32 * scale_fill;
+                            let dh = bh as f32 * scale_fill;
+                            let cx = (thumb_rect.left + thumb_rect.right) * 0.5;
+                            let cy = (thumb_rect.top + thumb_rect.bottom) * 0.5;
+                            let dest = D2D_RECT_F {
+                                left: cx - dw * 0.5,
+                                top: cy - dh * 0.5,
+                                right: cx + dw * 0.5,
+                                bottom: cy + dh * 0.5,
+                            };
+                            rt.DrawBitmap(
+                                bmp,
+                                Some(&dest),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                            rt.PopLayer();
+                        }
+                        rt.DrawRoundedRectangle(&thumb_rr, &b_hair, 1.0, None);
+                        text_left = ox + 102.0;
+                    }
+                }
+
+                let show_actions = (is_sel || is_hov) && !app.ui.batch_mode;
+                let text_right = if show_actions {
+                    ox + ew - 128.0
+                } else {
+                    ox + ew - 18.0
+                };
+
+                // Primary content line (Regular/Medium weight + automatic `…` ellipsis trimming!)
+                let title_font = if item.item_type == ItemType::Image || item.item_type == ItemType::File {
+                    &d2d.font_medium
+                } else {
+                    &d2d.font_body
+                };
+                draw_text(
+                    &rt,
+                    title_font,
+                    &item.preview,
+                    D2D_RECT_F {
+                        left: text_left,
+                        top: ry + 12.0,
+                        right: text_right,
+                        bottom: ry + 32.0,
+                    },
+                    &b_c_ink1,
+                );
+
+                // Clean human-readable metadata: app  relative_time  size
+                let rel_time = format_relative_time(item.created_at, now_ms);
+                let size_str = format_bytes(item.size_bytes);
+                let app_name = item
+                    .source_app
+                    .as_deref()
+                    .map(|s| s.strip_suffix(".exe").or_else(|| s.strip_suffix(".EXE")).unwrap_or(s))
+                    .unwrap_or("剪贴板");
+                let meta = format!(
+                    "{app_name}   {rel_time}   {size_str}{}{}",
+                    if item.pinned { "   已固定" } else { "" },
+                    if item.favorite { "   收藏" } else { "" }
+                );
+                draw_text(
+                    &rt,
+                    &d2d.font_small,
+                    &meta,
+                    D2D_RECT_F {
+                        left: text_left,
+                        top: ry + 35.0,
+                        right: text_right,
+                        bottom: ry + 53.0,
+                    },
+                    &b_c_ink3,
+                );
+
+                // 4 Crisp Round-Cap Vector Icon Buttons on Hover/Selection
+                if show_actions {
+                    let ay = ry + 18.0;
+                    let actions = [
+                        (ox + ew - 124.0, RowAction::Preview),
+                        (ox + ew - 96.0, RowAction::Pin),
+                        (ox + ew - 68.0, RowAction::Favorite),
+                        (ox + ew - 40.0, RowAction::Delete),
+                    ];
+                    for (ax, act) in actions {
+                        let btn_hovered = app.ui.hover == HoverTarget::RowAction(item_idx, act);
+                        if btn_hovered {
+                            draw_icon_hover_pill(&rt, ax, ay, 26.0, &b_btn_hov);
+                        }
+                        let ix = ax + 5.0;
+                        let iy = ay + 5.0;
+                        match act {
+                            RowAction::Preview => draw_eye(&rt, ix, iy, if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
+                            RowAction::Pin => draw_pin(&rt, ix, iy, item.pinned, if item.pinned { &b_accent } else if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
+                            RowAction::Favorite => draw_star(&rt, ix, iy, item.favorite, if item.favorite { &b_warn } else if btn_hovered { &b_c_ink1 } else { &b_c_ink2 }, stroke),
+                            RowAction::Delete => draw_trash(&rt, ix, iy, if btn_hovered { &b_danger } else { &b_c_ink2 }, stroke),
+                        }
+                    }
+                }
+            }
+            }
+
+            // 5. Footer
+            let fy = oy + eh - IslandUiModel::FOOTER_HEIGHT;
+            rt.DrawLine(
+                D2D_POINT_2F { x: ox, y: fy },
+                D2D_POINT_2F { x: ox + ew, y: fy },
+                &b_hair,
+                1.0,
+                None,
+            );
+            let footer_hint = if horiz {
+                "←/→ 切换   滚轮横移   Enter 复制   Shift+Enter 纯文本   Space 预览"
+            } else {
+                "Enter 复制   Shift+Enter 纯文本   Space 预览"
+            };
+            draw_text(
+                &rt,
+                &d2d.font_small,
+                footer_hint,
+                D2D_RECT_F {
+                    left: ox + 14.0,
+                    top: fy + 10.0,
+                    right: ox + ew - 74.0,
+                    bottom: oy + eh - 4.0,
+                },
+                &b_c_ink3,
+            );
+            let quota = format!(
+                "{} / {}",
+                app.ui.total_items,
+                app.engine.config().history.total_limit
+            );
+            let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            draw_text(
+                &rt,
+                &d2d.font_small,
+                &quota,
+                D2D_RECT_F {
+                    left: ox + ew - 76.0,
+                    top: fy + 10.0,
+                    right: ox + ew - 14.0,
+                    bottom: oy + eh - 4.0,
+                },
+                &b_c_ink3,
+            );
+            let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+
+        if clip_geom.is_some() {
+            rt.PopLayer();
+        }
+
+        // Crisp 1px outer border + 0.7px subtle specular highlight on the single smooth curve
+        rt.DrawRoundedRectangle(&panel_rr, &b_border, 1.0, None);
+        let inner_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: ox + 1.0,
+                top: oy + 1.0,
+                right: ox + iw - 1.0,
+                bottom: oy + ih - 1.0,
+            },
+            radiusX: (corner_r - 1.0).max(1.0),
+            radiusY: (corner_r - 1.0).max(1.0),
+        };
+        rt.DrawRoundedRectangle(&inner_rr, &b_inner_hl, 0.7, None);
+
+        // 6. Preview Popover (right-docked in Vertical mode, bottom-centered in Horizontal mode)
+        if prev_e > 0.01 && expand_e > 0.5 {
+            let px = prev_draw_x;
+            let py = prev_draw_y;
+            let pw = prev_w;
+            let ph = prev_h;
+
+            let prev_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: px,
+                    top: py,
+                    right: px + pw,
+                    bottom: py + ph,
+                },
+                radiusX: 26.0,
+                radiusY: 26.0,
+            };
+
+            let b_pbg = make_brush(&rt, scale_alpha(pal.island_bg, prev_e)).unwrap_or(b_bg.clone());
+            let b_pborder = make_brush(&rt, scale_alpha(pal.island_border, prev_e)).unwrap_or(b_border.clone());
+            rt.FillRoundedRectangle(&prev_rr, &b_pbg);
+
+            if let Ok(pgeom) = d2d_factory.CreateRoundedRectangleGeometry(&prev_rr) {
+                let lp = D2D1_LAYER_PARAMETERS {
+                    contentBounds: prev_rr.rect,
+                    geometricMask: std::mem::ManuallyDrop::new(Some(pgeom.into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: prev_e,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                rt.PushLayer(&lp, None);
+
+                // Preview Header with Pin & Close vector icons
+                let prev_title = if app.ui.preview_pinned {
+                    "放大预览（已钉住）"
+                } else if app.ui.preview_from_hover {
+                    "悬停放大预览"
+                } else {
+                    "放大预览"
+                };
+                draw_text(
+                    &rt,
+                    &d2d.font_bold,
+                    prev_title,
+                    D2D_RECT_F { left: px + 16.0, top: py + 14.0, right: px + pw - 80.0, bottom: py + 36.0 },
+                    &b_ink1,
+                );
+
+                let ph_y = py + 10.0;
+                if app.ui.hover == HoverTarget::PreviewPin || app.ui.preview_pinned {
+                    draw_icon_hover_pill(&rt, px + pw - 70.0, ph_y, 28.0, if app.ui.preview_pinned { &b_accent_soft } else { &b_btn_hov });
+                }
+                draw_pin(&rt, px + pw - 64.0, ph_y + 6.0, app.ui.preview_pinned, if app.ui.preview_pinned { &b_accent } else { &b_ink2 }, stroke);
+
+                if app.ui.hover == HoverTarget::PreviewClose {
+                    draw_icon_hover_pill(&rt, px + pw - 38.0, ph_y, 28.0, &b_btn_hov);
+                }
+                draw_close(&rt, px + pw - 32.0, ph_y + 6.0, &b_ink2, stroke);
+
+                rt.DrawLine(
+                    D2D_POINT_2F { x: px, y: py + IslandUiModel::HEADER_HEIGHT },
+                    D2D_POINT_2F { x: px + pw, y: py + IslandUiModel::HEADER_HEIGHT },
+                    &b_hair,
+                    1.0,
+                    None,
+                );
+
+                if let Some(item) = app.ui.preview_item().cloned() {
+                    let locked = item.sensitive
+                        && app.engine.config().privacy.mask_by_default
+                        && !app.ui.revealed_sensitive.contains(&item.id);
+                    if locked {
+                        let reveal_top = (ph * 0.45).clamp(140.0, 200.0);
+                        icons::draw_item_bare_icon(&rt, &item, px + pw * 0.5 - 8.0, py + reveal_top - 64.0, &b_danger, stroke);
+                        draw_text(
+                            &rt,
+                            &d2d.font_small_center,
+                            "敏感内容已默认脱敏，确认环境安全后可临时查看",
+                            D2D_RECT_F { left: px + 24.0, top: py + reveal_top - 38.0, right: px + pw - 24.0, bottom: py + reveal_top - 10.0 },
+                            &b_ink2,
+                        );
+                        let btn_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: px + pw * 0.5 - 64.0, top: py + reveal_top, right: px + pw * 0.5 + 64.0, bottom: py + reveal_top + 34.0 },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        rt.FillRoundedRectangle(&btn_rr, if app.ui.hover == HoverTarget::PreviewReveal { &b_btn_hov } else { &b_sel });
+                        draw_text(
+                            &rt,
+                            &d2d.font_small_center,
+                            "临时显示明文",
+                            btn_rr.rect,
+                            &b_accent,
+                        );
+                    } else if item.item_type == ItemType::Image {
+                        let ty = py + IslandUiModel::HEADER_HEIGHT + 5.0;
+                        let meta_lbl = format!(
+                            "{} · {} · {}%",
+                            item.preview,
+                            format_bytes(item.size_bytes),
+                            (app.ui.preview_zoom * 100.0).round() as i32
+                        );
+                        draw_text(
+                            &rt,
+                            &d2d.font_small,
+                            &meta_lbl,
+                            D2D_RECT_F { left: px + 16.0, top: ty + 5.0, right: px + pw - 110.0, bottom: ty + 24.0 },
+                            &b_ink3,
+                        );
+
+                        if app.ui.hover == HoverTarget::PreviewZoomOut {
+                            draw_icon_hover_pill(&rt, px + pw - 102.0, ty, 26.0, &b_btn_hov);
+                        }
+                        draw_zoom(&rt, px + pw - 97.0, ty + 5.0, false, &b_ink2, stroke);
+
+                        if app.ui.hover == HoverTarget::PreviewZoomIn {
+                            draw_icon_hover_pill(&rt, px + pw - 72.0, ty, 26.0, &b_btn_hov);
+                        }
+                        draw_zoom(&rt, px + pw - 67.0, ty + 5.0, true, &b_ink2, stroke);
+
+                        if app.ui.hover == HoverTarget::PreviewRotate {
+                            draw_icon_hover_pill(&rt, px + pw - 42.0, ty, 26.0, &b_btn_hov);
+                        }
+                        draw_rotate(&rt, px + pw - 37.0, ty + 5.0, &b_ink2, stroke);
+
+                        let engine_ref = &app.engine;
+                        if let Some((bmp, bw, bh)) =
+                            app.preview_bitmaps.get_or_load(&rt, &item.id, || {
+                                engine_ref.read_copy_image_png(&item.id).ok()
+                            })
+                        {
+                            let box_l = px + 16.0;
+                            let box_t = py + IslandUiModel::HEADER_HEIGHT + 38.0;
+                            let box_w = pw - 32.0;
+                            let box_h = ph - IslandUiModel::HEADER_HEIGHT - 92.0;
+                            let fit = (box_w / bw.max(1) as f32)
+                                .min(box_h / bh.max(1) as f32)
+                                .min(1.0)
+                                * app.ui.preview_zoom;
+                            let dw = bw as f32 * fit;
+                            let dh = bh as f32 * fit;
+                            let cx = box_l + box_w * 0.5;
+                            let cy = box_t + box_h * 0.5;
+
+                            let box_rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: box_l, top: box_t, right: box_l + box_w, bottom: box_t + box_h },
+                                radiusX: 10.0,
+                                radiusY: 10.0,
+                            };
+                            rt.FillRoundedRectangle(&box_rr, &b_hover);
+
+                            rt.PushAxisAlignedClip(&box_rr.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            let angle_rad = (app.ui.preview_rotation as f32).to_radians();
+                            let cos_a = angle_rad.cos();
+                            let sin_a = angle_rad.sin();
+                            let rot = Matrix3x2 {
+                                M11: cos_a,
+                                M12: sin_a,
+                                M21: -sin_a,
+                                M22: cos_a,
+                                M31: cx - cx * cos_a + cy * sin_a,
+                                M32: cy - cx * sin_a - cy * cos_a,
+                            };
+                            rt.SetTransform(&rot);
+                            let dest = D2D_RECT_F {
+                                left: cx - dw * 0.5,
+                                top: cy - dh * 0.5,
+                                right: cx + dw * 0.5,
+                                bottom: cy + dh * 0.5,
+                            };
+                            rt.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                            rt.SetTransform(&Matrix3x2::identity());
+                            rt.PopAxisAlignedClip();
+                        }
+                    } else {
+                        let fmt = if item.item_type == ItemType::Rich || item.item_type == ItemType::File {
+                            &d2d.font_mono
+                        } else {
+                            &d2d.font_body
+                        };
+                        let _ = d2d.font_body.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                        let content = app.ui.preview_text.as_deref().unwrap_or("");
+                        draw_text(
+                            &rt,
+                            fmt,
+                            content,
+                            D2D_RECT_F {
+                                left: px + 16.0,
+                                top: py + IslandUiModel::HEADER_HEIGHT + 14.0,
+                                right: px + pw - 16.0,
+                                bottom: py + ph - 52.0,
+                            },
+                            &b_ink1,
+                        );
+                        let _ = d2d.font_body.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    }
+
+                    // Preview Footer Buttons
+                    let pfy = py + ph - 44.0;
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: px, y: pfy },
+                        D2D_POINT_2F { x: px + pw, y: pfy },
+                        &b_hair,
+                        1.0,
+                        None,
+                    );
+                    let secondary_lbl = match item.item_type {
+                        ItemType::Image => "另存为 PNG",
+                        ItemType::Link => "复制 Markdown",
+                        ItemType::File => "复制路径文本",
+                        _ => "复制纯文本",
+                    };
+                    if app.ui.hover == HoverTarget::PreviewCopySecondary {
+                        let sec_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: px + 12.0, top: pfy + 8.0, right: px + 124.0, bottom: py + ph - 8.0 },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        rt.FillRoundedRectangle(&sec_rr, &b_btn_hov);
+                    }
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        secondary_lbl,
+                        D2D_RECT_F { left: px + 18.0, top: pfy + 13.0, right: px + 144.0, bottom: py + ph - 6.0 },
+                        &b_ink2,
+                    );
+
+                    let copy_btn = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: px + pw - 114.0,
+                            top: pfy + 8.0,
+                            right: px + pw - 14.0,
+                            bottom: py + ph - 8.0,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    rt.FillRoundedRectangle(&copy_btn, &b_accent);
+                    draw_text(
+                        &rt,
+                        &d2d.font_small_center,
+                        "复制原始内容",
+                        copy_btn.rect,
+                        &b_white,
+                    );
+                }
+
+                rt.PopLayer();
+            }
+            rt.DrawRoundedRectangle(&prev_rr, &b_pborder, 1.0, None);
+            if let Some(b_pin) = make_brush(&rt, scale_alpha(pal.island_inner_hl, prev_e)) {
+                let prev_inner = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: px + 1.0,
+                        top: py + 1.0,
+                        right: px + pw - 1.0,
+                        bottom: py + ph - 1.0,
+                    },
+                    radiusX: 25.0,
+                    radiusY: 25.0,
+                };
+                rt.DrawRoundedRectangle(&prev_inner, &b_pin, 0.7, None);
+            }
+        }
+
+        let _ = rt.EndDraw(None, None);
+    }
+
+    d2d.surface.present(app.hwnd, dst_x, dst_y);
+}
+
+unsafe fn draw_text(
+    rt: &ID2D1RenderTarget,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
+    rt.DrawText(
+        &wide,
+        fmt,
+        &rect,
+        brush,
+        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+    );
+}

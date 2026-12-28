@@ -1,0 +1,1283 @@
+use crate::config::HistoryConfig;
+use crate::diagnostics::dir_size_bytes;
+use crate::model::{
+    ClipboardItem, CoreError, FileEntry, ItemType, ListQuery, NormalizedItem, Page, PruneReport,
+    Result, SortOrder,
+};
+use crate::privacy::{remove_file_maybe_secure, PrivacyService};
+use crate::search::{build_fts_query, tokenize_for_index};
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use uuid::Uuid;
+
+const MAX_BACKUPS: usize = 3;
+
+/// Directory layout matching PRD Section 8.2:
+/// `{root}/db/clip.db`, `blobs/{yyyy-mm}/`, `thumbs/`, `cache/`, `logs/`, `backups/`, `exports/`
+#[derive(Debug, Clone)]
+pub struct StorageLayout {
+    pub root: PathBuf,
+    pub db_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub blobs_dir: PathBuf,
+    pub thumbs_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub backups_dir: PathBuf,
+    pub exports_dir: PathBuf,
+    pub key_path: PathBuf,
+}
+
+impl StorageLayout {
+    pub fn new(root: PathBuf) -> Self {
+        let db_dir = root.join("db");
+        let db_path = db_dir.join("clip.db");
+        let key_path = db_dir.join("master.key");
+        Self {
+            db_dir,
+            db_path,
+            blobs_dir: root.join("blobs"),
+            thumbs_dir: root.join("thumbs"),
+            cache_dir: root.join("cache"),
+            logs_dir: root.join("logs"),
+            backups_dir: root.join("backups"),
+            exports_dir: root.join("exports"),
+            key_path,
+            root,
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        for dir in [
+            &self.root,
+            &self.db_dir,
+            &self.blobs_dir,
+            &self.thumbs_dir,
+            &self.cache_dir,
+            &self.logs_dir,
+            &self.backups_dir,
+            &self.exports_dir,
+        ] {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(())
+    }
+}
+
+/// SQLite WAL + FTS5 + External Blob/Thumb storage engine (`IStorage`).
+pub struct SqliteStorage {
+    layout: StorageLayout,
+    conn: Connection,
+}
+
+impl SqliteStorage {
+    /// Opens or creates the database, runs `PRAGMA quick_check`, and automatically recovers
+    /// from the latest healthy backup if corruption is detected (FR-002 / TC-10).
+    pub fn open(layout: StorageLayout) -> Result<Self> {
+        layout.ensure_dirs()?;
+
+        let conn = match Self::open_and_verify(&layout.db_path) {
+            Ok(c) => c,
+            Err(_) => Self::recover_from_backup(&layout)?,
+        };
+
+        let storage = Self { layout, conn };
+        storage.init_schema()?;
+        Ok(storage)
+    }
+
+    fn open_and_verify(db_path: &Path) -> Result<Connection> {
+        let conn = Connection::open(db_path).map_err(|e| CoreError::Storage(e.to_string()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let check: String = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if check.to_ascii_lowercase() != "ok" {
+            return Err(CoreError::Storage(format!("quick_check failed: {check}")));
+        }
+        Ok(conn)
+    }
+
+    fn recover_from_backup(layout: &StorageLayout) -> Result<Connection> {
+        // Move corrupted files aside so we never lose forensic evidence
+        if layout.db_path.exists() {
+            let ts = Utc::now().timestamp();
+            let _ = fs::rename(
+                &layout.db_path,
+                layout.backups_dir.join(format!("corrupt-{ts}.db")),
+            );
+            for ext in ["db-wal", "db-shm"] {
+                let side = layout.db_dir.join(format!("clip.{ext}"));
+                let _ = fs::remove_file(side);
+            }
+        }
+
+        // Try backups newest-first
+        let mut backups: Vec<PathBuf> = fs::read_dir(&layout.backups_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("clip-backup-") && n.ends_with(".db"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        backups.sort();
+        backups.reverse();
+
+        for bkp in backups {
+            if Self::open_and_verify(&bkp).is_ok() {
+                fs::copy(&bkp, &layout.db_path)?;
+                if let Ok(conn) = Self::open_and_verify(&layout.db_path) {
+                    return Ok(conn);
+                }
+            }
+        }
+
+        // No healthy backup available: initialize a clean database
+        Self::open_and_verify(&layout.db_path)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn
+            .execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS items (
+                    id TEXT PRIMARY KEY,
+                    type TEXT NOT NULL,
+                    hash TEXT NOT NULL,
+                    preview TEXT NOT NULL,
+                    text_ref TEXT,
+                    image_ref TEXT,
+                    rich_ref TEXT,
+                    thumb_ref TEXT,
+                    link_url TEXT,
+                    link_title TEXT,
+                    source_app TEXT,
+                    window_title TEXT,
+                    created_at INTEGER NOT NULL,
+                    last_used_at INTEGER,
+                    use_count INTEGER DEFAULT 0,
+                    pinned INTEGER DEFAULT 0,
+                    favorite INTEGER DEFAULT 0,
+                    sensitive INTEGER DEFAULT 0,
+                    size_bytes INTEGER DEFAULT 0,
+                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_items_created_at ON items(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_items_hash_created ON items(hash, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_items_type ON items(type);
+                CREATE INDEX IF NOT EXISTS idx_items_pinned_fav ON items(pinned, favorite);
+
+                CREATE TABLE IF NOT EXISTS files (
+                    item_id TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    size INTEGER NOT NULL DEFAULT 0,
+                    mtime INTEGER NOT NULL DEFAULT 0,
+                    exists_flag INTEGER NOT NULL DEFAULT 1,
+                    FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_files_item_id ON files(item_id);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS fts_items USING fts5(
+                    item_id UNINDEXED,
+                    content,
+                    tokenize = 'unicode61'
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    action TEXT NOT NULL,
+                    item_id TEXT,
+                    detail_json TEXT NOT NULL DEFAULT '{}'
+                );
+                ",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn layout(&self) -> &StorageLayout {
+        &self.layout
+    }
+
+    /// Creates a backup snapshot and rotates old backups keeping at most 3 (FR-002).
+    pub fn create_backup(&self) -> Result<PathBuf> {
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let ts = Utc::now().format("%Y%m%d-%H%M%S-%3f");
+        let dest = self.layout.backups_dir.join(format!("clip-backup-{ts}.db"));
+        fs::copy(&self.layout.db_path, &dest)?;
+
+        let mut backups: Vec<PathBuf> = fs::read_dir(&self.layout.backups_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("clip-backup-") && n.ends_with(".db"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        backups.sort();
+        while backups.len() > MAX_BACKUPS {
+            if let Some(oldest) = backups.first().cloned() {
+                let _ = fs::remove_file(&oldest);
+                backups.remove(0);
+            }
+        }
+        Ok(dest)
+    }
+
+    /// Inserts or deduplicates a normalized clipboard item (`IStorage::upsert`).
+    /// Deduplication window (FR-001): within `dedup_window_secs`, identical `hash` updates
+    /// `last_used_at` and increments `use_count` instead of creating a duplicate row.
+    pub fn upsert(
+        &mut self,
+        norm: NormalizedItem,
+        history_cfg: &HistoryConfig,
+        privacy: &PrivacyService,
+    ) -> Result<(ClipboardItem, bool)> {
+        let window_ms = (history_cfg.dedup_window_secs * 1000) as i64;
+        let min_ts = norm.created_at.saturating_sub(window_ms);
+
+        let existing_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM items WHERE hash = ?1 AND COALESCE(last_used_at, created_at) >= ?2
+                 ORDER BY created_at DESC LIMIT 1",
+                params![norm.hash, min_ts],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        if let Some(id) = existing_id {
+            self.conn
+                .execute(
+                    "UPDATE items SET last_used_at = ?1, use_count = use_count + 1 WHERE id = ?2",
+                    params![norm.created_at, id],
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            self.record_audit("dedup_hit", Some(&id), "{}")?;
+            let item = self.get_by_id(&id)?;
+            return Ok((item, true));
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let ym = chrono::DateTime::from_timestamp_millis(norm.created_at)
+            .unwrap_or_else(Utc::now)
+            .format("%Y-%m")
+            .to_string();
+        let month_dir = self.layout.blobs_dir.join(&ym);
+        fs::create_dir_all(&month_dir)?;
+
+        let text_ref = if let Some(ref text) = norm.full_text {
+            let rel = format!("{ym}/{id}.txt");
+            let bytes = privacy.encrypt_bytes(text.as_bytes())?;
+            fs::write(self.layout.blobs_dir.join(&rel), bytes)?;
+            Some(rel)
+        } else {
+            None
+        };
+
+        let rich_ref = if let Some((ref ext, ref body)) = norm.rich_content {
+            let rel = format!("{ym}/{id}.{ext}");
+            let bytes = privacy.encrypt_bytes(body.as_bytes())?;
+            fs::write(self.layout.blobs_dir.join(&rel), bytes)?;
+            Some(rel)
+        } else {
+            None
+        };
+
+        let image_ref = if let Some(ref png) = norm.image_png {
+            let rel = format!("{ym}/{id}.png");
+            let bytes = privacy.encrypt_bytes(png)?;
+            fs::write(self.layout.blobs_dir.join(&rel), bytes)?;
+            Some(rel)
+        } else {
+            None
+        };
+
+        let thumb_ref = if let Some(ref thumb) = norm.image_thumb_png {
+            let rel = format!("{id}_160.png");
+            let bytes = privacy.encrypt_bytes(thumb)?;
+            fs::write(self.layout.thumbs_dir.join(&rel), bytes)?;
+            Some(rel)
+        } else {
+            None
+        };
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.execute(
+            "INSERT INTO items (
+                id, type, hash, preview, text_ref, image_ref, rich_ref, thumb_ref,
+                link_url, link_title, source_app, window_title, created_at,
+                last_used_at, use_count, pinned, favorite, sensitive, size_bytes, metadata_json
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, 0, 0, 0, ?15, ?16, ?17
+            )",
+            params![
+                id,
+                norm.item_type.as_str(),
+                norm.hash,
+                norm.preview,
+                text_ref,
+                image_ref,
+                rich_ref,
+                thumb_ref,
+                norm.link_url,
+                norm.link_title,
+                norm.source_app,
+                if norm.sensitive { None } else { norm.window_title },
+                norm.created_at,
+                norm.created_at,
+                norm.sensitive as i32,
+                norm.size_bytes as i64,
+                norm.metadata_json,
+            ],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        for f in &norm.files {
+            tx.execute(
+                "INSERT INTO files (item_id, path, name, size, mtime, exists_flag)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, f.path, f.name, f.size as i64, f.mtime, f.exists as i32],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+
+        let indexed = tokenize_for_index(&norm.searchable_text);
+        if !indexed.is_empty() {
+            tx.execute(
+                "INSERT INTO fts_items (item_id, content) VALUES (?1, ?2)",
+                params![id, indexed],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.record_audit("insert", Some(&id), &format!("{{\"type\":\"{}\"}}", norm.item_type.as_str()))?;
+
+        let item = self.get_by_id(&id)?;
+        Ok((item, false))
+    }
+
+    pub fn get_by_id(&self, id: &str) -> Result<ClipboardItem> {
+        let mut item = self
+            .conn
+            .query_row(
+                "SELECT id, type, hash, preview, text_ref, image_ref, rich_ref, thumb_ref,
+                        link_url, link_title, source_app, window_title, created_at,
+                        last_used_at, use_count, pinned, favorite, sensitive, size_bytes, metadata_json
+                 FROM items WHERE id = ?1",
+                params![id],
+                row_to_item,
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+
+        item.files = self.load_files(&item.id)?;
+        Ok(item)
+    }
+
+    fn load_files(&self, item_id: &str) -> Result<Vec<FileEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, name, size, mtime, exists_flag FROM files WHERE item_id = ?1")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![item_id], |r| {
+                Ok(FileEntry {
+                    path: r.get(0)?,
+                    name: r.get(1)?,
+                    size: r.get::<_, i64>(2)? as u64,
+                    mtime: r.get(3)?,
+                    exists: r.get::<_, i32>(4)? != 0,
+                })
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Queries items with FTS5 CJK bigram search, category/favorite/time/app filters, and sorting.
+    pub fn list(&self, query: &ListQuery) -> Result<Page<ClipboardItem>> {
+        let started = Instant::now();
+        let mut conditions: Vec<String> = Vec::new();
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+
+        let mut fts_join = "";
+        if let Some(ref kw) = query.keyword {
+            if let Some(fts_expr) = build_fts_query(kw) {
+                fts_join = "INNER JOIN fts_items ON fts_items.item_id = items.id";
+                sql_params.push(fts_expr.into());
+                conditions.push(format!("fts_items.content MATCH ?{}", sql_params.len()));
+            }
+        }
+
+        if let Some(t) = query.item_type {
+            sql_params.push(t.as_str().to_string().into());
+            conditions.push(format!("items.type = ?{}", sql_params.len()));
+        }
+        if query.favorite_only {
+            conditions.push("items.favorite = 1".into());
+        }
+        if query.sensitive_only {
+            conditions.push("items.sensitive = 1".into());
+        }
+        if query.has_files_only {
+            conditions.push("items.type = 'file'".into());
+        }
+        if let Some(ref app) = query.source_app {
+            sql_params.push(app.clone().into());
+            conditions.push(format!("items.source_app = ?{}", sql_params.len()));
+        }
+        if let Some(from) = query.from_ts_ms {
+            sql_params.push(from.into());
+            conditions.push(format!("items.created_at >= ?{}", sql_params.len()));
+        }
+        if let Some(to) = query.to_ts_ms {
+            sql_params.push(to.into());
+            conditions.push(format!("items.created_at <= ?{}", sql_params.len()));
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+
+        let order_clause = match query.sort {
+            SortOrder::Newest => "ORDER BY items.pinned DESC, items.created_at DESC",
+            SortOrder::Oldest => "ORDER BY items.pinned DESC, items.created_at ASC",
+            SortOrder::MostUsed => "ORDER BY items.pinned DESC, items.use_count DESC, items.created_at DESC",
+            SortOrder::FavoriteFirst => "ORDER BY items.pinned DESC, items.favorite DESC, items.created_at DESC",
+        };
+
+        let count_sql = format!("SELECT COUNT(*) FROM items {fts_join} {where_clause}");
+        let total: usize = self
+            .conn
+            .query_row(
+                &count_sql,
+                rusqlite::params_from_iter(sql_params.iter()),
+                |r| r.get::<_, i64>(0).map(|v| v as usize),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let limit = if query.limit == 0 { 100 } else { query.limit };
+        sql_params.push((limit as i64).into());
+        let limit_idx = sql_params.len();
+        sql_params.push((query.offset as i64).into());
+        let offset_idx = sql_params.len();
+
+        let select_sql = format!(
+            "SELECT items.id, items.type, items.hash, items.preview, items.text_ref,
+                    items.image_ref, items.rich_ref, items.thumb_ref, items.link_url,
+                    items.link_title, items.source_app, items.window_title, items.created_at,
+                    items.last_used_at, items.use_count, items.pinned, items.favorite,
+                    items.sensitive, items.size_bytes, items.metadata_json
+             FROM items {fts_join} {where_clause} {order_clause}
+             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+
+        let mut stmt = self
+            .conn
+            .prepare(&select_sql)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(sql_params.iter()), row_to_item)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut items = Vec::new();
+        for r in rows {
+            let mut item = r.map_err(|e| CoreError::Storage(e.to_string()))?;
+            if item.item_type == ItemType::File {
+                item.files = self.load_files(&item.id)?;
+            }
+            items.push(item);
+        }
+
+        Ok(Page {
+            items,
+            total,
+            query_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE items SET pinned = ?1 WHERE id = ?2",
+                params![pinned as i32, id],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(id.to_string()));
+        }
+        self.record_audit("pin", Some(id), &format!("{{\"pinned\":{pinned}}}"))?;
+        Ok(())
+    }
+
+    pub fn set_favorite(&self, id: &str, favorite: bool, max_favorites: usize) -> Result<()> {
+        if favorite {
+            let current_favs: usize = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM items WHERE favorite = 1 AND id != ?1",
+                    params![id],
+                    |r| r.get::<_, i64>(0).map(|v| v as usize),
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if current_favs >= max_favorites {
+                return Err(CoreError::FavoriteLimitReached(max_favorites));
+            }
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE items SET favorite = ?1 WHERE id = ?2",
+                params![favorite as i32, id],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(id.to_string()));
+        }
+        self.record_audit("favorite", Some(id), &format!("{{\"favorite\":{favorite}}}"))?;
+        Ok(())
+    }
+
+    pub fn mark_used(&self, id: &str, now_ms: i64) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE items SET last_used_at = ?1, use_count = use_count + 1 WHERE id = ?2",
+                params![now_ms, id],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn read_text_blob(&self, item: &ClipboardItem, privacy: &PrivacyService) -> Result<String> {
+        let Some(ref rel) = item.text_ref else {
+            return Ok(item.preview.clone());
+        };
+        let raw = fs::read(self.layout.blobs_dir.join(rel))?;
+        let dec = privacy.decrypt_bytes(&raw)?;
+        Ok(String::from_utf8_lossy(&dec).into_owned())
+    }
+
+    pub fn read_rich_blob(
+        &self,
+        item: &ClipboardItem,
+        privacy: &PrivacyService,
+    ) -> Result<Option<(String, String)>> {
+        let Some(ref rel) = item.rich_ref else {
+            return Ok(None);
+        };
+        let ext = Path::new(rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("html")
+            .to_string();
+        let raw = fs::read(self.layout.blobs_dir.join(rel))?;
+        let dec = privacy.decrypt_bytes(&raw)?;
+        Ok(Some((ext, String::from_utf8_lossy(&dec).into_owned())))
+    }
+
+    pub fn read_image_blob(
+        &self,
+        item: &ClipboardItem,
+        privacy: &PrivacyService,
+    ) -> Result<Vec<u8>> {
+        let rel = item
+            .image_ref
+            .as_ref()
+            .ok_or_else(|| CoreError::NotFound(format!("image blob for {}", item.id)))?;
+        let raw = fs::read(self.layout.blobs_dir.join(rel))?;
+        privacy.decrypt_bytes(&raw)
+    }
+
+    pub fn read_thumb_blob(
+        &self,
+        item: &ClipboardItem,
+        privacy: &PrivacyService,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(ref rel) = item.thumb_ref else {
+            return Ok(None);
+        };
+        let path = self.layout.thumbs_dir.join(rel);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read(path)?;
+        Ok(Some(privacy.decrypt_bytes(&raw)?))
+    }
+
+    /// Deletes specific items and cleans up their external blobs and thumbnails.
+    pub fn delete(&mut self, ids: &[String], secure_delete: bool) -> Result<PruneReport> {
+        let mut report = PruneReport::default();
+        if ids.is_empty() {
+            return Ok(report);
+        }
+
+        let mut blobs_to_remove = Vec::new();
+        let mut thumbs_to_remove = Vec::new();
+
+        for id in ids {
+            if let Ok(item) = self.get_by_id(id) {
+                if let Some(r) = item.text_ref {
+                    blobs_to_remove.push(self.layout.blobs_dir.join(r));
+                }
+                if let Some(r) = item.image_ref {
+                    blobs_to_remove.push(self.layout.blobs_dir.join(r));
+                }
+                if let Some(r) = item.rich_ref {
+                    blobs_to_remove.push(self.layout.blobs_dir.join(r));
+                }
+                if let Some(r) = item.thumb_ref {
+                    thumbs_to_remove.push(self.layout.thumbs_dir.join(r));
+                }
+                report.deleted_ids.push(id.clone());
+            }
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        for id in &report.deleted_ids {
+            tx.execute("DELETE FROM fts_items WHERE item_id = ?1", params![id])
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            tx.execute("DELETE FROM items WHERE id = ?1", params![id])
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        for path in blobs_to_remove {
+            if path.exists() {
+                remove_file_maybe_secure(&path, secure_delete);
+                report.removed_blobs += 1;
+            }
+        }
+        for path in thumbs_to_remove {
+            if path.exists() {
+                remove_file_maybe_secure(&path, secure_delete);
+                report.removed_thumbs += 1;
+            }
+        }
+
+        self.record_audit(
+            "delete",
+            None,
+            &format!("{{\"count\":{}}}", report.deleted_ids.len()),
+        )?;
+        Ok(report)
+    }
+
+    /// Clears all non-favorite items (or everything when `include_protected == true`).
+    pub fn clear_all(&mut self, include_protected: bool, secure_delete: bool) -> Result<PruneReport> {
+        let sql = if include_protected {
+            "SELECT id FROM items"
+        } else {
+            "SELECT id FROM items WHERE pinned = 0 AND favorite = 0"
+        };
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+        self.delete(&ids, secure_delete)
+    }
+
+    /// Enforces FR-002 category caps and global total cap while strictly preserving
+    /// pinned and favorite items.
+    pub fn prune(&mut self, policy: &HistoryConfig, secure_delete: bool) -> Result<PruneReport> {
+        let mut to_evict: Vec<String> = Vec::new();
+
+        // 1. Per-category caps: image, rich, file
+        let category_caps = [
+            (ItemType::Image, policy.image_limit),
+            (ItemType::Rich, policy.rich_limit),
+            (ItemType::File, policy.file_limit),
+        ];
+
+        for (item_type, cap) in category_caps {
+            let count: usize = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM items WHERE type = ?1",
+                    params![item_type.as_str()],
+                    |r| r.get::<_, i64>(0).map(|v| v as usize),
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+            if count > cap {
+                let excess = count - cap;
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id FROM items
+                         WHERE type = ?1 AND pinned = 0 AND favorite = 0
+                         ORDER BY use_count ASC, created_at ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                let ids = stmt
+                    .query_map(params![item_type.as_str(), excess as i64], |r| r.get::<_, String>(0))
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                for id in ids.flatten() {
+                    if !to_evict.contains(&id) {
+                        to_evict.push(id);
+                    }
+                }
+            }
+        }
+
+        // Delete per-category excess first so total count reflects remaining records
+        let mut total_report = self.delete(&to_evict, secure_delete)?;
+
+        // 2. Global total cap (unpinned & non-favorite evicted first by lowest use_count, oldest created_at)
+        let total_count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items", [], |r| {
+                r.get::<_, i64>(0).map(|v| v as usize)
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        if total_count > policy.total_limit {
+            let excess = total_count - policy.total_limit;
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id FROM items
+                     WHERE pinned = 0 AND favorite = 0
+                     ORDER BY use_count ASC, created_at ASC
+                     LIMIT ?1",
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let ids: Vec<String> = stmt
+                .query_map(params![excess as i64], |r| r.get(0))
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
+
+            let global_report = self.delete(&ids, secure_delete)?;
+            total_report.deleted_ids.extend(global_report.deleted_ids);
+            total_report.removed_blobs += global_report.removed_blobs;
+            total_report.removed_thumbs += global_report.removed_thumbs;
+        }
+
+        Ok(total_report)
+    }
+
+    /// Rebuilds the entire FTS5 bigram index from stored records (TC-09).
+    pub fn rebuild_fts_index(&mut self, privacy: &PrivacyService) -> Result<usize> {
+        let all = self.list(&ListQuery {
+            limit: 100_000,
+            ..Default::default()
+        })?;
+
+        let mut prepared: Vec<(String, String)> = Vec::new();
+        for item in &all.items {
+            if item.sensitive {
+                continue;
+            }
+            let raw_text = match item.item_type {
+                ItemType::Text | ItemType::Rich => self
+                    .read_text_blob(item, privacy)
+                    .unwrap_or_else(|_| item.preview.clone()),
+                ItemType::Link => format!(
+                    "{} {}",
+                    item.link_url.as_deref().unwrap_or(""),
+                    item.link_title.as_deref().unwrap_or("")
+                ),
+                ItemType::File => item
+                    .files
+                    .iter()
+                    .map(|f| format!("{} {}", f.name, f.path))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                ItemType::Image => format!(
+                    "{} {}",
+                    item.source_app.as_deref().unwrap_or(""),
+                    item.preview
+                ),
+            };
+            let tokenized = tokenize_for_index(&raw_text);
+            if !tokenized.is_empty() {
+                prepared.push((item.id.clone(), tokenized));
+            }
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM fts_items", [])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        for (id, tokenized) in &prepared {
+            tx.execute(
+                "INSERT INTO fts_items (item_id, content) VALUES (?1, ?2)",
+                params![id, tokenized],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        let indexed_count = prepared.len();
+        self.record_audit("rebuild_fts", None, &format!("{{\"count\":{indexed_count}}}"))?;
+        Ok(indexed_count)
+    }
+
+    /// Exports non-sensitive history metadata as JSON to `exports/` (FR-002 / TC-12).
+    pub fn export_json(&self, privacy: &PrivacyService) -> Result<PathBuf> {
+        let page = self.list(&ListQuery {
+            limit: 10_000,
+            ..Default::default()
+        })?;
+        let safe_items: Vec<ClipboardItem> = page
+            .items
+            .into_iter()
+            .map(|i| privacy.mask_item(i))
+            .collect();
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let dest = self.layout.exports_dir.join(format!("clipisland-export-{ts}.json"));
+        fs::write(&dest, serde_json::to_string_pretty(&safe_items)?)?;
+        Ok(dest)
+    }
+
+    /// Exports selected items (or all items if `ids` is None) as UTF-8 BOM CSV for Excel compatibility.
+    pub fn export_csv(&self, ids: Option<&[String]>, privacy: &PrivacyService) -> Result<PathBuf> {
+        let items = self.resolve_items_for_export(ids, privacy)?;
+        let mut csv = String::from("\u{FEFF}id,type,source_app,created_at,use_count,pinned,favorite,sensitive,size_bytes,preview\r\n");
+        for item in &items {
+            let row = [
+                csv_escape(&item.id),
+                csv_escape(item.item_type.as_str()),
+                csv_escape(item.source_app.as_deref().unwrap_or("")),
+                item.created_at.to_string(),
+                item.use_count.to_string(),
+                if item.pinned { "1" } else { "0" }.to_string(),
+                if item.favorite { "1" } else { "0" }.to_string(),
+                if item.sensitive { "1" } else { "0" }.to_string(),
+                item.size_bytes.to_string(),
+                csv_escape(&item.preview),
+            ];
+            csv.push_str(&row.join(","));
+            csv.push_str("\r\n");
+        }
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let dest = self.layout.exports_dir.join(format!("clipisland-export-{ts}.csv"));
+        fs::write(&dest, csv.as_bytes())?;
+        Ok(dest)
+    }
+
+    /// Exports image items into a timestamped PNG folder inside `exports/` (FR-002 / TC-12).
+    pub fn export_images_bundle(
+        &self,
+        ids: Option<&[String]>,
+        privacy: &PrivacyService,
+    ) -> Result<(PathBuf, usize)> {
+        let items = self.resolve_items_for_export(ids, privacy)?;
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let bundle_dir = self.layout.exports_dir.join(format!("clipisland-images-{ts}"));
+        fs::create_dir_all(&bundle_dir)?;
+
+        let mut exported = 0usize;
+        for (idx, item) in items.iter().filter(|i| i.item_type == ItemType::Image).enumerate() {
+            if let Ok(png) = self.read_image_blob(item, privacy) {
+                let filename = format!("{:03}_{}.png", idx + 1, &item.id[..8.min(item.id.len())]);
+                fs::write(bundle_dir.join(filename), png)?;
+                exported += 1;
+            }
+        }
+        Ok((bundle_dir, exported))
+    }
+
+    /// Exports only the selected item IDs to JSON preserving selection order (FR-007).
+    pub fn export_selected_json(
+        &self,
+        ids: &[String],
+        privacy: &PrivacyService,
+    ) -> Result<PathBuf> {
+        let items = self.resolve_items_for_export(Some(ids), privacy)?;
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let dest = self
+            .layout
+            .exports_dir
+            .join(format!("clipisland-selected-{ts}.json"));
+        fs::write(&dest, serde_json::to_string_pretty(&items)?)?;
+        Ok(dest)
+    }
+
+    fn resolve_items_for_export(
+        &self,
+        ids: Option<&[String]>,
+        privacy: &PrivacyService,
+    ) -> Result<Vec<ClipboardItem>> {
+        if let Some(id_list) = ids {
+            let mut out = Vec::with_capacity(id_list.len());
+            for id in id_list {
+                if let Ok(item) = self.get_by_id(id) {
+                    out.push(privacy.mask_item(item));
+                }
+            }
+            Ok(out)
+        } else {
+            let page = self.list(&ListQuery {
+                limit: 10_000,
+                ..Default::default()
+            })?;
+            Ok(page.items.into_iter().map(|i| privacy.mask_item(i)).collect())
+        }
+    }
+
+    /// Clears non-protected items of a specific category (FR-002).
+    pub fn clear_by_type(
+        &mut self,
+        item_type: ItemType,
+        secure_delete: bool,
+    ) -> Result<PruneReport> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM items WHERE type = ?1 AND pinned = 0 AND favorite = 0")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let ids: Vec<String> = stmt
+            .query_map(params![item_type.as_str()], |r| r.get(0))
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+        self.delete(&ids, secure_delete)
+    }
+
+    /// Clears non-protected items older than `cutoff_ts_ms` (FR-002).
+    pub fn clear_before(&mut self, cutoff_ts_ms: i64, secure_delete: bool) -> Result<PruneReport> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM items WHERE created_at < ?1 AND pinned = 0 AND favorite = 0")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let ids: Vec<String> = stmt
+            .query_map(params![cutoff_ts_ms], |r| r.get(0))
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+        self.delete(&ids, secure_delete)
+    }
+
+    /// Enforces the disk thumbnail cache LRU limit (default 128 MB, FR-010).
+    pub fn enforce_thumb_cache_limit(&self, max_bytes: u64) -> Result<usize> {
+        let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+        let mut total_size = 0u64;
+
+        for entry in fs::read_dir(&self.layout.thumbs_dir)?.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    let len = meta.len();
+                    let mtime = meta
+                        .modified()
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    total_size = total_size.saturating_add(len);
+                    entries.push((path, len, mtime));
+                }
+            }
+        }
+
+        if total_size <= max_bytes {
+            return Ok(0);
+        }
+
+        // Oldest modified first (LRU eviction)
+        entries.sort_by_key(|(_, _, mtime)| *mtime);
+        let mut removed = 0usize;
+        for (path, len, _) in entries {
+            if total_size <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total_size = total_size.saturating_sub(len);
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Clears all cached thumbnails from disk (FR-010).
+    pub fn clear_thumb_cache(&self) -> Result<usize> {
+        let mut removed = 0usize;
+        for entry in fs::read_dir(&self.layout.thumbs_dir)?.flatten() {
+            let path = entry.path();
+            if path.is_file() && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Re-encrypts or decrypts all stored blobs and thumbnails when toggling `privacy.encrypt_db` (TC-11).
+    pub fn migrate_encryption(
+        &self,
+        old_privacy: &PrivacyService,
+        new_privacy: &PrivacyService,
+    ) -> Result<usize> {
+        let mut migrated = 0usize;
+        let mut files_to_migrate: Vec<PathBuf> = Vec::new();
+
+        collect_files_recursive(&self.layout.blobs_dir, &mut files_to_migrate);
+        collect_files_recursive(&self.layout.thumbs_dir, &mut files_to_migrate);
+
+        for path in files_to_migrate {
+            let raw = fs::read(&path)?;
+            let plain = old_privacy.decrypt_bytes(&raw)?;
+            let next = new_privacy.encrypt_bytes(&plain)?;
+            let tmp = path.with_extension("migrating");
+            fs::write(&tmp, next)?;
+            fs::rename(&tmp, &path)?;
+            migrated += 1;
+        }
+        self.record_audit(
+            "migrate_encryption",
+            None,
+            &format!(
+                "{{\"encrypted\":{},\"files\":{}}}",
+                new_privacy.is_encryption_active(),
+                migrated
+            ),
+        )?;
+        Ok(migrated)
+    }
+
+    /// Restores a previously deleted item snapshot for Undo Delete support.
+    pub fn restore_snapshot(
+        &mut self,
+        item: &ClipboardItem,
+        text_bytes: Option<&[u8]>,
+        rich_bytes: Option<&[u8]>,
+        image_bytes: Option<&[u8]>,
+        thumb_bytes: Option<&[u8]>,
+        privacy: &PrivacyService,
+    ) -> Result<()> {
+        if let (Some(ref rel), Some(raw)) = (&item.text_ref, text_bytes) {
+            let p = self.layout.blobs_dir.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(p, privacy.encrypt_bytes(raw)?)?;
+        }
+        if let (Some(ref rel), Some(raw)) = (&item.rich_ref, rich_bytes) {
+            let p = self.layout.blobs_dir.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(p, privacy.encrypt_bytes(raw)?)?;
+        }
+        if let (Some(ref rel), Some(raw)) = (&item.image_ref, image_bytes) {
+            let p = self.layout.blobs_dir.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(p, privacy.encrypt_bytes(raw)?)?;
+        }
+        if let (Some(ref rel), Some(raw)) = (&item.thumb_ref, thumb_bytes) {
+            fs::write(self.layout.thumbs_dir.join(rel), privacy.encrypt_bytes(raw)?)?;
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO items (
+                id, type, hash, preview, text_ref, image_ref, rich_ref, thumb_ref,
+                link_url, link_title, source_app, window_title, created_at,
+                last_used_at, use_count, pinned, favorite, sensitive, size_bytes, metadata_json
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18, ?19, ?20
+            )",
+            params![
+                item.id,
+                item.item_type.as_str(),
+                item.hash,
+                item.preview,
+                item.text_ref,
+                item.image_ref,
+                item.rich_ref,
+                item.thumb_ref,
+                item.link_url,
+                item.link_title,
+                item.source_app,
+                item.window_title,
+                item.created_at,
+                item.last_used_at,
+                item.use_count as i64,
+                item.pinned as i32,
+                item.favorite as i32,
+                item.sensitive as i32,
+                item.size_bytes as i64,
+                item.metadata_json,
+            ],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        for f in &item.files {
+            tx.execute(
+                "INSERT INTO files (item_id, path, name, size, mtime, exists_flag)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![item.id, f.path, f.name, f.size as i64, f.mtime, f.exists as i32],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+
+        if !item.sensitive {
+            let searchable = match item.item_type {
+                ItemType::Text | ItemType::Rich => text_bytes
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_else(|| item.preview.clone()),
+                ItemType::Link => format!(
+                    "{} {}",
+                    item.link_url.as_deref().unwrap_or(""),
+                    item.link_title.as_deref().unwrap_or("")
+                ),
+                ItemType::File => item
+                    .files
+                    .iter()
+                    .map(|f| format!("{} {}", f.name, f.path))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                ItemType::Image => format!(
+                    "{} {}",
+                    item.source_app.as_deref().unwrap_or(""),
+                    item.preview
+                ),
+            };
+            let indexed = tokenize_for_index(&searchable);
+            if !indexed.is_empty() {
+                tx.execute(
+                    "INSERT INTO fts_items (item_id, content) VALUES (?1, ?2)",
+                    params![item.id, indexed],
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
+        }
+
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.record_audit("undo_delete", Some(&item.id), "{}")?;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<(usize, u64, u64, u64)> {
+        let count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items", [], |r| {
+                r.get::<_, i64>(0).map(|v| v as usize)
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let db_size = fs::metadata(&self.layout.db_path).map(|m| m.len()).unwrap_or(0);
+        let blob_size = dir_size_bytes(&self.layout.blobs_dir);
+        let thumb_size = dir_size_bytes(&self.layout.thumbs_dir);
+        Ok((count, db_size, blob_size, thumb_size))
+    }
+
+    fn record_audit(&self, action: &str, item_id: Option<&str>, detail_json: &str) -> Result<()> {
+        let ts = Utc::now().timestamp_millis();
+        self.conn
+            .execute(
+                "INSERT INTO audit (ts, action, item_id, detail_json) VALUES (?1, ?2, ?3, ?4)",
+                params![ts, action, item_id, detail_json],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_recursive(&p, out);
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+}
+
+fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardItem> {
+    Ok(ClipboardItem {
+        id: r.get(0)?,
+        item_type: ItemType::from_db(&r.get::<_, String>(1)?),
+        hash: r.get(2)?,
+        preview: r.get(3)?,
+        text_ref: r.get(4)?,
+        image_ref: r.get(5)?,
+        rich_ref: r.get(6)?,
+        thumb_ref: r.get(7)?,
+        link_url: r.get(8)?,
+        link_title: r.get(9)?,
+        source_app: r.get(10)?,
+        window_title: r.get(11)?,
+        created_at: r.get(12)?,
+        last_used_at: r.get(13)?,
+        use_count: r.get::<_, i64>(14)? as u64,
+        pinned: r.get::<_, i32>(15)? != 0,
+        favorite: r.get::<_, i32>(16)? != 0,
+        sensitive: r.get::<_, i32>(17)? != 0,
+        size_bytes: r.get::<_, i64>(18)? as usize,
+        metadata_json: r.get(19)?,
+        files: Vec::new(),
+    })
+}

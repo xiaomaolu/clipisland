@@ -1,0 +1,12 @@
+/target
+/dist
+/portable-run
+/data
+/exports
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+*.zip
+.DS_Store
+Thumbs.db

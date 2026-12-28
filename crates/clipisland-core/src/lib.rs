@@ -1,0 +1,771 @@
+pub mod config;
+pub mod diagnostics;
+pub mod model;
+pub mod normalizer;
+pub mod preview;
+pub mod privacy;
+pub mod search;
+pub mod storage;
+pub mod trigger;
+
+use crate::config::AppConfig;
+use crate::diagnostics::DiagnosticLogger;
+use crate::model::{
+    ClipboardItem, ClipboardPayload, ItemType, ListQuery, Page, PerfSnapshot, PruneReport, Result,
+    RuntimeState,
+};
+use crate::normalizer::{DefaultNormalizer, Normalizer};
+use crate::preview::{
+    build_file_preview, build_link_preview, build_text_preview, FilePreview, ImagePreview,
+    LinkPreview, TextPreview,
+};
+use crate::privacy::{KeyProtector, PrivacyService};
+use crate::storage::{SqliteStorage, StorageLayout};
+use chrono::Utc;
+use image::GenericImageView;
+use std::path::PathBuf;
+
+struct DeletedSnapshot {
+    item: ClipboardItem,
+    text_bytes: Option<Vec<u8>>,
+    rich_bytes: Option<Vec<u8>>,
+    image_bytes: Option<Vec<u8>>,
+    thumb_bytes: Option<Vec<u8>>,
+}
+
+/// High-level coordinator combining clipboard normalization, privacy policy, SQLite/FTS5 storage,
+/// pruning, preview loading, undo support, and runtime diagnostics.
+pub struct ClipIslandEngine {
+    config: AppConfig,
+    config_path: PathBuf,
+    normalizer: DefaultNormalizer,
+    privacy: PrivacyService,
+    storage: SqliteStorage,
+    logger: DiagnosticLogger,
+    state: RuntimeState,
+    last_deleted: Option<DeletedSnapshot>,
+    last_search_ms: u64,
+    last_trigger_ms: u64,
+}
+
+impl ClipIslandEngine {
+    pub fn open(mut config: AppConfig, protector: &dyn KeyProtector) -> Result<Self> {
+        config.normalize();
+        let data_dir = config.resolve_data_dir();
+        let layout = StorageLayout::new(data_dir.clone());
+        let config_path = data_dir.join("config.json");
+
+        let logger = DiagnosticLogger::new(&layout.logs_dir);
+        let mut privacy = PrivacyService::new(config.privacy.clone());
+        privacy.init_encryption(&layout.key_path, protector)?;
+
+        let storage = SqliteStorage::open(layout)?;
+        let normalizer = DefaultNormalizer::new(config.history.clone());
+        let (count, db_size, _, _) = storage.stats()?;
+
+        let state = RuntimeState {
+            paused: false,
+            recording_excluded: false,
+            fullscreen_detected: false,
+            index_rebuilding: false,
+            low_power: config.performance.low_power,
+            encrypted: privacy.is_encryption_active(),
+            db_size,
+            item_count: count,
+            last_error_code: None,
+        };
+
+        logger.info("engine_started", None);
+
+        Ok(Self {
+            config,
+            config_path,
+            normalizer,
+            privacy,
+            storage,
+            logger,
+            state,
+            last_deleted: None,
+            last_search_ms: 0,
+            last_trigger_ms: 0,
+        })
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn update_config(
+        &mut self,
+        mut next: AppConfig,
+        protector: &dyn KeyProtector,
+    ) -> Result<()> {
+        next.normalize();
+        let encryption_changed = self.config.privacy.encrypt_db != next.privacy.encrypt_db;
+        self.normalizer.update_config(next.history.clone());
+
+        if encryption_changed {
+            let mut next_privacy = PrivacyService::new(next.privacy.clone());
+            next_privacy.init_encryption(&self.storage.layout().key_path, protector)?;
+            self.storage
+                .migrate_encryption(&self.privacy, &next_privacy)?;
+            self.privacy = next_privacy;
+        } else {
+            self.privacy.update_config(next.privacy.clone());
+            self.privacy
+                .init_encryption(&self.storage.layout().key_path, protector)?;
+        }
+
+        self.state.low_power = next.performance.low_power;
+        self.state.encrypted = self.privacy.is_encryption_active();
+        next.save(&self.config_path)?;
+        self.config = next;
+        let _ = self
+            .storage
+            .prune(&self.config.history, self.config.privacy.secure_delete_temp);
+        self.refresh_counts();
+        Ok(())
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.state.paused = paused;
+        self.logger
+            .info(if paused { "recording_paused" } else { "recording_resumed" }, None);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state.paused
+    }
+
+    pub fn set_fullscreen_detected(&mut self, detected: bool) {
+        self.state.fullscreen_detected = detected;
+    }
+
+    pub fn record_trigger_latency(&mut self, ms: u64) {
+        self.last_trigger_ms = ms;
+    }
+
+    pub fn record_error(&mut self, code: &str) {
+        self.state.last_error_code = Some(code.to_string());
+        self.logger.warn("runtime_error", Some(code));
+    }
+
+    /// Processes an incoming OS clipboard capture through privacy filter -> normalizer ->
+    /// 30s dedup -> SQLite+Blob upsert -> category/global pruning -> thumb cache LRU limit.
+    pub fn ingest(&mut self, mut payload: ClipboardPayload) -> Result<Option<ClipboardItem>> {
+        if self.state.paused {
+            return Ok(None);
+        }
+        if !self.privacy.should_record(&payload.context) {
+            self.state.recording_excluded = true;
+            self.logger.info("capture_excluded_by_privacy", None);
+            return Ok(None);
+        }
+        self.state.recording_excluded = false;
+
+        if payload.captured_at_ms == 0 {
+            payload.captured_at_ms = Utc::now().timestamp_millis();
+        }
+
+        let sensitive = payload
+            .plain_text
+            .as_deref()
+            .map(|t| self.privacy.detect_sensitive_text(t))
+            .unwrap_or(false);
+
+        let Some(norm) = self.normalizer.to_item(payload, sensitive)? else {
+            return Ok(None);
+        };
+
+        let (item, _deduped) = self
+            .storage
+            .upsert(norm, &self.config.history, &self.privacy)?;
+
+        let _ = self
+            .storage
+            .prune(&self.config.history, self.config.privacy.secure_delete_temp)?;
+        let _ = self
+            .storage
+            .enforce_thumb_cache_limit(self.config.performance.thumb_cache_max_bytes);
+        self.refresh_counts();
+        Ok(Some(self.privacy.mask_item(item)))
+    }
+
+    pub fn list(&mut self, query: &ListQuery) -> Result<Page<ClipboardItem>> {
+        let mut page = self.storage.list(query)?;
+        self.last_search_ms = page.query_ms;
+        page.items = page
+            .items
+            .into_iter()
+            .map(|item| self.privacy.mask_item(item))
+            .collect();
+        Ok(page)
+    }
+
+    pub fn get_raw_item(&self, id: &str) -> Result<ClipboardItem> {
+        self.storage.get_by_id(id)
+    }
+
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        self.storage.set_pinned(id, pinned)
+    }
+
+    pub fn set_favorite(&self, id: &str, favorite: bool) -> Result<()> {
+        self.storage
+            .set_favorite(id, favorite, self.config.history.favorite_limit)
+    }
+
+    pub fn mark_used(&self, id: &str) -> Result<()> {
+        self.storage.mark_used(id, Utc::now().timestamp_millis())
+    }
+
+    pub fn delete(&mut self, ids: &[String]) -> Result<PruneReport> {
+        let report = self
+            .storage
+            .delete(ids, self.config.privacy.secure_delete_temp)?;
+        self.refresh_counts();
+        Ok(report)
+    }
+
+    /// Deletes a single item while keeping a recoverable in-memory snapshot for Undo Delete.
+    pub fn delete_with_undo(&mut self, id: &str) -> Result<PruneReport> {
+        let item = self.storage.get_by_id(id)?;
+        let text_bytes = if item.text_ref.is_some() {
+            self.storage
+                .read_text_blob(&item, &self.privacy)
+                .ok()
+                .map(|s| s.into_bytes())
+        } else {
+            None
+        };
+        let rich_bytes = if item.rich_ref.is_some() {
+            self.storage
+                .read_rich_blob(&item, &self.privacy)
+                .ok()
+                .flatten()
+                .map(|(_, body)| body.into_bytes())
+        } else {
+            None
+        };
+        let image_bytes = if item.image_ref.is_some() {
+            self.storage.read_image_blob(&item, &self.privacy).ok()
+        } else {
+            None
+        };
+        let thumb_bytes = if item.thumb_ref.is_some() {
+            self.storage
+                .read_thumb_blob(&item, &self.privacy)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        self.last_deleted = Some(DeletedSnapshot {
+            item,
+            text_bytes,
+            rich_bytes,
+            image_bytes,
+            thumb_bytes,
+        });
+        self.delete(&[id.to_string()])
+    }
+
+    pub fn can_undo_delete(&self) -> bool {
+        self.last_deleted.is_some()
+    }
+
+    pub fn undo_last_delete(&mut self) -> Result<Option<String>> {
+        let Some(snap) = self.last_deleted.take() else {
+            return Ok(None);
+        };
+        let id = snap.item.id.clone();
+        self.storage.restore_snapshot(
+            &snap.item,
+            snap.text_bytes.as_deref(),
+            snap.rich_bytes.as_deref(),
+            snap.image_bytes.as_deref(),
+            snap.thumb_bytes.as_deref(),
+            &self.privacy,
+        )?;
+        self.refresh_counts();
+        Ok(Some(id))
+    }
+
+    /// Joins multiple selected items into one text block in exact selection order (FR-007).
+    pub fn batch_join_text(&self, ids: &[String]) -> Result<String> {
+        let mut parts = Vec::with_capacity(ids.len());
+        for id in ids {
+            let item = self.storage.get_by_id(id)?;
+            let piece = match item.item_type {
+                ItemType::Text | ItemType::Rich => self.storage.read_text_blob(&item, &self.privacy)?,
+                ItemType::Link => item.link_url.unwrap_or(item.preview),
+                ItemType::File => item
+                    .files
+                    .iter()
+                    .map(|f| f.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                ItemType::Image => item.preview,
+            };
+            parts.push(piece);
+        }
+        Ok(parts.join("\n"))
+    }
+
+    pub fn clear_all(&mut self, include_protected: bool) -> Result<PruneReport> {
+        let report = self
+            .storage
+            .clear_all(include_protected, self.config.privacy.secure_delete_temp)?;
+        self.refresh_counts();
+        Ok(report)
+    }
+
+    pub fn clear_by_type(&mut self, item_type: ItemType) -> Result<PruneReport> {
+        let report = self
+            .storage
+            .clear_by_type(item_type, self.config.privacy.secure_delete_temp)?;
+        self.refresh_counts();
+        Ok(report)
+    }
+
+    pub fn clear_before(&mut self, cutoff_ts_ms: i64) -> Result<PruneReport> {
+        let report = self
+            .storage
+            .clear_before(cutoff_ts_ms, self.config.privacy.secure_delete_temp)?;
+        self.refresh_counts();
+        Ok(report)
+    }
+
+    pub fn clear_thumb_cache(&self) -> Result<usize> {
+        self.storage.clear_thumb_cache()
+    }
+
+    pub fn preview_text(&self, id: &str) -> Result<TextPreview> {
+        let item = self.storage.get_by_id(id)?;
+        let full = self.storage.read_text_blob(&item, &self.privacy)?;
+        Ok(build_text_preview(
+            &full,
+            self.config.performance.preview_text_max_bytes,
+        ))
+    }
+
+    pub fn preview_image(&self, id: &str) -> Result<ImagePreview> {
+        let item = self.storage.get_by_id(id)?;
+        let png_bytes = self.storage.read_image_blob(&item, &self.privacy)?;
+        let img = image::load_from_memory(&png_bytes)
+            .map_err(|e| crate::model::CoreError::Image(e.to_string()))?;
+        let (width, height) = img.dimensions();
+        Ok(ImagePreview {
+            size_bytes: png_bytes.len(),
+            png_bytes,
+            width,
+            height,
+            format: "PNG".into(),
+        })
+    }
+
+    pub fn preview_link(&self, id: &str) -> Result<LinkPreview> {
+        let item = self.storage.get_by_id(id)?;
+        build_link_preview(&item)
+    }
+
+    pub fn preview_files(&self, id: &str) -> Result<FilePreview> {
+        let item = self.storage.get_by_id(id)?;
+        Ok(build_file_preview(&item))
+    }
+
+    pub fn read_copy_text(&self, id: &str) -> Result<String> {
+        let item = self.storage.get_by_id(id)?;
+        self.storage.read_text_blob(&item, &self.privacy)
+    }
+
+    pub fn read_copy_rich(&self, id: &str) -> Result<Option<(String, String)>> {
+        let item = self.storage.get_by_id(id)?;
+        self.storage.read_rich_blob(&item, &self.privacy)
+    }
+
+    pub fn read_copy_image_png(&self, id: &str) -> Result<Vec<u8>> {
+        let item = self.storage.get_by_id(id)?;
+        self.storage.read_image_blob(&item, &self.privacy)
+    }
+
+    pub fn read_thumb_png(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        let item = self.storage.get_by_id(id)?;
+        self.storage.read_thumb_blob(&item, &self.privacy)
+    }
+
+    pub fn save_image_to_exports(&self, id: &str) -> Result<PathBuf> {
+        let png = self.read_copy_image_png(id)?;
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let short_id = &id[..8.min(id.len())];
+        let dest = self
+            .storage
+            .layout()
+            .exports_dir
+            .join(format!("clipisland-img-{ts}-{short_id}.png"));
+        std::fs::write(&dest, png)?;
+        Ok(dest)
+    }
+
+    pub fn create_backup(&self) -> Result<PathBuf> {
+        self.storage.create_backup()
+    }
+
+    pub fn rebuild_index(&mut self) -> Result<usize> {
+        self.state.index_rebuilding = true;
+        let res = self.storage.rebuild_fts_index(&self.privacy);
+        self.state.index_rebuilding = false;
+        res
+    }
+
+    pub fn export_json(&self) -> Result<PathBuf> {
+        self.storage.export_json(&self.privacy)
+    }
+
+    pub fn export_selected_json(&self, ids: &[String]) -> Result<PathBuf> {
+        self.storage.export_selected_json(ids, &self.privacy)
+    }
+
+    pub fn export_csv(&self, ids: Option<&[String]>) -> Result<PathBuf> {
+        self.storage.export_csv(ids, &self.privacy)
+    }
+
+    pub fn export_images_bundle(&self, ids: Option<&[String]>) -> Result<(PathBuf, usize)> {
+        self.storage.export_images_bundle(ids, &self.privacy)
+    }
+
+    pub fn runtime_state(&self) -> &RuntimeState {
+        &self.state
+    }
+
+    pub fn perf_snapshot(&self, working_set_bytes: u64, handle_count: u32) -> PerfSnapshot {
+        let (item_count, db_size_bytes, blob_size_bytes, thumb_cache_bytes) =
+            self.storage.stats().unwrap_or((0, 0, 0, 0));
+        PerfSnapshot {
+            working_set_bytes,
+            handle_count,
+            db_size_bytes,
+            blob_size_bytes,
+            thumb_cache_bytes,
+            item_count,
+            last_search_ms: self.last_search_ms,
+            last_trigger_ms: self.last_trigger_ms,
+        }
+    }
+
+    pub fn log_path(&self) -> &std::path::Path {
+        self.logger.log_path()
+    }
+
+    fn refresh_counts(&mut self) {
+        if let Ok((count, db_size, _, _)) = self.storage.stats() {
+            self.state.item_count = count;
+            self.state.db_size = db_size;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CaptureContext, ItemType};
+    use crate::privacy::PlainKeyProtector;
+    use image::{ImageBuffer, Rgba};
+    use std::io::Cursor;
+    use tempfile::tempdir;
+
+    fn sample_png_bytes(w: u32, h: u32, seed: u8) -> Vec<u8> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_fn(w, h, |x, y| Rgba([((x as u8).wrapping_add(seed)), y as u8, 128, 255]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    fn test_engine(dir: &std::path::Path) -> ClipIslandEngine {
+        let mut cfg = AppConfig::default();
+        cfg.data_dir = Some(dir.to_path_buf());
+        ClipIslandEngine::open(cfg, &PlainKeyProtector).unwrap()
+    }
+
+    #[test]
+    fn tc01_dedup_within_30s_and_chinese_2char_search() {
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+
+        let p1 = ClipboardPayload {
+            plain_text: Some("增值税电子发票开票信息：星海智研".into()),
+            captured_at_ms: 1_700_000_000_000,
+            ..Default::default()
+        };
+        let p2 = ClipboardPayload {
+            plain_text: Some("增值税电子发票开票信息：星海智研".into()),
+            captured_at_ms: 1_700_000_010_000, // +10s
+            ..Default::default()
+        };
+        let i1 = engine.ingest(p1).unwrap().unwrap();
+        let i2 = engine.ingest(p2).unwrap().unwrap();
+        assert_eq!(i1.id, i2.id);
+        assert_eq!(i2.use_count, 1);
+
+        // Search 2-char Chinese "发票"
+        let page = engine
+            .list(&ListQuery {
+                keyword: Some("发票".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, i1.id);
+    }
+
+    #[test]
+    fn tc_limits_preserve_favorites_and_enforce_category_caps() {
+        let dir = tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.data_dir = Some(dir.path().to_path_buf());
+        cfg.history.total_limit = 20;
+        cfg.history.image_limit = 5;
+        let mut engine = ClipIslandEngine::open(cfg, &PlainKeyProtector).unwrap();
+
+        // Insert 1 favorite text first
+        let fav = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("重要收藏文案".into()),
+                captured_at_ms: 1_000,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        engine.set_favorite(&fav.id, true).unwrap();
+
+        // Insert 8 distinct images -> image cap 5 should keep only 5
+        for i in 0..8u8 {
+            engine
+                .ingest(ClipboardPayload {
+                    image_bytes: Some(sample_png_bytes(16, 16, i)),
+                    captured_at_ms: 2_000 + (i as i64) * 40_000,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let img_page = engine
+            .list(&ListQuery {
+                item_type: Some(ItemType::Image),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(img_page.total, 5);
+
+        // Insert 30 texts -> total cap 20, favorite must survive!
+        for i in 0..30 {
+            engine
+                .ingest(ClipboardPayload {
+                    plain_text: Some(format!("批量文本记录 #{i}")),
+                    captured_at_ms: 500_000 + (i as i64) * 40_000,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let all = engine.list(&ListQuery::default()).unwrap();
+        assert_eq!(all.total, 20);
+        assert!(engine.get_raw_item(&fav.id).is_ok());
+    }
+
+    #[test]
+    fn tc06_excluded_password_manager_and_no_plaintext_in_logs() {
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+
+        let blocked = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("MySuperSecretPass123!".into()),
+                context: CaptureContext {
+                    source_app: Some("1Password.exe".into()),
+                    ..Default::default()
+                },
+                captured_at_ms: 10_000,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(blocked.is_none());
+
+        let log_content = std::fs::read_to_string(engine.log_path()).unwrap_or_default();
+        assert!(!log_content.contains("MySuperSecretPass123!"));
+    }
+
+    #[test]
+    fn tc10_corrupted_db_recovers_from_backup() {
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+        engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("崩溃恢复测试数据".into()),
+                captured_at_ms: 10_000,
+                ..Default::default()
+            })
+            .unwrap();
+        engine.create_backup().unwrap();
+        drop(engine);
+
+        // Corrupt db/clip.db on disk
+        std::fs::write(dir.path().join("db/clip.db"), b"CORRUPTED_GARBAGE_BYTES").unwrap();
+
+        // Reopen -> should recover from backup cleanly
+        let mut recovered = test_engine(dir.path());
+        let page = recovered.list(&ListQuery::default()).unwrap();
+        assert_eq!(page.total, 1);
+        assert!(page.items[0].preview.contains("崩溃恢复测试数据"));
+    }
+
+    #[test]
+    fn tc09_rebuild_fts_index_keeps_chinese_and_english_searchable() {
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+        engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("季度财务报销清单 Fluent2".into()),
+                captured_at_ms: 10_000,
+                ..Default::default()
+            })
+            .unwrap();
+        let rebuilt = engine.rebuild_index().unwrap();
+        assert_eq!(rebuilt, 1);
+
+        let page = engine
+            .list(&ListQuery {
+                keyword: Some("报销".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.total, 1);
+    }
+
+    #[test]
+    fn tc11_encryption_toggle_migrates_existing_blobs_both_ways() {
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+        let item = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("机密项目预算方案 2026".into()),
+                captured_at_ms: 20_000,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+
+        // Enable encryption -> blob on disk must be encrypted (starts with CIE1), still readable via engine
+        let mut cfg_enc = engine.config().clone();
+        cfg_enc.privacy.encrypt_db = true;
+        engine.update_config(cfg_enc, &PlainKeyProtector).unwrap();
+        assert!(engine.runtime_state().encrypted);
+        let blob_path = dir.path().join("blobs").join(item.text_ref.as_ref().unwrap());
+        let raw_on_disk = std::fs::read(&blob_path).unwrap();
+        assert!(raw_on_disk.starts_with(b"CIE1"));
+        assert_eq!(engine.read_copy_text(&item.id).unwrap(), "机密项目预算方案 2026");
+
+        // Disable encryption -> migrates back cleanly to plaintext
+        let mut cfg_plain = engine.config().clone();
+        cfg_plain.privacy.encrypt_db = false;
+        engine.update_config(cfg_plain, &PlainKeyProtector).unwrap();
+        assert!(!engine.runtime_state().encrypted);
+        let raw_after = std::fs::read(&blob_path).unwrap();
+        assert_eq!(raw_after, "机密项目预算方案 2026".as_bytes());
+    }
+
+    #[test]
+    fn tc12_csv_image_bundle_export_batch_order_and_undo_delete() {
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+
+        let t1 = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("第一段文案".into()),
+                captured_at_ms: 10_000,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        let t2 = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("第二段文案".into()),
+                captured_at_ms: 60_000,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        let _img = engine
+            .ingest(ClipboardPayload {
+                image_bytes: Some(sample_png_bytes(24, 24, 9)),
+                captured_at_ms: 110_000,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+
+        // FR-007 batch copy order follows selection order [t2, t1]
+        let joined = engine.batch_join_text(&[t2.id.clone(), t1.id.clone()]).unwrap();
+        assert_eq!(joined, "第二段文案\n第一段文案");
+
+        // CSV & image bundle export
+        let csv_path = engine.export_csv(None).unwrap();
+        let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_text.contains("第一段文案"));
+        let (img_dir, img_count) = engine.export_images_bundle(None).unwrap();
+        assert_eq!(img_count, 1);
+        assert!(img_dir.exists());
+
+        // Delete with undo -> disappears then restores cleanly including FTS search
+        engine.delete_with_undo(&t1.id).unwrap();
+        assert!(engine.get_raw_item(&t1.id).is_err());
+        assert!(engine.can_undo_delete());
+        let restored_id = engine.undo_last_delete().unwrap();
+        assert_eq!(restored_id.as_deref(), Some(t1.id.as_str()));
+        let found = engine
+            .list(&ListQuery {
+                keyword: Some("第一".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(found.total, 1);
+    }
+
+    #[test]
+    fn search_1000_items_completes_well_under_300ms() {
+        let dir = tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.data_dir = Some(dir.path().to_path_buf());
+        cfg.history.total_limit = 1000;
+        let mut engine = ClipIslandEngine::open(cfg, &PlainKeyProtector).unwrap();
+
+        for i in 0..1000 {
+            let text = if i == 777 {
+                "特殊目标：2026 年度增值税发票归档编号 INV-777".to_string()
+            } else {
+                format!("常规剪贴板记录条目 #{i} 用于性能基准验证")
+            };
+            engine
+                .ingest(ClipboardPayload {
+                    plain_text: Some(text),
+                    captured_at_ms: 1_000_000 + (i as i64) * 40_000,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let page = engine
+            .list(&ListQuery {
+                keyword: Some("发票".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert!(
+            page.query_ms <= 300,
+            "FTS5 search took {}ms (> 300ms budget)",
+            page.query_ms
+        );
+    }
+}

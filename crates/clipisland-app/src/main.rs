@@ -1,0 +1,43 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod ui_model;
+
+#[cfg(windows)]
+mod platform_win;
+
+use clipisland_core::config::AppConfig;
+
+fn main() {
+    let mut config = AppConfig::default();
+    if std::env::args().any(|a| a == "--portable") {
+        config.portable_mode = true;
+    }
+    let config_path = config.resolve_data_dir().join("config.json");
+    let config = AppConfig::load_or_default(&config_path);
+
+    #[cfg(windows)]
+    {
+        if let Err(err) = platform_win::island_window::run_windows_app(config) {
+            eprintln!("ClipIsland startup error: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        use clipisland_core::model::ListQuery;
+        use clipisland_core::privacy::PlainKeyProtector;
+        use clipisland_core::ClipIslandEngine;
+
+        let mut engine = ClipIslandEngine::open(config, &PlainKeyProtector)
+            .expect("failed to initialize clipisland-core");
+        let page = engine
+            .list(&ListQuery::default())
+            .expect("failed to query storage");
+        println!(
+            "ClipIsland core initialized (non-Windows host). Stored items: {}",
+            page.total
+        );
+        println!("Build on Windows x64 (`cargo build --release`) to launch the native Win32/Direct2D Dynamic Island UI.");
+    }
+}
