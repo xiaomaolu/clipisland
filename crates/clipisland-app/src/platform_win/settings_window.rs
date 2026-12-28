@@ -2059,7 +2059,7 @@ fn paint_settings(st: &SettingsState) {
                                 format!(
                                     "v{}（{}）：{}",
                                     info.version,
-                                    format_bytes(info.asset_size as usize),
+                                    if info.asset_size == 0 { "Windows x64".into() } else { format_bytes(info.asset_size as usize) },
                                     info.release_notes
                                 ),
                                 &b_ink1,

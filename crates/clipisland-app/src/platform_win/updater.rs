@@ -1,6 +1,6 @@
 use clipisland_core::updater::{
-    extract_exe_from_zip, is_newer_version, parse_github_release, validate_pe_binary, ReleaseInfo,
-    CURRENT_VERSION, LATEST_RELEASE_API,
+    discover_release, extract_exe_from_zip, is_newer_version, validate_pe_binary, ReleaseInfo,
+    CURRENT_VERSION, LATEST_PAGE, LATEST_RELEASE_API,
 };
 use std::ffi::OsStr;
 use std::fs;
@@ -15,14 +15,14 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_REDIRECTS,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
-use windows::Win32::System::Threading::{
-    OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-};
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_UPDATE_EVENT: u32 = WM_APP + 24;
@@ -87,40 +87,18 @@ impl UpdateWorker {
                 while let Ok(cmd) = cmds.recv() {
                     match cmd {
                         UpdateCmd::Check { silent } => {
-                            let mut noop = |_: u64, _: u64| {};
-                            match http_get_bytes(LATEST_RELEASE_API, &mut noop) {
-                                Ok(bytes) => {
-                                    let body = String::from_utf8_lossy(&bytes);
-                                    match parse_github_release(&body) {
-                                        Ok(info) => {
-                                            if is_newer_version(CURRENT_VERSION, &info.version) {
-                                                if !notify(UpdateEvent::CheckedAvailable { info }) {
-                                                    break;
-                                                }
-                                            } else {
-                                                let checked_at =
-                                                    chrono::Local::now().format("%H:%M:%S").to_string();
-                                                if !notify(UpdateEvent::CheckedUpToDate {
-                                                    checked_at,
-                                                    silent,
-                                                }) {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        Err(msg) => {
-                                            if !notify(UpdateEvent::Failed { message: msg, silent })
-                                            {
-                                                break;
-                                            }
-                                        }
-                                    }
+                            let event = match check_release(CURRENT_VERSION) {
+                                Ok(info) if is_newer_version(CURRENT_VERSION, &info.version) => {
+                                    UpdateEvent::CheckedAvailable { info }
                                 }
-                                Err(msg) => {
-                                    if !notify(UpdateEvent::Failed { message: msg, silent }) {
-                                        break;
-                                    }
-                                }
+                                Ok(_) => UpdateEvent::CheckedUpToDate {
+                                    checked_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+                                    silent,
+                                },
+                                Err(message) => UpdateEvent::Failed { message, silent },
+                            };
+                            if !notify(event) {
+                                break;
                             }
                         }
                         UpdateCmd::Download { info, staging_dir } => {
@@ -142,7 +120,15 @@ impl UpdateWorker {
                                 }
                             };
 
-                            match http_get_bytes(&info.download_url, &mut progress_cb) {
+                            match request(
+                                &info.download_url,
+                                RequestKind::Download,
+                                &mut progress_cb,
+                            )
+                            .and_then(|res| {
+                                info.verify_download(&res.body)?;
+                                Ok(res.body)
+                            }) {
                                 Ok(raw) => {
                                     let exe_bytes = if info.is_zip {
                                         extract_exe_from_zip(&raw)
@@ -345,7 +331,67 @@ impl Drop for WinHttpGuard {
     }
 }
 
-fn http_get_bytes(url: &str, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+fn check_release(current: &str) -> Result<ReleaseInfo, String> {
+    discover_release(
+        current,
+        |url| {
+            #[cfg(test)]
+            println!("checking {url}");
+            let kind = if url == LATEST_PAGE {
+                RequestKind::Redirect
+            } else {
+                RequestKind::Json
+            };
+            let response = request(url, kind, &mut |_, _| {})?;
+            String::from_utf8(response.body).map_err(|_| "发布信息编码异常".to_string())
+        },
+        |url| request(url, RequestKind::Probe, &mut |_, _| {}).map(|response| response.size),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RequestKind {
+    Json,
+    Redirect,
+    Probe,
+    Download,
+}
+
+struct Response {
+    body: Vec<u8>,
+    size: u64,
+}
+
+unsafe fn header(req: *mut core::ffi::c_void, field: u32, name: &str) -> Option<String> {
+    let wide = to_wide_null(OsStr::new(name));
+    let key = if name.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(wide.as_ptr())
+    };
+    let mut buffer = [0u16; 2048];
+    let mut bytes = std::mem::size_of_val(&buffer) as u32;
+    WinHttpQueryHeaders(
+        req,
+        field,
+        key,
+        Some(buffer.as_mut_ptr().cast()),
+        &mut bytes,
+        std::ptr::null_mut(),
+    )
+    .ok()?;
+    Some(
+        String::from_utf16_lossy(&buffer[..bytes as usize / 2])
+            .trim()
+            .to_owned(),
+    )
+}
+
+fn request(
+    url: &str,
+    kind: RequestKind,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<Response, String> {
     let url_w: Vec<u16> = OsStr::new(url).encode_wide().collect();
     let mut host_buf = [0u16; 256];
     let mut path_buf = [0u16; 2048];
@@ -359,8 +405,7 @@ fn http_get_bytes(url: &str, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Ve
     };
 
     unsafe {
-        WinHttpCrackUrl(&url_w, 0, &mut comps)
-            .map_err(|_| "更新地址格式无效".to_string())?;
+        WinHttpCrackUrl(&url_w, 0, &mut comps).map_err(|_| "更新地址格式无效".to_string())?;
 
         let host_len = comps.dwHostNameLength as usize;
         let path_len = comps.dwUrlPathLength as usize;
@@ -396,7 +441,12 @@ fn http_get_bytes(url: &str, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Ve
             return Err("无法初始化 Windows 网络服务 (WinHTTP)".to_string());
         }
         let _sess = WinHttpGuard(h_session);
-        let _ = WinHttpSetTimeouts(h_session, 10_000, 10_000, 15_000, 30_000);
+        let timeout = if kind == RequestKind::Download {
+            30_000
+        } else {
+            6_000
+        };
+        let _ = WinHttpSetTimeouts(h_session, 5_000, 5_000, timeout, timeout);
 
         let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), comps.nPort, 0);
         if h_connect.is_null() {
@@ -404,14 +454,18 @@ fn http_get_bytes(url: &str, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Ve
         }
         let _conn = WinHttpGuard(h_connect);
 
-        let verb_w = to_wide_null(OsStr::new("GET"));
-        let flags = if comps.nScheme
-            == windows::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME(2)
-        {
-            WINHTTP_FLAG_SECURE
+        let verb = if matches!(kind, RequestKind::Redirect | RequestKind::Probe) {
+            "HEAD"
         } else {
-            windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0)
+            "GET"
         };
+        let verb_w = to_wide_null(OsStr::new(verb));
+        let flags =
+            if comps.nScheme == windows::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME(2) {
+                WINHTTP_FLAG_SECURE
+            } else {
+                windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0)
+            };
         let h_req = WinHttpOpenRequest(
             h_connect,
             PCWSTR(verb_w.as_ptr()),
@@ -426,7 +480,20 @@ fn http_get_bytes(url: &str, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Ve
         }
         let _req = WinHttpGuard(h_req);
 
-        let headers_w = to_wide_null(OsStr::new("Accept: application/vnd.github+json\r\n"));
+        if kind == RequestKind::Redirect {
+            WinHttpSetOption(
+                Some(h_req),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(&WINHTTP_DISABLE_REDIRECTS.to_ne_bytes()),
+            )
+            .map_err(|_| "无法读取发布页跳转".to_string())?;
+        }
+        let accept = if url == LATEST_RELEASE_API {
+            "Accept: application/vnd.github+json\r\n"
+        } else {
+            "Accept: */*\r\n"
+        };
+        let headers_w = to_wide_null(OsStr::new(accept));
         WinHttpSendRequest(
             h_req,
             Some(&headers_w[..headers_w.len() - 1]),
@@ -452,35 +519,67 @@ fn http_get_bytes(url: &str, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Ve
         )
         .map_err(|_| "无法读取服务器响应状态".to_string())?;
 
-        if status_code == 403 {
-            return Err("GitHub API 请求频率受限 (HTTP 403)，请稍后再试".to_string());
-        }
-        if status_code == 404 {
-            return Err("未找到已发布的版本 (HTTP 404)".to_string());
+        if kind == RequestKind::Redirect {
+            if !matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                return Err(format!("发布页未返回版本跳转 (HTTP {status_code})"));
+            }
+            let location = header(h_req, WINHTTP_QUERY_LOCATION, "").ok_or("缺少发布页跳转地址")?;
+            return Ok(Response {
+                body: location.into_bytes(),
+                size: 0,
+            });
         }
         if status_code != 200 {
-            return Err(format!("更新服务器返回异常状态 (HTTP {status_code})"));
+            let custom = |name| header(h_req, WINHTTP_QUERY_CUSTOM, name);
+            let retry = custom("Retry-After").and_then(|v| v.parse::<u64>().ok());
+            let exhausted = custom("X-RateLimit-Remaining").as_deref() == Some("0");
+            let target = if url == LATEST_RELEASE_API {
+                "GitHub API"
+            } else if kind == RequestKind::Download {
+                "更新包下载"
+            } else {
+                "发布资源"
+            };
+            if status_code == 429 || (status_code == 403 && (exhausted || retry.is_some())) {
+                let reset = custom("X-RateLimit-Reset")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .and_then(|v| chrono::DateTime::from_timestamp(v, 0));
+                let wait = if let Some(seconds) = retry {
+                    format!("{seconds} 秒后再试")
+                } else if let Some(time) = reset {
+                    format!(
+                        "{} 后再试",
+                        time.with_timezone(&chrono::Local).format("%H:%M:%S")
+                    )
+                } else {
+                    "请稍后再试".into()
+                };
+                return Err(format!("{target} 请求受限 (HTTP {status_code})，{wait}"));
+            }
+            return Err(match status_code {
+                403 => format!("{target} 拒绝访问 (HTTP 403)，请检查网络或打开发布页"),
+                404 => format!("{target} 未找到对应资源 (HTTP 404)，请查看发布页"),
+                _ => format!("{target} 返回异常状态 (HTTP {status_code})"),
+            });
         }
 
-        // Optional Content-Length for smooth download progress bar
-        let mut content_len: u64 = 0;
-        let mut cl_buf = [0u16; 32];
-        let mut cl_bytes = (cl_buf.len() * 2) as u32;
-        if WinHttpQueryHeaders(
-            h_req,
-            WINHTTP_QUERY_CONTENT_LENGTH,
-            PCWSTR::null(),
-            Some(cl_buf.as_mut_ptr() as *mut _),
-            &mut cl_bytes,
-            std::ptr::null_mut(),
-        )
-        .is_ok()
-        {
-            let chars = (cl_bytes as usize) / 2;
-            let s = String::from_utf16_lossy(&cl_buf[..chars]);
-            content_len = s.trim().parse::<u64>().unwrap_or(0);
+        let content_len = header(h_req, WINHTTP_QUERY_CONTENT_LENGTH, "")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let max_bytes = if kind == RequestKind::Json {
+            1024 * 1024
+        } else {
+            64 * 1024 * 1024
+        };
+        if content_len > max_bytes as u64 {
+            return Err("更新资源过大".into());
         }
-
+        if kind == RequestKind::Probe {
+            return Ok(Response {
+                body: Vec::new(),
+                size: content_len,
+            });
+        }
         let mut body = Vec::with_capacity((content_len as usize).min(16 * 1024 * 1024));
         let mut chunk = vec![0u8; 32 * 1024];
         on_progress(0, content_len);
@@ -500,12 +599,29 @@ fn http_get_bytes(url: &str, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Ve
                 break;
             }
             body.extend_from_slice(&chunk[..read as usize]);
-            if body.len() > 64 * 1024 * 1024 {
+            if body.len() > max_bytes {
                 return Err("下载内容体积异常，已中止".to_string());
             }
             on_progress(body.len() as u64, content_len);
         }
 
-        Ok(body)
+        Ok(Response {
+            body,
+            size: content_len,
+        })
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    #[test]
+    #[ignore = "Makes anonymous requests to the public GitHub release, without installing it"]
+    fn check_published_release() {
+        let release = super::check_release("0.0.0").unwrap();
+        println!(
+            "{} {} {} bytes",
+            release.tag_name, release.asset_name, release.asset_size
+        );
+        assert!(release.asset_size > 0);
     }
 }

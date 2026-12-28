@@ -112,6 +112,18 @@ cargo build --release -p clipisland-app
 - **`ClipIsland-<version>-win-x64.exe`**：单文件独立可执行程序，下载即可直接运行，也供应用内热更新直接高速下载。
 - **`ClipIsland-<version>-win-x64-portable.zip`**：便携版压缩包，内含 `clipisland.exe`、`Launch-Portable.bat` 与说明文档。
 
+### 更新来源与旧版升级
+
+应用和 `scripts/update-release.ps1` 依次检查以下来源，成功后停止，不需要登录 GitHub。
+
+1. 下载 [latest.json](https://github.com/xiaomaolu/clipisland/releases/latest/download/latest.json)，读取版本、文件名、大小和 SHA-256。校验失败时停止安装。
+2. 旧发布没有清单或清单不可用时，读取 [最新发布页](https://github.com/xiaomaolu/clipisland/releases/latest) 的跳转目标。应用检测到新版本后先确认 EXE 存在，也支持仅有 ZIP 的历史版本。便携脚本只选 ZIP。此路径没有清单提供的哈希值。
+3. 前两种方式均不可用时，调用 GitHub Releases API。三个来源都依赖 GitHub 的网络可用性。
+
+旧客户端仍可通过原有 API 识别相同命名的 EXE 和便携 ZIP。若旧版已被限流，可等额度恢复，或从发布页手动下载一次。请先退出程序，保留原数据目录及启动参数，只替换程序文件。仓库内的便携升级脚本支持 `-CheckOnly` 只读检查。
+
+发布时先更新工作区版本和锁文件，推送与编译版本一致的 `v主版本.次版本.补丁号` 标签。工作流自动生成清单、校验两个附件，再将它们发布到同一个 Release。
+
 ## 图标、字体与致谢
 
 - **图标系统**：灵动岛主界面与设置侧边栏的矢量图标体系取自开源图标库 **[Kubai Icons](https://icons.kubai.design/)**（[kubai087/kubai-icons](https://github.com/kubai087/kubai-icons)，Line 风格，MIT License），并在原生 Direct2D `ID2D1PathGeometry` 引擎中直接矢量渲染。部分 Line 图标路径包含或衍生自 [Lucide](https://lucide.dev)（ISC License）及 [Feather](https://feathericons.com)（MIT License）。
