@@ -89,3 +89,14 @@ cargo build --release -p clipisland-app
 - 暂停或排除来源时跳过采集。关闭预览或收起面板会重新隐藏手动解锁的敏感内容。
 - 可选加密覆盖外置正文、富文本、图片和缩略图。数据库及其快照仍可能包含普通文本预览、搜索词、路径和其他元数据。请按敏感数据保管整个数据目录。
 - 自动快照只保存 SQLite 数据库。恢复时会检查引用的正文、图片和富文本文件是否存在。缺少可用快照时保留原库并报告错误。迁移或独立备份时请在退出程序后复制完整数据目录，注意 DPAPI 密钥受 Windows 用户环境约束。
+
+## 发布产物（GitHub Releases）
+
+每次正式版本（`v*` 标签）均由 GitHub Actions 自动构建并同时提供两种 Windows x64 产物：
+- **`ClipIsland-<version>-win-x64.exe`**：单文件独立可执行程序，下载即可直接运行，也供应用内热更新直接高速下载。
+- **`ClipIsland-<version>-win-x64-portable.zip`**：便携版压缩包，内含 `clipisland.exe`、`Launch-Portable.bat` 与说明文档。
+
+## 图标系统与致谢
+
+- 本项目灵动岛主界面与设置侧边栏的矢量图标体系取自开源图标库 **[Kubai Icons](https://icons.kubai.design/)**（[kubai087/kubai-icons](https://github.com/kubai087/kubai-icons)，Line 风格，MIT License），并在原生 Direct2D `ID2D1PathGeometry` 引擎中直接矢量渲染。
+- 根据 Kubai Icons 第三方声明，部分 Line 图标路径包含或衍生自 [Lucide](https://lucide.dev)（ISC License）及 [Feather](https://feathericons.com)（MIT License）。
