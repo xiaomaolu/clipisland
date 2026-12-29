@@ -10,7 +10,7 @@ use clipisland_core::model::PerfSnapshot;
 use clipisland_core::notifications::NotificationListenerStatus;
 use clipisland_core::updater::{UpdateState, CURRENT_VERSION};
 use clipisland_core::widgets::{
-    DesktopWidgetConfig, WidgetKind, WidgetLayer, MAX_DESKTOP_WIDGETS,
+    parse_hex_color, DesktopWidgetConfig, WidgetKind, WidgetLayer, MAX_DESKTOP_WIDGETS,
 };
 use std::cell::RefCell;
 use windows::core::{w, PCWSTR};
@@ -33,8 +33,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN,
-    VK_MENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
+    VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, LoadCursorW,
@@ -43,9 +43,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
-    WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_THICKFRAME, WS_CLIPCHILDREN,
+    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_THICKFRAME,
 };
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 
 pub const WM_SETTINGS_APPLIED: u32 = WM_APP + 30;
 pub const WM_SETTINGS_ACTION_REBUILD_FTS: u32 = WM_APP + 31;
@@ -67,7 +68,7 @@ const MIN_CLIENT_W_DIP: i32 = 700;
 const MIN_CLIENT_H_DIP: i32 = 620;
 const SIDEBAR_W: f32 = 166.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SettingsTab {
     Trigger,
     Shortcuts,
@@ -81,20 +82,62 @@ enum SettingsTab {
     About,
 }
 
-impl SettingsTab {
-    const ALL: [SettingsTab; 10] = [
-        SettingsTab::Trigger,
-        SettingsTab::Shortcuts,
-        SettingsTab::Appearance,
-        SettingsTab::DesktopZones,
-        SettingsTab::DesktopWidgets,
-        SettingsTab::Notifications,
-        SettingsTab::Storage,
-        SettingsTab::Privacy,
-        SettingsTab::Perf,
-        SettingsTab::About,
-    ];
+const SIDEBAR_GROUPS: [(&str, &[SettingsTab]); 3] = [
+    (
+        "基础",
+        &[SettingsTab::Appearance, SettingsTab::Trigger, SettingsTab::Shortcuts],
+    ),
+    (
+        "桌面工具",
+        &[SettingsTab::DesktopWidgets, SettingsTab::DesktopZones, SettingsTab::Notifications],
+    ),
+    (
+        "数据与系统",
+        &[SettingsTab::Storage, SettingsTab::Privacy, SettingsTab::Perf, SettingsTab::About],
+    ),
+];
 
+const SIDEBAR_GROUP_HEADER_H: f32 = 16.0;
+const SIDEBAR_ITEM_H: f32 = 30.0;
+const SIDEBAR_GROUP_GAP: f32 = 12.0;
+
+fn sidebar_layout() -> (Vec<(&'static str, f32)>, Vec<(SettingsTab, D2D_RECT_F)>) {
+    let mut headers = Vec::with_capacity(SIDEBAR_GROUPS.len());
+    let mut items = Vec::with_capacity(10);
+    let mut y = 46.0f32;
+    for (gi, (title, tabs)) in SIDEBAR_GROUPS.iter().enumerate() {
+        if gi > 0 {
+            y += SIDEBAR_GROUP_GAP;
+        }
+        headers.push((*title, y));
+        y += SIDEBAR_GROUP_HEADER_H + 3.0;
+        for &tab in *tabs {
+            items.push((
+                tab,
+                D2D_RECT_F {
+                    left: 10.0,
+                    top: y,
+                    right: SIDEBAR_W - 10.0,
+                    bottom: y + 27.0,
+                },
+            ));
+            y += SIDEBAR_ITEM_H;
+        }
+    }
+    (headers, items)
+}
+
+fn sidebar_tab_at(y: f32) -> Option<SettingsTab> {
+    let (_, items) = sidebar_layout();
+    for (tab, rect) in items {
+        if y >= rect.top && y <= rect.bottom + 2.0 {
+            return Some(tab);
+        }
+    }
+    None
+}
+
+impl SettingsTab {
     fn label(&self) -> &'static str {
         match self {
             SettingsTab::Trigger => "顶部触发",
@@ -135,15 +178,21 @@ const NOTIF_DURATION_OPTIONS: [(&str, u64); 4] = [
 ];
 
 const CHOICES_WIDTH: f32 = 312.0;
-/// Desktop-widget list layout inside the settings page (logical DIPs).
-const QUICK_ADD_TOP: f32 = 140.0;
-const QUICK_ADD_BOTTOM: f32 = 172.0;
-const FIXED_ROW_Y: f32 = 202.0;
-const CUSTOM_LIST_Y: f32 = 276.0;
-const CUSTOM_ROW_H: f32 = 42.0;
-const WIDGET_BTN_W: f32 = 54.0;
-const WIDGET_BTN_GAP: f32 = 6.0;
-const WIDGET_VIS_ZONE_W: f32 = 42.0;
+/// Minimal Desktop-Widget list layout inside the settings page (logical DIPs).
+const QUICK_ADD_TOP: f32 = 82.0;
+const QUICK_ADD_BOTTOM: f32 = 136.0;
+const FIXED_ROW_Y: f32 = 172.0;
+const CUSTOM_ROW_H: f32 = 50.0;
+const CUSTOM_LIST_Y: f32 = FIXED_ROW_Y + CUSTOM_ROW_H;
+
+fn widget_global_switch_rect(cr: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: cr - 116.0,
+        top: 14.0,
+        right: cr,
+        bottom: 44.0,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WidgetLaunch {
@@ -155,27 +204,52 @@ pub enum WidgetLaunch {
     EditCard(usize),
 }
 
-const QUICK_ADD_KINDS: [(WidgetKind, &str); 4] = [
-    (WidgetKind::SystemMonitor, "＋ 监测卡"),
-    (WidgetKind::Weather, "＋ 天气卡"),
-    (WidgetKind::StickyNote, "＋ 便签"),
-    (WidgetKind::Text, "＋ 文字卡"),
+struct QuickAddSpec {
+    kind: WidgetKind,
+    title: &'static str,
+    subtitle: &'static str,
+    icon: KubaiIcon,
+}
+
+const QUICK_ADD_SPECS: [QuickAddSpec; 4] = [
+    QuickAddSpec {
+        kind: WidgetKind::SystemMonitor,
+        title: "监测卡",
+        subtitle: "CPU · 内存曲线",
+        icon: KubaiIcon::Activity,
+    },
+    QuickAddSpec {
+        kind: WidgetKind::Weather,
+        title: "天气卡",
+        subtitle: "温度与 3 日预报",
+        icon: KubaiIcon::CloudDownload,
+    },
+    QuickAddSpec {
+        kind: WidgetKind::StickyNote,
+        title: "便签卡",
+        subtitle: "桌面可勾选待办",
+        icon: KubaiIcon::ListChecks,
+    },
+    QuickAddSpec {
+        kind: WidgetKind::Text,
+        title: "文字卡",
+        subtitle: "标语与装饰贴纸",
+        icon: KubaiIcon::AlignLeft,
+    },
 ];
 
-fn quick_add_card_rects(cx: f32, cr: f32) -> [(WidgetKind, &'static str, D2D_RECT_F); 4] {
+fn quick_add_card_rects(cx: f32, cr: f32) -> [(WidgetKind, D2D_RECT_F); 4] {
     let gap = 8.0;
     let total_w = (cr - cx).max(240.0);
     let btn_w = (total_w - gap * 3.0) / 4.0;
     let mut out = [(
         WidgetKind::Text,
-        "",
         D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
     ); 4];
-    for (i, &(kind, label)) in QUICK_ADD_KINDS.iter().enumerate() {
+    for (i, spec) in QUICK_ADD_SPECS.iter().enumerate() {
         let l = cx + i as f32 * (btn_w + gap);
         out[i] = (
-            kind,
-            label,
+            spec.kind,
             D2D_RECT_F {
                 left: l,
                 top: QUICK_ADD_TOP,
@@ -187,20 +261,71 @@ fn quick_add_card_rects(cx: f32, cr: f32) -> [(WidgetKind, &'static str, D2D_REC
     out
 }
 
-/// Hit-zone geometry shared by fixed-card row and custom-card rows.
+/// Hit-zone geometry shared by the unified card list rows: `[row body | hover Trash | toggle | chevron]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct WidgetRowZones {
-    vis_l: f32,
-    edit_l: f32,
     del_l: f32,
+    del_r: f32,
+    vis_l: f32,
+    vis_r: f32,
+    chev_l: f32,
     right: f32,
 }
 
 fn widget_row_zones(cr: f32) -> WidgetRowZones {
-    let del_l = cr - WIDGET_BTN_W;
-    let edit_l = del_l - WIDGET_BTN_GAP - WIDGET_BTN_W;
-    let vis_l = edit_l - WIDGET_BTN_GAP - WIDGET_VIS_ZONE_W;
-    WidgetRowZones { vis_l, edit_l, del_l, right: cr }
+    let chev_l = cr - 22.0;
+    let vis_r = chev_l - 6.0;
+    let vis_l = vis_r - 38.0;
+    let del_r = vis_l - 8.0;
+    let del_l = del_r - 28.0;
+    WidgetRowZones { del_l, del_r, vis_l, vis_r, chev_l, right: cr }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WidgetListHover {
+    QuickAdd(WidgetKind),
+    FixedRow,
+    UserRow(usize),
+    UserRowDelete(usize),
+}
+
+fn classify_widget_list_hover(
+    cr: f32,
+    win_h: f32,
+    y: f32,
+    x: f32,
+    cards_len: usize,
+    page: usize,
+) -> Option<WidgetListHover> {
+    let cx = SIDEBAR_W + 24.0;
+    if x < cx || x > cr {
+        return None;
+    }
+    if (QUICK_ADD_TOP..=QUICK_ADD_BOTTOM).contains(&y) {
+        for (kind, rect) in quick_add_card_rects(cx, cr) {
+            if x >= rect.left && x <= rect.right {
+                return Some(WidgetListHover::QuickAdd(kind));
+            }
+        }
+        return None;
+    }
+    if y >= FIXED_ROW_Y && y < FIXED_ROW_Y + CUSTOM_ROW_H {
+        return Some(WidgetListHover::FixedRow);
+    }
+    let rpp = card_rows_per_page(win_h);
+    if y >= CUSTOM_LIST_Y && y < CUSTOM_LIST_Y + CUSTOM_ROW_H * rpp as f32 {
+        let row = ((y - CUSTOM_LIST_Y) / CUSTOM_ROW_H).floor() as usize;
+        let pages = cards_len.div_ceil(rpp).max(1);
+        let idx = page.min(pages - 1) * rpp + row;
+        if idx < cards_len {
+            let z = widget_row_zones(cr);
+            if x >= z.del_l && x <= z.del_r {
+                return Some(WidgetListHover::UserRowDelete(idx));
+            }
+            return Some(WidgetListHover::UserRow(idx));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,13 +342,13 @@ enum WidgetListClick {
 }
 
 fn classify_widget_list_click(cr: f32, win_h: f32, y: f32, x: f32, cards_len: usize, page: usize) -> WidgetListClick {
+    let cx = SIDEBAR_W + 24.0;
     let rpp = card_rows_per_page(win_h);
-    if (62.0..118.0).contains(&y) {
+    if rect_contains(widget_global_switch_rect(cr), x, y) {
         return WidgetListClick::ToggleGlobal;
     }
     if (QUICK_ADD_TOP - 2.0..=QUICK_ADD_BOTTOM + 2.0).contains(&y) {
-        let cx = SIDEBAR_W + 24.0;
-        for (kind, _, rect) in quick_add_card_rects(cx, cr) {
+        for (kind, rect) in quick_add_card_rects(cx, cr) {
             if x >= rect.left && x <= rect.right {
                 return WidgetListClick::AddCard(kind);
             }
@@ -231,14 +356,13 @@ fn classify_widget_list_click(cr: f32, win_h: f32, y: f32, x: f32, cards_len: us
         return WidgetListClick::None;
     }
     let z = widget_row_zones(cr);
-    if y >= FIXED_ROW_Y && y < FIXED_ROW_Y + 42.0 {
-        if x >= z.vis_l && x < z.edit_l {
+    if y >= FIXED_ROW_Y && y < FIXED_ROW_Y + CUSTOM_ROW_H {
+        if x >= z.vis_l && x <= z.vis_r {
             return WidgetListClick::ToggleFixedVisible;
         }
-        if x >= SIDEBAR_W + 24.0 && x < z.vis_l || (x >= z.edit_l && x < z.del_l) {
+        if x >= cx && x <= z.right {
             return WidgetListClick::OpenFixedDetail;
         }
-        // Clicks on delete slot of fixed card do nothing (fixed card cannot be deleted).
         return WidgetListClick::None;
     }
     if y >= CUSTOM_LIST_Y && y < CUSTOM_LIST_Y + CUSTOM_ROW_H * rpp as f32 {
@@ -246,16 +370,13 @@ fn classify_widget_list_click(cr: f32, win_h: f32, y: f32, x: f32, cards_len: us
         let pages = cards_len.div_ceil(rpp).max(1);
         let idx = page.min(pages - 1) * rpp + row;
         if idx < cards_len {
-            if x >= z.del_l && x <= z.right {
+            if x >= z.del_l && x <= z.del_r {
                 return WidgetListClick::DeleteCard(idx);
             }
-            if x >= z.edit_l && x < z.del_l {
-                return WidgetListClick::OpenCardDetail(idx);
-            }
-            if x >= z.vis_l && x < z.edit_l {
+            if x >= z.vis_l && x <= z.vis_r {
                 return WidgetListClick::ToggleCardVisible(idx);
             }
-            if x >= SIDEBAR_W + 24.0 && x < z.vis_l {
+            if x >= cx && x <= z.right {
                 return WidgetListClick::OpenCardDetail(idx);
             }
         }
@@ -638,6 +759,9 @@ struct SettingsState {
     owner_hwnd: HWND,
     tab: SettingsTab,
     widget_page: usize,
+    hover_tab: Option<SettingsTab>,
+    hover_widget: Option<WidgetListHover>,
+    tracking_mouse: bool,
     open_dropdown: Option<HotkeyField>,
     dropdown_hover_idx: Option<usize>,
     recording_hotkey: Option<HotkeyField>,
@@ -895,6 +1019,9 @@ fn open_settings_internal(
                 owner_hwnd,
                 tab: initial_tab,
                 widget_page: 0,
+                hover_tab: None,
+                hover_widget: None,
+                tracking_mouse: false,
                 open_dropdown: None,
                 dropdown_hover_idx: None,
                 recording_hotkey: None,
@@ -1184,13 +1311,21 @@ unsafe extern "system" fn settings_wnd_proc(
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let mut need_track = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
-                    let client_w = st
+                    if !st.tracking_mouse {
+                        st.tracking_mouse = true;
+                        need_track = true;
+                    }
+                    let (client_w, win_h) = st
                         .d2d
                         .as_ref()
-                        .map(|d| d.rt.GetSize().width)
-                        .unwrap_or(CLIENT_W_DIP as f32);
+                        .map(|d| {
+                            let sz = d.rt.GetSize();
+                            (sz.width, sz.height)
+                        })
+                        .unwrap_or((CLIENT_W_DIP as f32, CLIENT_H_DIP as f32));
                     let cr = client_w - 28.0;
                     if st.dragging_opacity && st.tab == SettingsTab::Appearance {
                         let next = opacity_percent_from_x(cr, x);
@@ -1205,6 +1340,49 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.dropdown_hover_idx = next_hover;
                             let _ = InvalidateRect(hwnd, None, false);
                         }
+                    } else {
+                        let next_tab = if x < SIDEBAR_W { sidebar_tab_at(y) } else { None };
+                        let next_widget = if st.tab == SettingsTab::DesktopWidgets
+                            && !widget_detail_view::is_open()
+                        {
+                            classify_widget_list_hover(
+                                cr,
+                                win_h,
+                                y,
+                                x,
+                                st.config.desktop_widgets.widgets.len(),
+                                st.widget_page,
+                            )
+                        } else {
+                            None
+                        };
+                        if st.hover_tab != next_tab || st.hover_widget != next_widget {
+                            st.hover_tab = next_tab;
+                            st.hover_widget = next_widget;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+            });
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            SETTINGS_WIN.with(|slot| {
+                if let Some(ref mut st) = *slot.borrow_mut() {
+                    st.tracking_mouse = false;
+                    if st.hover_tab.is_some() || st.hover_widget.is_some() {
+                        st.hover_tab = None;
+                        st.hover_widget = None;
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
             });
@@ -1247,6 +1425,11 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u32;
+            if vk == VK_ESCAPE.0 as u32 && widget_detail_view::is_open() {
+                widget_detail_view::close(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
             let mut handled = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
@@ -1351,15 +1534,16 @@ unsafe extern "system" fn settings_wnd_proc(
                                 pending_close_detail = true;
                             }
                             st.tab = SettingsTab::About;
+                            st.hover_widget = None;
                             let _ = InvalidateRect(hwnd, None, false);
                             return;
                         }
-                        let idx = ((y - 46.0) / 34.0).floor() as isize;
-                        if idx >= 0 && (idx as usize) < SettingsTab::ALL.len() {
+                        if let Some(next_tab) = sidebar_tab_at(y) {
                             if widget_detail_view::is_open() {
                                 pending_close_detail = true;
                             }
-                            st.tab = SettingsTab::ALL[idx as usize];
+                            st.tab = next_tab;
+                            st.hover_widget = None;
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         return;
@@ -1923,7 +2107,18 @@ fn paint_settings(st: &SettingsState) {
         let b_ok = mk_brush(rt, pal.status_ok).unwrap_or_else(|| b_accent.clone());
         let b_warn = mk_brush(rt, pal.status_warn).unwrap_or_else(|| b_accent.clone());
 
-        // Sidebar divider
+        // Sidebar subtle flat surface tint + 1px hairline divider
+        let sidebar_bg = if dark {
+            [0.075, 0.086, 0.110, 1.0]
+        } else {
+            [0.969, 0.973, 0.980, 1.0]
+        };
+        if let Some(b_sb) = mk_brush(rt, sidebar_bg) {
+            rt.FillRectangle(
+                &D2D_RECT_F { left: 0.0, top: 0.0, right: SIDEBAR_W, bottom: win_h },
+                &b_sb,
+            );
+        }
         rt.DrawLine(
             D2D_POINT_2F { x: SIDEBAR_W, y: 0.0 },
             D2D_POINT_2F { x: SIDEBAR_W, y: win_h },
@@ -1933,38 +2128,69 @@ fn paint_settings(st: &SettingsState) {
         );
 
         let stroke = d2d.round_stroke.as_ref();
-        icons::draw_brand_mark_sized(rt, 18.0, 18.5, 14.5, &b_ink1, &b_accent, &b_ink2, stroke);
+        icons::draw_brand_mark_sized(rt, 18.0, 16.5, 14.5, &b_ink1, &b_accent, &b_ink2, stroke);
         draw_str(
             rt,
             &d2d.font_small,
             "布吉岛 设置",
-            D2D_RECT_F { left: 38.0, top: 18.0, right: SIDEBAR_W - 10.0, bottom: 38.0 },
+            D2D_RECT_F { left: 38.0, top: 16.0, right: SIDEBAR_W - 10.0, bottom: 36.0 },
             &b_ink3,
         );
 
-        for (i, tab) in SettingsTab::ALL.iter().enumerate() {
-            let ty = 46.0 + i as f32 * 34.0;
-            let active = *tab == st.tab;
+        let (sb_headers, sb_items) = sidebar_layout();
+        for (title, hy) in sb_headers {
+            draw_str(
+                rt,
+                &d2d.font_small,
+                title,
+                D2D_RECT_F {
+                    left: 18.0,
+                    top: hy,
+                    right: SIDEBAR_W - 12.0,
+                    bottom: hy + SIDEBAR_GROUP_HEADER_H,
+                },
+                &b_ink3,
+            );
+        }
+
+        let nav_active_bg = if dark {
+            [1.0, 1.0, 1.0, 0.095]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        let nav_hover_bg = if dark {
+            [1.0, 1.0, 1.0, 0.045]
+        } else {
+            [0.059, 0.090, 0.165, 0.045]
+        };
+        let b_nav_active = mk_brush(rt, nav_active_bg);
+        let b_nav_hover = mk_brush(rt, nav_hover_bg);
+
+        for (tab, rect) in sb_items {
+            let active = tab == st.tab;
+            let hovered = !active && st.hover_tab == Some(tab);
+            let rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: UiRadius::CONTROL,
+                radiusY: UiRadius::CONTROL,
+            };
             if active {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: 10.0,
-                        top: ty,
-                        right: SIDEBAR_W - 10.0,
-                        bottom: ty + 28.0,
-                    },
-                    radiusX: UiRadius::CONTROL,
-                    radiusY: UiRadius::CONTROL,
-                };
-                rt.FillRoundedRectangle(&rr, &b_sel);
+                if let Some(ref b_act) = b_nav_active {
+                    rt.FillRoundedRectangle(&rr, b_act);
+                }
+                rt.DrawRoundedRectangle(&rr, &b_hair, 1.0, None);
+            } else if hovered {
+                if let Some(ref b_hov) = b_nav_hover {
+                    rt.FillRoundedRectangle(&rr, b_hov);
+                }
             }
             icons::draw_kubai_icon(
                 rt,
                 tab.icon(),
                 19.0,
-                ty + 6.5,
-                15.0,
-                if active { &b_accent } else { &b_ink2 },
+                rect.top + 6.0,
+                14.5,
+                if active { &b_accent } else { &b_ink3 },
                 stroke,
                 false,
             );
@@ -1973,22 +2199,22 @@ fn paint_settings(st: &SettingsState) {
                 if active { &d2d.font_bold } else { &d2d.font_body },
                 tab.label(),
                 D2D_RECT_F {
-                    left: 41.0,
-                    top: ty + 5.0,
+                    left: 40.0,
+                    top: rect.top + 4.5,
                     right: SIDEBAR_W - 18.0,
-                    bottom: ty + 26.0,
+                    bottom: rect.bottom - 2.0,
                 },
-                if active { &b_ink1 } else { &b_ink2 },
+                if active || hovered { &b_ink1 } else { &b_ink2 },
             );
-            if *tab == SettingsTab::About && st.update_state.has_available_update() {
+            if tab == SettingsTab::About && st.update_state.has_available_update() {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F {
                             x: SIDEBAR_W - 22.0,
-                            y: ty + 14.0,
+                            y: (rect.top + rect.bottom) * 0.5,
                         },
-                        radiusX: 3.5,
-                        radiusY: 3.5,
+                        radiusX: 3.0,
+                        radiusY: 3.0,
                     },
                     &b_accent,
                 );
@@ -1996,30 +2222,26 @@ fn paint_settings(st: &SettingsState) {
         }
 
         // Bottom-left persistent version badge (clickable -> jumps to About & Update tab)
-        let ver_badge_rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 12.0,
-                top: win_h - 38.0,
-                right: SIDEBAR_W - 12.0,
-                bottom: win_h - 12.0,
-            },
-            radiusX: UiRadius::CONTROL,
-            radiusY: UiRadius::CONTROL,
-        };
-        rt.FillRoundedRectangle(&ver_badge_rr, &b_sel);
+        rt.DrawLine(
+            D2D_POINT_2F { x: 12.0, y: win_h - 42.0 },
+            D2D_POINT_2F { x: SIDEBAR_W - 12.0, y: win_h - 42.0 },
+            &b_hair,
+            1.0,
+            None,
+        );
         let badge_txt = if st.update_state.has_available_update() {
             format!("v{CURRENT_VERSION} · 有新版本")
         } else {
-            format!("版本 v{CURRENT_VERSION}")
+            format!("ClipIsland v{CURRENT_VERSION}")
         };
         draw_str(
             rt,
             &d2d.font_small,
             &badge_txt,
             D2D_RECT_F {
-                left: 20.0,
-                top: win_h - 33.0,
-                right: SIDEBAR_W - 16.0,
+                left: 16.0,
+                top: win_h - 32.0,
+                right: SIDEBAR_W - 12.0,
                 bottom: win_h - 14.0,
             },
             if st.update_state.has_available_update() {
@@ -2032,13 +2254,35 @@ fn paint_settings(st: &SettingsState) {
         // Section Header
         let cx = SIDEBAR_W + 24.0;
         let cr = win_w - 28.0;
+        let header_right = if st.tab == SettingsTab::DesktopWidgets && !widget_detail_view::is_open() {
+            cr - 124.0
+        } else {
+            cr
+        };
         draw_str(
             rt,
             &d2d.font_title,
             if st.save_failed { "未能保存，已恢复原设置" } else { st.tab.label() },
-            D2D_RECT_F { left: cx, top: 18.0, right: cr, bottom: 46.0 },
+            D2D_RECT_F { left: cx, top: 18.0, right: header_right, bottom: 46.0 },
             &b_ink1,
         );
+        if st.tab == SettingsTab::DesktopWidgets && !widget_detail_view::is_open() {
+            let sw_box = widget_global_switch_rect(cr);
+            let on = st.config.desktop_widgets.enabled;
+            draw_str(
+                rt,
+                &d2d.font_small,
+                if on { "已启用" } else { "已全部隐藏" },
+                D2D_RECT_F {
+                    left: sw_box.left,
+                    top: 20.0,
+                    right: sw_box.right - 44.0,
+                    bottom: 40.0,
+                },
+                &b_ink2,
+            );
+            draw_compact_switch(rt, sw_box.right - 36.0, 20.0, on, &pal);
+        }
         rt.DrawLine(
             D2D_POINT_2F { x: cx, y: 50.0 },
             D2D_POINT_2F { x: cr, y: 50.0 },
@@ -2492,134 +2736,227 @@ fn paint_settings(st: &SettingsState) {
                 if widget_detail_view::is_open() {
                     // Embedded detail child HWND paints this content area.
                 } else {
-                    draw_switch_row(
-                        rt, d2d, cx, cr, 62.0,
-                        "启用桌面卡",
-                        "控制所有桌面卡显示；每张卡还可通过右侧开关单独控制显隐",
-                        st.config.desktop_widgets.enabled,
-                        &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
-                    );
-                    // Quick-Add 4-Card Gallery Bar (SystemMonitor / Weather / StickyNote / Text)
+                    let dw = &st.config.desktop_widgets;
+                    let at_cap = dw.widgets.len() >= MAX_DESKTOP_WIDGETS;
+                    let surface_bg = if dark {
+                        [1.0, 1.0, 1.0, 0.036]
+                    } else {
+                        [0.969, 0.973, 0.980, 1.0]
+                    };
+                    let surface_hover = if dark {
+                        [1.0, 1.0, 1.0, 0.068]
+                    } else {
+                        [0.941, 0.953, 0.973, 1.0]
+                    };
+
+                    // 1. Restrained 4 Quick-Add Cards (zero clashing rainbow blocks)
                     draw_str(
                         rt,
                         &d2d.font_small,
-                        "快速添加桌面卡（点击打开可视化编辑器与实时预览）",
-                        D2D_RECT_F { left: cx, top: 121.0, right: cr, bottom: 137.0 },
+                        "新建卡片",
+                        D2D_RECT_F { left: cx, top: 62.0, right: cr, bottom: 78.0 },
                         &b_ink3,
                     );
-                    let at_cap = st.config.desktop_widgets.widgets.len() >= MAX_DESKTOP_WIDGETS;
-                    for (kind, label, rect) in quick_add_card_rects(cx, cr) {
-                        let (bg_rgba, fg_rgba) = widget_kind_tint(kind, dark);
-                        let fill = if at_cap { pal.row_selected } else { bg_rgba };
-                        let border = if at_cap { pal.hairline } else { [fg_rgba[0], fg_rgba[1], fg_rgba[2], if dark { 0.34 } else { 0.24 }] };
-                        let rr = D2D1_ROUNDED_RECT { rect, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL };
-                        if let Some(b_bg) = mk_brush(rt, fill) {
+                    let rects = quick_add_card_rects(cx, cr);
+                    for (i, (kind, rect)) in rects.iter().enumerate() {
+                        let spec = &QUICK_ADD_SPECS[i];
+                        let hovered = !at_cap && st.hover_widget == Some(WidgetListHover::QuickAdd(*kind));
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: *rect,
+                            radiusX: UiRadius::CARD,
+                            radiusY: UiRadius::CARD,
+                        };
+                        if let Some(b_bg) = mk_brush(rt, if hovered { surface_hover } else { surface_bg }) {
                             rt.FillRoundedRectangle(&rr, &b_bg);
                         }
-                        if let Some(b_bd) = mk_brush(rt, border) {
-                            rt.DrawRoundedRectangle(&rr, &b_bd, 1.0, None);
+                        rt.DrawRoundedRectangle(&rr, &b_hair, 1.0, None);
+
+                        // Top-left muted icon chip + top-right quiet '+'
+                        let icon_box = D2D_RECT_F {
+                            left: rect.left + 10.0,
+                            top: rect.top + 8.0,
+                            right: rect.left + 30.0,
+                            bottom: rect.top + 28.0,
+                        };
+                        let icon_fill = if hovered {
+                            [pal.accent[0], pal.accent[1], pal.accent[2], if dark { 0.18 } else { 0.11 }]
+                        } else {
+                            pal.row_selected
+                        };
+                        if let Some(b_ib) = mk_brush(rt, icon_fill) {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: icon_box, radiusX: 6.0, radiusY: 6.0 },
+                                &b_ib,
+                            );
                         }
-                        if let Some(b_fg) = mk_brush(rt, if at_cap { pal.ink_muted } else { fg_rgba }) {
-                            draw_str(rt, &d2d.font_seg_center, label, rect, &b_fg);
-                        }
+                        icons::draw_kubai_icon(
+                            rt,
+                            spec.icon,
+                            icon_box.left + 3.5,
+                            icon_box.top + 3.5,
+                            13.0,
+                            if at_cap {
+                                &b_ink3
+                            } else if hovered {
+                                &b_accent
+                            } else {
+                                &b_ink2
+                            },
+                            stroke,
+                            false,
+                        );
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            "＋",
+                            D2D_RECT_F {
+                                left: rect.right - 22.0,
+                                top: rect.top + 8.0,
+                                right: rect.right - 8.0,
+                                bottom: rect.top + 26.0,
+                            },
+                            if hovered { &b_accent } else { &b_ink3 },
+                        );
+                        draw_str(
+                            rt,
+                            &d2d.font_bold,
+                            spec.title,
+                            D2D_RECT_F {
+                                left: rect.left + 10.0,
+                                top: rect.top + 31.0,
+                                right: rect.right - 8.0,
+                                bottom: rect.top + 48.0,
+                            },
+                            if at_cap { &b_ink3 } else { &b_ink1 },
+                        );
+                        let _ = spec.subtitle;
                     }
 
-                    let dw = &st.config.desktop_widgets;
-                    // Fixed built-in network card section
-                    draw_str(
-                        rt,
-                        &d2d.font_small,
-                        "内置固定卡片（实时网络卡，不可删除）",
-                        D2D_RECT_F { left: cx, top: 182.0, right: cr, bottom: 199.0 },
-                        &b_ink3,
-                    );
-                    let z = widget_row_zones(cr);
-                    draw_card_row_chrome(rt, cx, FIXED_ROW_Y, cr, z, true, dw.network_card.visible, &pal, &b_sel);
-                    draw_widget_kind_badge(rt, d2d, cx + 10.0, FIXED_ROW_Y + 5.0, WidgetKind::Network, dark);
-                    let fixed_title = if dw.network_card.title.trim().is_empty() {
-                        "实时网络".to_string()
+                    // 2. Unified Grouped Card List (Built-in Network + User Cards)
+                    let cards = &dw.widgets;
+                    let total_cards = 1 + cards.len();
+                    let shown_cnt = if dw.enabled {
+                        cards.iter().filter(|w| w.visible).count()
+                            + if dw.network_card.visible { 1 } else { 0 }
                     } else {
-                        dw.network_card.title.trim().to_string()
+                        0
                     };
                     draw_str(
                         rt,
-                        &d2d.font_bold,
-                        &fixed_title,
-                        D2D_RECT_F { left: cx + 58.0, top: FIXED_ROW_Y + 3.0, right: z.vis_l - 8.0, bottom: FIXED_ROW_Y + 21.0 },
-                        if dw.network_card.visible { &b_ink1 } else { &b_ink3 },
-                    );
-                    let fmeta = widget_list_meta(&dw.network_card);
-                    draw_str(
-                        rt,
                         &d2d.font_small,
-                        &fmeta,
-                        D2D_RECT_F { left: cx + 12.0, top: FIXED_ROW_Y + 21.0, right: z.vis_l - 8.0, bottom: FIXED_ROW_Y + 37.0 },
+                        &format!("已添加卡片（{} / {}）", total_cards, MAX_DESKTOP_WIDGETS + 1),
+                        D2D_RECT_F { left: cx, top: 150.0, right: cx + 220.0, bottom: 168.0 },
                         &b_ink3,
                     );
-                    draw_mini_switch(rt, z, FIXED_ROW_Y, dw.network_card.visible, &pal, &b_sel);
-                    draw_row_buttons(rt, d2d, z, FIXED_ROW_Y, true, false, &b_sel, &b_ink1, &b_ink2, &pal);
+                    draw_str(
+                        rt,
+                        &d2d.font_val_right,
+                        &format!("当前显示 {} 张 · 点击任意行编辑", shown_cnt),
+                        D2D_RECT_F { left: cx + 200.0, top: 150.0, right: cr, bottom: 168.0 },
+                        &b_ink3,
+                    );
 
-                    // User desktop cards section (SystemMonitor / Weather / StickyNote / Text)
-                    let cards = &dw.widgets;
-                    let shown_cnt = cards.iter().filter(|w| w.visible).count() + if dw.network_card.visible { 1 } else { 0 };
-                    draw_str(
+                    let rpp = card_rows_per_page(win_h);
+                    let pages = cards.len().div_ceil(rpp).max(1);
+                    let page = st.widget_page.min(pages - 1);
+                    let page_user_count = cards.len().saturating_sub(page * rpp).min(rpp);
+                    let group_rows = 1 + page_user_count;
+                    let group_bottom = FIXED_ROW_Y + group_rows as f32 * CUSTOM_ROW_H;
+                    let group_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx,
+                            top: FIXED_ROW_Y,
+                            right: cr,
+                            bottom: group_bottom,
+                        },
+                        radiusX: UiRadius::CARD,
+                        radiusY: UiRadius::CARD,
+                    };
+                    if let Some(b_grp) = mk_brush(rt, surface_bg) {
+                        rt.FillRoundedRectangle(&group_rr, &b_grp);
+                    }
+
+                    let z = widget_row_zones(cr);
+
+                    // Row 0: Built-in Network Card
+                    let fixed_hovered = st.hover_widget == Some(WidgetListHover::FixedRow);
+                    draw_unified_widget_row(
                         rt,
-                        &d2d.font_small,
-                        &format!("我的桌面卡（{} / {} 张） · 当前共 {} 张显示中", cards.len(), MAX_DESKTOP_WIDGETS, shown_cnt),
-                        D2D_RECT_F { left: cx, top: 254.0, right: cr, bottom: 272.0 },
+                        d2d,
+                        &dw.network_card,
+                        cx,
+                        FIXED_ROW_Y,
+                        cr,
+                        z,
+                        true,
+                        fixed_hovered,
+                        false,
+                        false,
+                        surface_hover,
+                        &pal,
+                        &b_ink1,
                         &b_ink3,
+                        &b_hair,
+                        &b_sel,
+                        stroke,
                     );
+
+                    // Rows 1..: User Desktop Cards
+                    for i in 0..page_user_count {
+                        let idx = page * rpp + i;
+                        let Some(w) = cards.get(idx) else { break };
+                        let y = CUSTOM_LIST_Y + i as f32 * CUSTOM_ROW_H;
+                        let row_hovered = matches!(
+                            st.hover_widget,
+                            Some(WidgetListHover::UserRow(k)) | Some(WidgetListHover::UserRowDelete(k)) if k == idx
+                        );
+                        let del_hovered = st.hover_widget == Some(WidgetListHover::UserRowDelete(idx));
+                        draw_unified_widget_row(
+                            rt,
+                            d2d,
+                            w,
+                            cx,
+                            y,
+                            cr,
+                            z,
+                            false,
+                            row_hovered,
+                            del_hovered,
+                            true,
+                            surface_hover,
+                            &pal,
+                            &b_ink1,
+                            &b_ink3,
+                            &b_hair,
+                            &b_sel,
+                            stroke,
+                        );
+                    }
+
+                    // Crisp outer border over the unified container so row hover fills stay neatly framed
+                    rt.DrawRoundedRectangle(&group_rr, &b_hair, 1.0, None);
+
                     if cards.is_empty() {
                         draw_str(
                             rt,
                             &d2d.font_small,
-                            "还没有自定义桌面卡。点击上方「监测卡 / 天气卡 / 便签 / 文字卡」一键添加。",
-                            D2D_RECT_F { left: cx, top: 286.0, right: cr, bottom: 310.0 },
+                            "点击上方「监测卡 / 天气卡 / 便签卡 / 文字卡」添加更多桌面卡",
+                            D2D_RECT_F {
+                                left: cx + 2.0,
+                                top: group_bottom + 12.0,
+                                right: cr,
+                                bottom: group_bottom + 32.0,
+                            },
                             &b_ink3,
                         );
-                    } else {
-                        let rpp = card_rows_per_page(win_h);
-                        let pages = cards.len().div_ceil(rpp).max(1);
-                        let page = st.widget_page.min(pages - 1);
-                        for i in 0..rpp {
-                            let idx = page * rpp + i;
-                            let Some(w) = cards.get(idx) else { break };
-                            let y = CUSTOM_LIST_Y + i as f32 * CUSTOM_ROW_H;
-                            draw_card_row_chrome(rt, cx, y, cr, z, false, w.visible, &pal, &b_sel);
-                            draw_widget_kind_badge(rt, d2d, cx + 10.0, y + 5.0, w.kind, dark);
-                            let title = if w.title.trim().is_empty() {
-                                w.kind.label().to_string()
-                            } else {
-                                w.title.trim().to_string()
-                            };
-                            let short_title: String = title.chars().take(16).collect();
-                            draw_str(
-                                rt,
-                                &d2d.font_bold,
-                                &short_title,
-                                D2D_RECT_F { left: cx + 58.0, top: y + 3.0, right: z.vis_l - 8.0, bottom: y + 21.0 },
-                                if w.visible { &b_ink1 } else { &b_ink3 },
-                            );
-                            let meta = widget_list_meta(w);
-                            draw_str(
-                                rt,
-                                &d2d.font_small,
-                                &meta,
-                                D2D_RECT_F { left: cx + 12.0, top: y + 21.0, right: z.vis_l - 8.0, bottom: y + 37.0 },
-                                &b_ink3,
-                            );
-                            draw_mini_switch(rt, z, y, w.visible, &pal, &b_sel);
-                            draw_row_buttons(rt, d2d, z, y, true, true, &b_sel, &b_ink1, &b_ink2, &pal);
-                        }
-                        if pages > 1 {
-                            draw_str(
-                                rt,
-                                &d2d.font_small,
-                                &format!("第 {}/{} 页 · 点击翻页", page + 1, pages),
-                                D2D_RECT_F { left: cr - 210.0, top: win_h - 30.0, right: cr, bottom: win_h - 10.0 },
-                                &b_ink3,
-                            );
-                        }
+                    } else if pages > 1 {
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            &format!("第 {}/{} 页 · 点击翻页", page + 1, pages),
+                            D2D_RECT_F { left: cr - 210.0, top: win_h - 30.0, right: cr, bottom: win_h - 10.0 },
+                            &b_ink3,
+                        );
                     }
                 }
             }
@@ -3938,131 +4275,220 @@ unsafe fn draw_str(
     });
 }
 
-unsafe fn draw_card_row_chrome(
+unsafe fn draw_compact_switch(
     rt: &ID2D1HwndRenderTarget,
-    cx: f32,
+    x: f32,
     y: f32,
-    cr: f32,
-    _z: WidgetRowZones,
-    _is_fixed: bool,
-    _visible: bool,
+    checked: bool,
     pal: &ThemePalette,
-    _b_sel: &ID2D1SolidColorBrush,
 ) {
-    let dark = pal.island_bg[0] < 0.5;
-    let fill = if dark { [1.0, 1.0, 1.0, 0.035] } else { [0.972, 0.978, 0.988, 1.0] };
-    let row_rect = D2D_RECT_F { left: cx, top: y + 1.0, right: cr, bottom: y + 39.0 };
-    let rr = D2D1_ROUNDED_RECT { rect: row_rect, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL };
-    if let Some(b_bg) = mk_brush(rt, fill) {
-        rt.FillRoundedRectangle(&rr, &b_bg);
-    }
-    if let Some(b_bd) = mk_brush(rt, pal.hairline) {
-        rt.DrawRoundedRectangle(&rr, &b_bd, 1.0, None);
-    }
-}
-
-unsafe fn draw_mini_switch(
-    rt: &ID2D1HwndRenderTarget,
-    z: WidgetRowZones,
-    y: f32,
-    visible: bool,
-    pal: &ThemePalette,
-    _b_sel: &ID2D1SolidColorBrush,
-) {
-    let sx = z.vis_l + (WIDGET_VIS_ZONE_W - 36.0) * 0.5;
-    let sy = y + 10.0;
+    let w = 34.0;
+    let h = 18.0;
     let rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F { left: sx, top: sy, right: sx + 36.0, bottom: sy + 20.0 },
-        radiusX: 10.0,
-        radiusY: 10.0,
+        rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+        radiusX: 9.0,
+        radiusY: 9.0,
     };
-    if let Some(b_sw) = mk_brush(rt, if visible { pal.accent } else { pal.row_selected }) {
+    if let Some(b_sw) = mk_brush(rt, if checked { pal.accent } else { pal.row_selected }) {
         rt.FillRoundedRectangle(&rr, &b_sw);
     }
-    if !visible {
+    if !checked {
         if let Some(b_bd) = mk_brush(rt, pal.hairline) {
             rt.DrawRoundedRectangle(&rr, &b_bd, 1.0, None);
         }
     }
     if let Some(b_k) = mk_brush(rt, [1.0, 1.0, 1.0, 1.0]) {
-        let kx = if visible { sx + 25.0 } else { sx + 11.0 };
-        rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: sy + 10.0 }, radiusX: 7.0, radiusY: 7.0 }, &b_k);
-    }
-}
-
-unsafe fn draw_row_buttons(
-    rt: &ID2D1HwndRenderTarget,
-    d2d: &SettingsD2d,
-    z: WidgetRowZones,
-    y: f32,
-    show_edit: bool,
-    show_del: bool,
-    b_sel: &ID2D1SolidColorBrush,
-    _b_ink1: &ID2D1SolidColorBrush,
-    b_ink2: &ID2D1SolidColorBrush,
-    pal: &ThemePalette,
-) {
-    if show_edit {
-        let edit_rect = D2D_RECT_F { left: z.edit_l, top: y + 7.0, right: z.edit_l + WIDGET_BTN_W, bottom: y + 32.0 };
-        if let Some(b_acc) = mk_brush(rt, pal.accent) {
-            draw_str(rt, &d2d.font_seg_center, "编辑", edit_rect, &b_acc);
-        }
-    }
-    if show_del {
-        let del_rect = D2D_RECT_F { left: z.del_l, top: y + 7.0, right: z.right, bottom: y + 32.0 };
-        let _ = b_sel;
-        if let Some(bd) = mk_brush(rt, pal.status_danger) {
-            draw_str(rt, &d2d.font_seg_center, "删除", del_rect, &bd);
-        }
-    } else {
-        draw_str(rt, &d2d.font_seg_center, "内置", D2D_RECT_F { left: z.del_l, top: y + 7.0, right: z.right, bottom: y + 32.0 }, b_ink2);
-    }
-}
-
-fn widget_kind_tint(kind: WidgetKind, dark: bool) -> ([f32; 4], [f32; 4]) {
-    if dark {
-        match kind {
-            WidgetKind::Network => ([0.14, 0.25, 0.42, 0.45], [0.56, 0.78, 1.00, 1.0]),
-            WidgetKind::SystemMonitor => ([0.20, 0.22, 0.46, 0.48], [0.68, 0.74, 1.00, 1.0]),
-            WidgetKind::Weather => ([0.12, 0.28, 0.38, 0.48], [0.46, 0.84, 0.98, 1.0]),
-            WidgetKind::StickyNote => ([0.36, 0.28, 0.12, 0.48], [0.98, 0.82, 0.42, 1.0]),
-            WidgetKind::Text => ([0.22, 0.24, 0.29, 0.55], [0.84, 0.88, 0.96, 1.0]),
-        }
-    } else {
-        match kind {
-            WidgetKind::Network => ([0.90, 0.95, 1.00, 1.0], [0.11, 0.42, 0.82, 1.0]),
-            WidgetKind::SystemMonitor => ([0.92, 0.93, 1.00, 1.0], [0.27, 0.31, 0.78, 1.0]),
-            WidgetKind::Weather => ([0.89, 0.96, 0.99, 1.0], [0.06, 0.47, 0.67, 1.0]),
-            WidgetKind::StickyNote => ([0.99, 0.95, 0.84, 1.0], [0.65, 0.42, 0.04, 1.0]),
-            WidgetKind::Text => ([0.93, 0.95, 0.98, 1.0], [0.24, 0.30, 0.40, 1.0]),
-        }
-    }
-}
-
-unsafe fn draw_widget_kind_badge(
-    rt: &ID2D1HwndRenderTarget,
-    d2d: &SettingsD2d,
-    x: f32,
-    y: f32,
-    kind: WidgetKind,
-    dark: bool,
-) {
-    let (bg, fg) = widget_kind_tint(kind, dark);
-    let rect = D2D_RECT_F {
-        left: x,
-        top: y,
-        right: x + 42.0,
-        bottom: y + 17.0,
-    };
-    if let Some(b_bg) = mk_brush(rt, bg) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT { rect, radiusX: 5.0, radiusY: 5.0 },
-            &b_bg,
+        let kx = if checked { x + w - 9.5 } else { x + 9.5 };
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: y + h * 0.5 }, radiusX: 6.5, radiusY: 6.5 },
+            &b_k,
         );
     }
-    if let Some(b_fg) = mk_brush(rt, fg) {
-        draw_str(rt, &d2d.font_seg_center, kind.short_badge(), rect, &b_fg);
+}
+
+/// Real 28x28 color-swatch mini card preview (actual card background, 1px border, accent strip, and content lines).
+unsafe fn draw_mini_card_swatch(
+    rt: &ID2D1HwndRenderTarget,
+    x: f32,
+    y: f32,
+    card: &DesktopWidgetConfig,
+) {
+    let sz = 28.0;
+    let bg_rgb = parse_hex_color(&card.bg_color).unwrap_or([0.08, 0.08, 0.09]);
+    let ac_rgb = parse_hex_color(&card.accent_color).unwrap_or([0.36, 0.61, 0.97]);
+    let is_light = 0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2] > 0.68;
+    let bd_rgba = if is_light { [0.06, 0.09, 0.16, 0.16] } else { [1.0, 1.0, 1.0, 0.16] };
+    let l1_rgba = if is_light { [0.06, 0.09, 0.16, 0.24] } else { [1.0, 1.0, 1.0, 0.34] };
+    let l2_rgba = if is_light { [0.06, 0.09, 0.16, 0.13] } else { [1.0, 1.0, 1.0, 0.18] };
+
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F { left: x, top: y, right: x + sz, bottom: y + sz },
+        radiusX: 7.0,
+        radiusY: 7.0,
+    };
+    if let Some(b_bg) = mk_brush(rt, [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0]) {
+        rt.FillRoundedRectangle(&rr, &b_bg);
     }
+    if let Some(b_bd) = mk_brush(rt, bd_rgba) {
+        rt.DrawRoundedRectangle(&rr, &b_bd, 1.0, None);
+    }
+    if let Some(b_ac) = mk_brush(rt, [ac_rgb[0], ac_rgb[1], ac_rgb[2], 1.0]) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: x + 5.0, top: y + 6.0, right: x + 15.0, bottom: y + 8.5 },
+                radiusX: 1.25,
+                radiusY: 1.25,
+            },
+            &b_ac,
+        );
+    }
+    if let Some(b_l1) = mk_brush(rt, l1_rgba) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: x + 5.0, top: y + 14.5, right: x + 21.0, bottom: y + 17.0 },
+                radiusX: 1.25,
+                radiusY: 1.25,
+            },
+            &b_l1,
+        );
+    }
+    if let Some(b_l2) = mk_brush(rt, l2_rgba) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: x + 5.0, top: y + 19.5, right: x + 16.0, bottom: y + 22.0 },
+                radiusX: 1.25,
+                radiusY: 1.25,
+            },
+            &b_l2,
+        );
+    }
+}
+
+unsafe fn draw_chevron_right(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    rt.DrawLine(D2D_POINT_2F { x: cx - 2.2, y: cy - 4.0 }, D2D_POINT_2F { x: cx + 2.2, y: cy }, brush, 1.5, stroke);
+    rt.DrawLine(D2D_POINT_2F { x: cx + 2.2, y: cy }, D2D_POINT_2F { x: cx - 2.2, y: cy + 4.0 }, brush, 1.5, stroke);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_unified_widget_row(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    card: &DesktopWidgetConfig,
+    cx: f32,
+    y: f32,
+    cr: f32,
+    z: WidgetRowZones,
+    is_fixed: bool,
+    row_hovered: bool,
+    del_hovered: bool,
+    draw_top_divider: bool,
+    hover_fill: [f32; 4],
+    pal: &ThemePalette,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_ink3: &ID2D1SolidColorBrush,
+    b_hair: &ID2D1SolidColorBrush,
+    b_sel: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    if row_hovered {
+        if let Some(b_hov) = mk_brush(rt, hover_fill) {
+            rt.FillRectangle(
+                &D2D_RECT_F { left: cx + 1.0, top: y + 1.0, right: cr - 1.0, bottom: y + CUSTOM_ROW_H - 1.0 },
+                &b_hov,
+            );
+        }
+    }
+    if draw_top_divider {
+        rt.DrawLine(
+            D2D_POINT_2F { x: cx + 12.0, y },
+            D2D_POINT_2F { x: cr - 12.0, y },
+            b_hair,
+            1.0,
+            None,
+        );
+    }
+
+    // Left: 28x28 real card color-swatch thumbnail
+    draw_mini_card_swatch(rt, cx + 12.0, y + (CUSTOM_ROW_H - 28.0) * 0.5, card);
+
+    // Middle: Title (+ inline muted "内置" pill for built-in network card) + 1-line summary
+    let title = if card.title.trim().is_empty() {
+        card.kind.default_title().to_string()
+    } else {
+        card.title.trim().to_string()
+    };
+    let text_l = cx + 52.0;
+    let text_r = z.del_l - 8.0;
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        &title,
+        D2D_RECT_F { left: text_l, top: y + 7.0, right: if is_fixed { text_r - 36.0 } else { text_r }, bottom: y + 25.0 },
+        if card.visible { b_ink1 } else { b_ink3 },
+    );
+    if is_fixed {
+        let title_w = d2d
+            .typo
+            .measure_text_width(&d2d.font_bold, &title, (text_r - text_l - 42.0).max(20.0))
+            .ceil();
+        let pill_l = (text_l + title_w + 8.0).min(text_r - 32.0);
+        let pill_r = D2D_RECT_F { left: pill_l, top: y + 8.5, right: pill_l + 30.0, bottom: y + 23.5 };
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT { rect: pill_r, radiusX: 4.0, radiusY: 4.0 },
+            b_sel,
+        );
+        draw_str(rt, &d2d.font_seg_center, "内置", pill_r, b_ink3);
+    }
+    let meta = widget_list_meta(card);
+    draw_str(
+        rt,
+        &d2d.font_small,
+        &meta,
+        D2D_RECT_F { left: text_l, top: y + 26.0, right: text_r, bottom: y + 43.0 },
+        b_ink3,
+    );
+
+    // Right: Hover-revealed Trash icon (user cards only) + Compact Toggle Switch + Chevron
+    if !is_fixed && row_hovered {
+        let del_box = D2D_RECT_F {
+            left: z.del_l + 1.0,
+            top: y + (CUSTOM_ROW_H - 26.0) * 0.5,
+            right: z.del_r - 1.0,
+            bottom: y + (CUSTOM_ROW_H + 26.0) * 0.5,
+        };
+        if del_hovered {
+            if let Some(b_db) = mk_brush(rt, [pal.status_danger[0], pal.status_danger[1], pal.status_danger[2], 0.14]) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: del_box, radiusX: 6.0, radiusY: 6.0 },
+                    &b_db,
+                );
+            }
+        }
+        let b_trash = if del_hovered {
+            mk_brush(rt, pal.status_danger)
+        } else {
+            None
+        };
+        icons::draw_kubai_icon(
+            rt,
+            KubaiIcon::Trash,
+            (del_box.left + del_box.right) * 0.5 - 6.5,
+            (del_box.top + del_box.bottom) * 0.5 - 6.5,
+            13.0,
+            b_trash.as_ref().unwrap_or(b_ink3),
+            stroke,
+            false,
+        );
+    }
+
+    draw_compact_switch(rt, z.vis_l + 2.0, y + (CUSTOM_ROW_H - 18.0) * 0.5, card.visible, pal);
+    draw_chevron_right(rt, z.chev_l + 9.0, y + CUSTOM_ROW_H * 0.5, b_ink3, stroke);
 }
 
 fn widget_list_meta(w: &DesktopWidgetConfig) -> String {
@@ -4122,6 +4548,21 @@ fn widget_list_meta(w: &DesktopWidgetConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_sidebar_hits_all_ten_tabs_without_overlap() {
+        let (headers, items) = sidebar_layout();
+        assert_eq!(headers.len(), 3);
+        assert_eq!(items.len(), 10);
+        for pair in items.windows(2) {
+            assert!(pair[1].1.top > pair[0].1.bottom, "sidebar items must not overlap");
+        }
+        for (tab, rect) in items {
+            let mid_y = (rect.top + rect.bottom) * 0.5;
+            assert_eq!(sidebar_tab_at(mid_y), Some(tab));
+            assert!(rect.bottom < MIN_CLIENT_H_DIP as f32 - 48.0, "sidebar fits above version footer");
+        }
+    }
 
     #[test]
     fn trigger_controls_match_their_drawn_bounds_and_ignore_disabled_rows() {
@@ -4201,11 +4642,13 @@ mod tests {
     #[test]
     fn fixed_card_row_has_no_delete_action_and_switches_work() {
         let cr = CLIENT_W_DIP as f32 - 28.0;
-        let fy = FIXED_ROW_Y + 20.0;
+        let cx = SIDEBAR_W + 24.0;
+        let fy = FIXED_ROW_Y + CUSTOM_ROW_H * 0.5;
         let z = widget_row_zones(cr);
-        assert_eq!(classify_widget_list_click(cr, 600.0, fy, (z.vis_l + z.edit_l) * 0.5, 3, 0), WidgetListClick::ToggleFixedVisible);
-        assert_eq!(classify_widget_list_click(cr, 600.0, fy, (z.edit_l + z.del_l) * 0.5, 3, 0), WidgetListClick::OpenFixedDetail);
-        assert_eq!(classify_widget_list_click(cr, 600.0, fy, (z.del_l + z.right) * 0.5, 3, 0), WidgetListClick::None);
+        assert_eq!(classify_widget_list_click(cr, 600.0, fy, (z.vis_l + z.vis_r) * 0.5, 3, 0), WidgetListClick::ToggleFixedVisible);
+        assert_eq!(classify_widget_list_click(cr, 600.0, fy, cx + 60.0, 3, 0), WidgetListClick::OpenFixedDetail);
+        assert_eq!(classify_widget_list_click(cr, 600.0, fy, (z.del_l + z.del_r) * 0.5, 3, 0), WidgetListClick::OpenFixedDetail);
+        assert_eq!(classify_widget_list_hover(cr, 600.0, fy, cx + 60.0, 3, 0), Some(WidgetListHover::FixedRow));
     }
 
     #[test]
@@ -4213,16 +4656,23 @@ mod tests {
         let cr = CLIENT_W_DIP as f32 - 28.0;
         let cx = SIDEBAR_W + 24.0;
         let z = widget_row_zones(cr);
-        let cy = CUSTOM_LIST_Y + 20.0;
-        assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.del_l + z.right) * 0.5, 3, 0), WidgetListClick::DeleteCard(0));
-        assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.edit_l + z.del_l) * 0.5, 3, 0), WidgetListClick::OpenCardDetail(0));
-        assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.vis_l + z.edit_l) * 0.5, 3, 0), WidgetListClick::ToggleCardVisible(0));
-        for (kind, _, rect) in quick_add_card_rects(cx, cr) {
+        let cy = CUSTOM_LIST_Y + CUSTOM_ROW_H * 0.5;
+        assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.del_l + z.del_r) * 0.5, 3, 0), WidgetListClick::DeleteCard(0));
+        assert_eq!(classify_widget_list_click(cr, 600.0, cy, cx + 60.0, 3, 0), WidgetListClick::OpenCardDetail(0));
+        assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.vis_l + z.vis_r) * 0.5, 3, 0), WidgetListClick::ToggleCardVisible(0));
+        assert_eq!(classify_widget_list_hover(cr, 600.0, cy, (z.del_l + z.del_r) * 0.5, 3, 0), Some(WidgetListHover::UserRowDelete(0)));
+        assert_eq!(classify_widget_list_hover(cr, 600.0, cy, cx + 60.0, 3, 0), Some(WidgetListHover::UserRow(0)));
+        for (kind, rect) in quick_add_card_rects(cx, cr) {
             let mid_x = (rect.left + rect.right) * 0.5;
             let mid_y = (rect.top + rect.bottom) * 0.5;
             assert_eq!(classify_widget_list_click(cr, 600.0, mid_y, mid_x, 0, 0), WidgetListClick::AddCard(kind));
+            assert_eq!(classify_widget_list_hover(cr, 600.0, mid_y, mid_x, 0, 0), Some(WidgetListHover::QuickAdd(kind)));
         }
-        assert_eq!(classify_widget_list_click(cr, 600.0, 90.0, 300.0, 0, 0), WidgetListClick::ToggleGlobal);
+        let sw = widget_global_switch_rect(cr);
+        assert_eq!(
+            classify_widget_list_click(cr, 600.0, (sw.top + sw.bottom) * 0.5, (sw.left + sw.right) * 0.5, 0, 0),
+            WidgetListClick::ToggleGlobal
+        );
     }
 
     #[test]
