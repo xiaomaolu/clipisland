@@ -52,12 +52,13 @@ use crate::platform_win::settings_window::{
     WM_SETTINGS_APPLIED, WM_SETTINGS_HOTKEY_RECORDING, WidgetLaunch,
 };
 use crate::platform_win::shell_icons::{self, WM_SHELL_ICON_READY};
+use crate::platform_win::shortcut;
 use crate::platform_win::sys_monitor::{self, WM_SYS_SAMPLE};
 use crate::platform_win::tray::{
-    TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_DESKTOP_WIDGETS, MENU_ID_DESKTOP_ZONES,
-    MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON, MENU_ID_OPEN, MENU_ID_PAUSE,
-    MENU_ID_QUIT, MENU_ID_RESTORE_DESKTOP_ICONS, MENU_ID_SETTINGS, MENU_ID_SHOW_HIDDEN_WIDGETS,
-    MENU_ID_TRIGGER_OVERLAY, WM_TRAY_ICON,
+    TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_CREATE_SHORTCUT, MENU_ID_DESKTOP_WIDGETS,
+    MENU_ID_DESKTOP_ZONES, MENU_ID_EXPORT_CSV, MENU_ID_EXPORT_IMAGES, MENU_ID_EXPORT_JSON,
+    MENU_ID_OPEN, MENU_ID_PAUSE, MENU_ID_QUIT, MENU_ID_RESTORE_DESKTOP_ICONS, MENU_ID_SETTINGS,
+    MENU_ID_SHOW_HIDDEN_WIDGETS, MENU_ID_TRIGGER_OVERLAY, WM_TRAY_ICON,
 };
 use crate::platform_win::trigger_overlay::{
     close_trigger_overlay, open_trigger_overlay, sync_trigger_overlay,
@@ -539,6 +540,16 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                 }
             }
         });
+        // First-run desktop shortcut prompt for the portable (no-installer) build.
+        // Deliberately runs outside any `APP` borrow; `--portable` isolated runs skip it and
+        // can still create a shortcut from the tray menu at any time.
+        let shortcut_prompt = shortcut::maybe_prompt_for_desktop_shortcut(
+            config.portable_mode,
+            config.desktop_shortcut_prompted,
+        );
+        if !matches!(shortcut_prompt, shortcut::ShortcutPromptOutcome::Skip) {
+            let _ = apply_app_config_change(|cfg| cfg.desktop_shortcut_prompted = true);
+        }
         // Zero idle polling timers: fullscreen/RDP is driven by WinEventHook and animations by DwmFlush VSync!
         let _ = SetTimer(hwnd, TIMER_BACKUP, 300_000, None);
         if config.auto_check_updates {
@@ -3369,17 +3380,30 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TRAY_ICON => {
             if lparam.0 as u32 == WM_RBUTTONUP {
-                APP.with(|slot| {
-                    if let Some(ref rt) = *slot.borrow() {
-                        if let Some(ref tray) = rt.tray {
-                            tray.show_context_menu(
+                // Copy the menu inputs out and drop the `APP` borrow BEFORE opening the menu.
+                // `TrackPopupMenu` runs a modal message loop that dispatches posted/timer
+                // messages to this window; those handlers borrow `APP` mutably, so holding a
+                // borrow here caused a release-mode `RefCell already borrowed` abort whenever
+                // a network sample / timer arrived while the tray menu was open.
+                let menu_inputs = APP.with(|slot| {
+                    slot.borrow().as_ref().and_then(|rt| {
+                        rt.tray.as_ref().map(|_| {
+                            (
                                 rt.engine.is_paused(),
-                                &rt.engine.config().hotkey.open,
+                                rt.engine.config().hotkey.open.clone(),
                                 rt.engine.config().desktop_widgets.hidden_count(),
-                            );
-                        }
-                    }
+                            )
+                        })
+                    })
                 });
+                if let Some((paused, open_hotkey, hidden_widgets)) = menu_inputs {
+                    crate::platform_win::tray::show_context_menu(
+                        hwnd,
+                        paused,
+                        &open_hotkey,
+                        hidden_widgets,
+                    );
+                }
             } else if lparam.0 as u32 == WM_LBUTTONDOWN {
                 APP.with(|slot| {
                     if let Some(ref mut rt) = *slot.borrow_mut() {
@@ -3423,6 +3447,20 @@ unsafe extern "system" fn wnd_proc(
                             trigger_pill_toast(rt, "已显示全部桌面卡");
                         }
                     });
+                    return LRESULT(0);
+                }
+                MENU_ID_CREATE_SHORTCUT => {
+                    match shortcut::create_desktop_shortcut() {
+                        Ok(path) => {
+                            let msg = format!("已在桌面创建快捷方式：{}", path.display());
+                            APP.with(|slot| {
+                                if let Some(ref mut rt) = *slot.borrow_mut() {
+                                    trigger_pill_toast(rt, &msg);
+                                }
+                            });
+                        }
+                        Err(err) => shortcut::show_error(&format!("创建桌面快捷方式失败：{err}")),
+                    }
                     return LRESULT(0);
                 }
                 _ => {}

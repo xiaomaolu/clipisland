@@ -367,6 +367,9 @@ pub struct AppConfig {
     pub autostart: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Whether the one-time desktop shortcut prompt has already been shown (portable build).
+    #[serde(default)]
+    pub desktop_shortcut_prompted: bool,
     pub portable_mode: bool,
     pub data_dir: Option<PathBuf>,
     pub history: HistoryConfig,
@@ -393,6 +396,7 @@ impl Default for AppConfig {
         Self {
             autostart: false,
             auto_check_updates: true,
+            desktop_shortcut_prompted: false,
             portable_mode: false,
             data_dir: None,
             history: HistoryConfig::default(),
