@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
@@ -741,6 +741,13 @@ fn trigger_choice(cfg: &TriggerConfig, row: isize, right: f32, x: f32, y: f32) -
         .map(|choice| choice.1)
 }
 
+const ABOUT_CARD_BOTTOM: f32 = 222.0;
+const ABOUT_BTN_TOP: f32 = 174.0;
+const ABOUT_BTN_BOTTOM: f32 = 206.0;
+const ABOUT_AUTOCHECK_Y: f32 = 240.0;
+const ABOUT_SAFETY_Y: f32 = 296.0;
+const ABOUT_REPO_Y: f32 = 352.0;
+
 struct SettingsD2d {
     _d2d: ID2D1Factory,
     typo: TypographyContext,
@@ -752,6 +759,7 @@ struct SettingsD2d {
     font_seg_center: IDWriteTextFormat,
     font_title: IDWriteTextFormat,
     font_small: IDWriteTextFormat,
+    font_small_wrap: IDWriteTextFormat,
 }
 
 struct SettingsState {
@@ -1175,6 +1183,10 @@ fn init_settings_d2d(hwnd: HWND) -> windows::core::Result<SettingsD2d> {
         let _ = font_small.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         typo.apply_ellipsis_trimming(&font_small);
 
+        let font_small_wrap = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 12.0)?;
+        let _ = font_small_wrap.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        typo.apply_ellipsis_trimming(&font_small_wrap);
+
         let round_stroke = icons::create_round_stroke_style(&d2d);
         Ok(SettingsD2d {
             _d2d: d2d,
@@ -1187,6 +1199,7 @@ fn init_settings_d2d(hwnd: HWND) -> windows::core::Result<SettingsD2d> {
             font_seg_center,
             font_title,
             font_small,
+            font_small_wrap,
         })
     }
 }
@@ -1913,8 +1926,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                 st.update_state,
                                 UpdateState::Available(_) | UpdateState::ReadyToRestart { .. }
                             );
-                            // Action buttons inside Version Card: y in [158..190]
-                            if (156.0..=194.0).contains(&y) {
+                            // Action buttons inside Version Card
+                            if (ABOUT_BTN_TOP - 2.0..=ABOUT_BTN_BOTTOM + 4.0).contains(&y) {
                                 if x >= cx + 16.0 && x <= cx + 156.0 && !busy {
                                     let msg = if has_avail {
                                         WM_SETTINGS_ACTION_APPLY_UPDATE
@@ -1946,10 +1959,10 @@ unsafe extern "system" fn settings_wnd_proc(
                                         LPARAM(0),
                                     );
                                 }
-                            } else if (224.0..280.0).contains(&y) {
+                            } else if (ABOUT_AUTOCHECK_Y..ABOUT_AUTOCHECK_Y + 56.0).contains(&y) {
                                 st.config.auto_check_updates = !st.config.auto_check_updates;
                                 changed = true;
-                            } else if (336.0..392.0).contains(&y) {
+                            } else if (ABOUT_REPO_Y..ABOUT_REPO_Y + 56.0).contains(&y) {
                                 let _ = PostMessageW(
                                     st.owner_hwnd,
                                     WM_SETTINGS_ACTION_OPEN_RELEASES,
@@ -3295,7 +3308,7 @@ fn paint_settings(st: &SettingsState) {
                         left: cx,
                         top: 64.0,
                         right: cr,
-                        bottom: 206.0,
+                        bottom: ABOUT_CARD_BOTTOM,
                     },
                     radiusX: UiRadius::CARD,
                     radiusY: UiRadius::CARD,
@@ -3303,7 +3316,7 @@ fn paint_settings(st: &SettingsState) {
                 rt.FillRoundedRectangle(&card_rr, &b_sel);
                 rt.DrawRoundedRectangle(&card_rr, &b_hair, 1.0, None);
 
-        let ver_title = format!("布吉岛 v{CURRENT_VERSION}");
+                let ver_title = format!("布吉岛 v{CURRENT_VERSION}");
                 draw_str(
                     rt,
                     &d2d.font_title,
@@ -3347,7 +3360,7 @@ fn paint_settings(st: &SettingsState) {
                     &b_ink3,
                 );
 
-                // Status Detail or Live Progress Bar
+                // Status Detail (up to 2 wrapped lines so long errors/notes remain readable) or Live Progress Bar
                 match &st.update_state {
                     UpdateState::Downloading {
                         version,
@@ -3359,9 +3372,9 @@ fn paint_settings(st: &SettingsState) {
                         let track_rr = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
                                 left: bar_l,
-                                top: 130.0,
+                                top: 134.0,
                                 right: bar_r,
-                                bottom: 136.0,
+                                bottom: 140.0,
                             },
                             radiusX: 3.0,
                             radiusY: 3.0,
@@ -3375,9 +3388,9 @@ fn paint_settings(st: &SettingsState) {
                         let fill_rr = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
                                 left: bar_l,
-                                top: 130.0,
+                                top: 134.0,
                                 right: bar_l + (bar_r - bar_l) * frac,
-                                bottom: 136.0,
+                                bottom: 140.0,
                             },
                             radiusX: 3.0,
                             radiusY: 3.0,
@@ -3396,7 +3409,7 @@ fn paint_settings(st: &SettingsState) {
                             rt,
                             &d2d.font_small,
                             &prog_txt,
-                            D2D_RECT_F { left: cx + 16.0, top: 139.0, right: cr - 16.0, bottom: 156.0 },
+                            D2D_RECT_F { left: cx + 16.0, top: 145.0, right: cr - 16.0, bottom: 164.0 },
                             &b_ink2,
                         );
                     }
@@ -3436,15 +3449,15 @@ fn paint_settings(st: &SettingsState) {
                         };
                         draw_str(
                             rt,
-                            &d2d.font_small,
+                            &d2d.font_small_wrap,
                             &detail,
-                            D2D_RECT_F { left: cx + 16.0, top: 128.0, right: cr - 16.0, bottom: 150.0 },
+                            D2D_RECT_F { left: cx + 16.0, top: 128.0, right: cr - 16.0, bottom: 166.0 },
                             detail_brush,
                         );
                     }
                 }
 
-                // Action Buttons Row (y = 158..190)
+                // Action Buttons Row
                 let busy = matches!(
                     st.update_state,
                     UpdateState::Checking
@@ -3466,9 +3479,9 @@ fn paint_settings(st: &SettingsState) {
                 let btn1 = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx + 16.0,
-                        top: 158.0,
+                        top: ABOUT_BTN_TOP,
                         right: cx + 156.0,
-                        bottom: 190.0,
+                        bottom: ABOUT_BTN_BOTTOM,
                     },
                     radiusX: UiRadius::CONTROL,
                     radiusY: UiRadius::CONTROL,
@@ -3486,9 +3499,9 @@ fn paint_settings(st: &SettingsState) {
                 let btn2 = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx + 166.0,
-                        top: 158.0,
+                        top: ABOUT_BTN_TOP,
                         right: cx + 276.0,
-                        bottom: 190.0,
+                        bottom: ABOUT_BTN_BOTTOM,
                     },
                     radiusX: UiRadius::CONTROL,
                     radiusY: UiRadius::CONTROL,
@@ -3500,9 +3513,9 @@ fn paint_settings(st: &SettingsState) {
                     let btn3 = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: cx + 286.0,
-                            top: 158.0,
+                            top: ABOUT_BTN_TOP,
                             right: cx + 396.0,
-                            bottom: 190.0,
+                            bottom: ABOUT_BTN_BOTTOM,
                         },
                         radiusX: UiRadius::CONTROL,
                         radiusY: UiRadius::CONTROL,
@@ -3513,21 +3526,21 @@ fn paint_settings(st: &SettingsState) {
 
                 // Auto-check toggle & safety details below card
                 draw_switch_row(
-                    rt, d2d, cx, cr, 224.0,
+                    rt, d2d, cx, cr, ABOUT_AUTOCHECK_Y,
                     "启动时自动检查更新",
                     "启动后在后台静默检查 GitHub Releases，有新版本时轻提示",
                     st.config.auto_check_updates,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_value_row(
-                    rt, d2d, cx, cr, 280.0,
+                    rt, d2d, cx, cr, ABOUT_SAFETY_Y,
                     "热更新与数据安全",
                     "升级前自动备份数据库，完整保留历史与便携模式配置，失败自动回滚",
                     "PE 原子热替换",
                     &b_ink1, &b_ink3, &b_hair, &b_ink2,
                 );
                 draw_value_row(
-                    rt, d2d, cx, cr, 336.0,
+                    rt, d2d, cx, cr, ABOUT_REPO_Y,
                     "开源项目仓库",
                     "github.com/xiaomaolu/clipisland（点击前往 Releases）",
                     "查看更新日志",
