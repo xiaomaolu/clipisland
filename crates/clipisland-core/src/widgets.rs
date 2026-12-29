@@ -624,6 +624,57 @@ impl DesktopWidgetConfig {
         }
     }
 
+    /// Computes how pressing Enter at `(sel_start, sel_end)` in a UTF-16 EDIT buffer should
+    /// continue a checklist item (including on middle lines) or exit an empty `- [ ] ` prefix.
+    pub fn checklist_enter_op(
+        utf16: &[u16],
+        sel_start: usize,
+        sel_end: usize,
+    ) -> Option<ChecklistEnterOp> {
+        if utf16.is_empty() || sel_start != sel_end || sel_end > utf16.len() {
+            return None;
+        }
+        let at_line_end = sel_end == utf16.len() || matches!(utf16[sel_end], 13 | 10);
+        if !at_line_end {
+            return None;
+        }
+        let upto = &utf16[..sel_end];
+        let line_start = upto
+            .iter()
+            .rposition(|&c| c == b'\n' as u16)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let text_end = if sel_end > line_start && utf16[sel_end - 1] == b'\r' as u16 {
+            sel_end - 1
+        } else {
+            sel_end
+        };
+        let line = String::from_utf16_lossy(&utf16[line_start..text_end]);
+        let trimmed = line.trim_start();
+        let indent = &line[..line.len() - trimmed.len()];
+        let rest = trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("- [x] "))
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+            .or_else(|| {
+                if matches!(trimmed, "- [ ]" | "- [x]" | "- [X]") {
+                    Some("")
+                } else {
+                    None
+                }
+            })?;
+        if rest.trim().is_empty() {
+            Some(ChecklistEnterOp::ClearEmptyPrefix {
+                line_start,
+                line_end: sel_end,
+            })
+        } else {
+            Some(ChecklistEnterOp::InsertContinuation(format!(
+                "\r\n{indent}- [ ] "
+            )))
+        }
+    }
+
     /// Whether any element on the system monitor card is currently enabled.
     pub fn any_sys_display_enabled(&self) -> bool {
         self.show_cpu || self.show_mem || self.show_disk || self.show_sys_chart || self.show_uptime
@@ -656,6 +707,16 @@ impl DesktopWidgetConfig {
     pub fn any_display_enabled(&self) -> bool {
         self.has_speed_metrics() || self.show_chart || self.show_traffic || self.show_info() || self.show_probe()
     }
+}
+
+/// How pressing Enter in a Sticky Note inline editor should transform the UTF-16 buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChecklistEnterOp {
+    /// Caret sits at the end of a non-empty checklist item: insert `"\r\n{indent}- [ ] "`.
+    InsertContinuation(String),
+    /// Caret sits on an empty checklist prefix (`"- [ ]"` / `"- [ ] "`): clear `(line_start..line_end)`
+    /// to exit checklist mode back to a plain blank line.
+    ClearEmptyPrefix { line_start: usize, line_end: usize },
 }
 
 /// Section identifiers shared by the layout engine and renderer.
@@ -1245,5 +1306,45 @@ mod tests {
         assert_eq!(DesktopWidgetConfig::checklist_continuation("- [X] 大写"), "- [ ] ");
         assert_eq!(DesktopWidgetConfig::checklist_continuation("普通文字"), "");
         assert_eq!(DesktopWidgetConfig::checklist_continuation("- 普通列表"), "");
+    }
+
+    #[test]
+    fn sticky_checklist_enter_op_supports_middle_lines_and_empty_exit() {
+        let buf = "- [ ] 第一项\r\n  - [x] 第二项\r\n- [ ] \r\n普通说明";
+        let utf16: Vec<u16> = buf.encode_utf16().collect();
+
+        // Caret at end of line 0 ("- [ ] 第一项"), right before '\r': continues checklist!
+        let l0_end = "- [ ] 第一项".encode_utf16().count();
+        assert_eq!(
+            DesktopWidgetConfig::checklist_enter_op(&utf16, l0_end, l0_end),
+            Some(ChecklistEnterOp::InsertContinuation("\r\n- [ ] ".to_string()))
+        );
+
+        // Caret inside line 0 (middle of text): lets native EDIT split line normally.
+        assert_eq!(DesktopWidgetConfig::checklist_enter_op(&utf16, 6, 6), None);
+
+        // Caret at end of indented line 1 ("  - [x] 第二项"): preserves indentation.
+        let l1_end = "- [ ] 第一项\r\n  - [x] 第二项".encode_utf16().count();
+        assert_eq!(
+            DesktopWidgetConfig::checklist_enter_op(&utf16, l1_end, l1_end),
+            Some(ChecklistEnterOp::InsertContinuation("\r\n  - [ ] ".to_string()))
+        );
+
+        // Caret at end of empty todo line 2 ("- [ ] "): clears prefix to exit todo mode!
+        let l2_start = "- [ ] 第一项\r\n  - [x] 第二项\r\n".encode_utf16().count();
+        let l2_end = "- [ ] 第一项\r\n  - [x] 第二项\r\n- [ ] ".encode_utf16().count();
+        assert_eq!(
+            DesktopWidgetConfig::checklist_enter_op(&utf16, l2_end, l2_end),
+            Some(ChecklistEnterOp::ClearEmptyPrefix {
+                line_start: l2_start,
+                line_end: l2_end,
+            })
+        );
+
+        // Caret at end of plain text line 3: returns None.
+        assert_eq!(
+            DesktopWidgetConfig::checklist_enter_op(&utf16, utf16.len(), utf16.len()),
+            None
+        );
     }
 }

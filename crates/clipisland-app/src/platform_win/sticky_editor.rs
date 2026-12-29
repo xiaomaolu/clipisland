@@ -7,19 +7,21 @@
 
 use crate::platform_win::island_window;
 use clipisland_core::widgets::{
-    hex_to_rgba, network_content_top, DesktopWidgetConfig, WIDGET_MAX_BODY_CHARS,
+    hex_to_rgba, network_content_top, ChecklistEnterOp, DesktopWidgetConfig, DesktopWidgetsConfig,
+    WIDGET_MAX_BODY_CHARS,
 };
 use std::cell::RefCell;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
+    InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT,
+    PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    SetWindowTheme, EM_GETSEL, EM_REPLACESEL, EM_SETSEL, EM_SETLIMITTEXT,
+    SetWindowTheme, EM_GETSEL, EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::{
@@ -30,14 +32,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GetClientRect, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW,
-    MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW, MoveWindow,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN,
-    GWLP_WNDPROC, HMENU, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CTLCOLOREDIT,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT,
-    WM_SETFONT, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE, WA_INACTIVE, WS_CLIPCHILDREN,
+    GWLP_WNDPROC, HMENU, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CTLCOLOREDIT, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 use crate::platform_win::widget_card_view::compute_layout;
 
@@ -49,8 +50,10 @@ struct EditorState {
     edit: HWND,
     card: HWND,
     card_id: String,
+    card_geom: (i32, i32, i32, i32),
     old_edit_proc: isize,
     font: HFONT,
+    hint_font: HFONT,
     brush: HBRUSH,
     bg: COLORREF,
     fg: COLORREF,
@@ -60,6 +63,32 @@ struct EditorState {
 
 thread_local! {
     static EDITOR: RefCell<Option<EditorState>> = RefCell::new(None);
+}
+
+unsafe fn delete_gdi_resources(font: HFONT, hint_font: HFONT, brush: HBRUSH) {
+    if !font.0.is_null() {
+        let _ = DeleteObject(font);
+    }
+    if !hint_font.0.is_null() {
+        let _ = DeleteObject(hint_font);
+    }
+    if !brush.0.is_null() {
+        let _ = DeleteObject(brush);
+    }
+}
+
+unsafe fn compute_overlay_bounds(card: HWND, cfg: &DesktopWidgetConfig) -> (f32, i32, i32, i32, i32) {
+    let dpi = GetDpiForWindow(card).max(96) as f32 / 96.0;
+    let plan = compute_layout(cfg);
+    let left_dip = plan.content_left - 6.0;
+    let right_dip = plan.content_right + 6.0;
+    let top_dip = network_content_top(cfg) - 5.0;
+    let bottom_dip = (cfg.height as f32 - 8.0).max(top_dip + 40.0);
+    let x = cfg.x + (left_dip * dpi).round() as i32;
+    let y = cfg.y + (top_dip * dpi).round() as i32;
+    let w = (((right_dip - left_dip) * dpi).round() as i32).max(140);
+    let h = (((bottom_dip - top_dip) * dpi).round() as i32).max(60);
+    (dpi, x, y, w, h)
 }
 
 /// Whether an inline editor is currently open for `card`.
@@ -72,11 +101,67 @@ pub fn is_editing_for(card: HWND) -> bool {
     })
 }
 
+/// Synchronizes any active inline editor against `widgets` BEFORE `desktop_widgets::sync` borrows
+/// `MANAGER`. Returns `true` if committing a hidden/disabled card already triggered a nested
+/// `desktop_widgets::sync` with the freshly saved body (so the caller need not re-apply stale state).
+pub fn sync_before_widgets(widgets: &DesktopWidgetsConfig) -> bool {
+    let active = EDITOR.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|s| (s.card, s.card_id.clone(), s.card_geom, s.host, s.edit))
+    });
+    let Some((card, card_id, prev_geom, host, edit)) = active else {
+        return false;
+    };
+    let Some(cfg) = widgets.all_cards().find(|w| w.id == card_id) else {
+        discard_for_card(card);
+        return false;
+    };
+    if !widgets.enabled || !cfg.visible || cfg.click_through || !cfg.kind.is_sticky_note() {
+        if let Some(state) = take_matching(|s| s.card == card) {
+            return commit_state(state);
+        }
+        return false;
+    }
+    let next_geom = (cfg.x, cfg.y, cfg.width, cfg.height);
+    if next_geom != prev_geom {
+        unsafe {
+            let (dpi, x, y, w, h) = compute_overlay_bounds(card, cfg);
+            let hint_h = (20.0 * dpi).round() as i32;
+            let pad = (4.0 * dpi).round() as i32;
+            let _ = SetWindowPos(
+                host,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = MoveWindow(
+                edit,
+                pad,
+                pad,
+                (w - pad * 2).max(40),
+                (h - pad * 2 - hint_h).max(24),
+                true,
+            );
+            let _ = InvalidateRect(host, None, true);
+        }
+        EDITOR.with(|cell| {
+            if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.card == card) {
+                s.card_geom = next_geom;
+            }
+        });
+    }
+    false
+}
+
 /// Commits any open inline editor and closes its overlay. Safe to call at any time.
 pub fn finish_all() {
     let state = EDITOR.with(|cell| cell.borrow_mut().take());
     if let Some(state) = state {
-        commit_state(state);
+        let _ = commit_state(state);
     }
 }
 
@@ -84,7 +169,7 @@ pub fn finish_all() {
 pub fn finish_for_card(card: HWND) {
     let state = take_matching(|s| s.card == card);
     if let Some(state) = state {
-        commit_state(state);
+        let _ = commit_state(state);
     }
 }
 
@@ -96,8 +181,7 @@ pub fn discard_for_card(card: HWND) {
         unsafe {
             let _ = SetWindowLongPtrW(state.edit, GWLP_WNDPROC, state.old_edit_proc);
             let _ = DestroyWindow(state.host);
-            let _ = DeleteObject(state.font);
-            let _ = DeleteObject(state.brush);
+            delete_gdi_resources(state.font, state.hint_font, state.brush);
         }
     }
 }
@@ -113,7 +197,7 @@ fn take_matching(predicate: impl Fn(&EditorState) -> bool) -> Option<EditorState
     })
 }
 
-fn commit_state(state: EditorState) {
+fn commit_state(state: EditorState) -> bool {
     // Read the text and destroy the overlay BEFORE touching the config: persisting the body
     // triggers desktop_widgets::sync, which re-renders the card underneath.
     // Restore the original EDIT proc first: state has already been taken out of EDITOR, so a
@@ -126,12 +210,11 @@ fn commit_state(state: EditorState) {
     let cleaned = DesktopWidgetConfig::clean_edited_body(&text);
     unsafe {
         let _ = DestroyWindow(state.host);
-        let _ = DeleteObject(state.font);
-        let _ = DeleteObject(state.brush);
+        delete_gdi_resources(state.font, state.hint_font, state.brush);
     }
     let card_alive = unsafe { IsWindow(state.card).as_bool() };
     if !card_alive {
-        return;
+        return false;
     }
     let ok = island_window::update_desktop_widget(&state.card_id, move |w| {
         w.body = cleaned;
@@ -140,6 +223,7 @@ fn commit_state(state: EditorState) {
         island_window::resync_desktop_widgets();
         show_save_error("保存便签内容失败：无法写入配置，请重试。");
     }
+    ok
 }
 
 fn show_save_error(message: &str) {
@@ -208,16 +292,7 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
             return false;
         }
 
-        let dpi = GetDpiForWindow(card).max(96) as f32 / 96.0;
-        let plan = compute_layout(cfg);
-        let left_dip = plan.content_left - 6.0;
-        let right_dip = plan.content_right + 6.0;
-        let top_dip = network_content_top(cfg) - 5.0;
-        let bottom_dip = (cfg.height as f32 - 8.0).max(top_dip + 40.0);
-        let x = cfg.x + (left_dip * dpi).round() as i32;
-        let y = cfg.y + (top_dip * dpi).round() as i32;
-        let w = (((right_dip - left_dip) * dpi).round() as i32).max(140);
-        let h = (((bottom_dip - top_dip) * dpi).round() as i32).max(60);
+        let (dpi, x, y, w, h) = compute_overlay_bounds(card, cfg);
 
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
@@ -259,9 +334,29 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         if font.0.is_null() {
             return false;
         }
+        let hint_font = CreateFontW(
+            -((11.0 * dpi).round().max(10.0) as i32),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w!("Microsoft YaHei UI"),
+        );
+        if hint_font.0.is_null() {
+            let _ = DeleteObject(font);
+            return false;
+        }
         let brush = CreateSolidBrush(bg);
         if brush.0.is_null() {
-            let _ = DeleteObject(font);
+            delete_gdi_resources(font, hint_font, HBRUSH::default());
             return false;
         }
 
@@ -284,8 +379,7 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         ) {
             Ok(hwnd) if !hwnd.is_invalid() => hwnd,
             _ => {
-                let _ = DeleteObject(font);
-                let _ = DeleteObject(brush);
+                delete_gdi_resources(font, hint_font, brush);
                 return false;
             }
         };
@@ -320,8 +414,7 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         .unwrap_or_default();
         if edit.is_invalid() {
             let _ = DestroyWindow(host);
-            let _ = DeleteObject(font);
-            let _ = DeleteObject(brush);
+            delete_gdi_resources(font, hint_font, brush);
             return false;
         }
         let _ = SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
@@ -346,8 +439,10 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
                 edit,
                 card,
                 card_id: cfg.id.clone(),
+                card_geom: (cfg.x, cfg.y, cfg.width, cfg.height),
                 old_edit_proc,
                 font,
+                hint_font,
                 brush,
                 bg,
                 fg,
@@ -449,8 +544,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_NCDESTROY => {
             let state = take_matching(|s| s.host == hwnd);
             if let Some(state) = state {
-                let _ = DeleteObject(state.font);
-                let _ = DeleteObject(state.brush);
+                delete_gdi_resources(state.font, state.hint_font, state.brush);
             }
             LRESULT(0)
         }
@@ -461,7 +555,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 fn finish_host(host: HWND) {
     let state = take_matching(|s| s.host == host);
     if let Some(state) = state {
-        commit_state(state);
+        let _ = commit_state(state);
     }
 }
 
@@ -472,9 +566,9 @@ unsafe fn paint_host(hwnd: HWND) {
         cell.borrow()
             .as_ref()
             .filter(|s| s.host == hwnd)
-            .map(|s| (s.brush, s.hint, s.edit))
+            .map(|s| (s.brush, s.hint, s.hint_font, s.edit))
     });
-    if let Some((brush, hint, edit)) = info {
+    if let Some((brush, hint, hint_font, edit)) = info {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         // Paint only the host's border and the hint strip, never the child EDIT rectangle.
@@ -519,6 +613,7 @@ unsafe fn paint_host(hwnd: HWND) {
         let mut text: Vec<u16> = "Esc 或点击外部保存 · Ctrl+Enter 完成"
             .encode_utf16()
             .collect();
+        let old_font = SelectObject(hdc, hint_font);
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, hint);
         let _ = DrawTextW(
@@ -527,6 +622,7 @@ unsafe fn paint_host(hwnd: HWND) {
             &mut hint_rc,
             DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
+        let _ = SelectObject(hdc, old_font);
     }
     let _ = EndPaint(hwnd, &ps);
 }
@@ -576,7 +672,7 @@ type WindowsWndProc = Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM
 fn finish_for_edit(edit: HWND) {
     let state = take_matching(|s| s.edit == edit);
     if let Some(state) = state {
-        commit_state(state);
+        let _ = commit_state(state);
     }
 }
 
@@ -590,7 +686,8 @@ unsafe fn ime_composing(edit: HWND) -> bool {
     len > 0
 }
 
-/// Pressing Enter at the end of a checklist line inserts a new unchecked todo continuation.
+/// Pressing Enter at the end of any checklist line inserts an undoable unchecked todo continuation,
+/// or clears an empty `- [ ] ` prefix to exit checklist mode cleanly.
 /// Returns `true` when the key was handled (the default newline insertion must not run).
 unsafe fn try_continue_todo(edit: HWND) -> bool {
     let text = edit_text(edit);
@@ -598,30 +695,49 @@ unsafe fn try_continue_todo(edit: HWND) -> bool {
         return false;
     }
     let utf16: Vec<u16> = text.encode_utf16().collect();
-    let sel = SendMessageW(edit, EM_GETSEL, WPARAM(0), LPARAM(0)).0 as u32;
-    let start = (sel & 0xFFFF) as usize;
-    let end = ((sel >> 16) & 0xFFFF) as usize;
-    if start != end || end < utf16.len() {
-        return false;
-    }
-    let upto = &utf16[..end.min(utf16.len())];
-    let line_start = upto
-        .iter()
-        .rposition(|&c| c == b'\n' as u16)
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let line = String::from_utf16_lossy(&upto[line_start..]);
-    let line = line.trim_end_matches('\r');
-    if DesktopWidgetConfig::checklist_continuation(line).is_empty() {
-        return false;
-    }
-    let mut insert: Vec<u16> = "\r\n- [ ] ".encode_utf16().collect();
-    insert.push(0);
+    let mut start_u32: u32 = 0;
+    let mut end_u32: u32 = 0;
     let _ = SendMessageW(
         edit,
-        EM_REPLACESEL,
-        WPARAM(0),
-        LPARAM(insert.as_ptr() as isize),
+        EM_GETSEL,
+        WPARAM(&mut start_u32 as *mut u32 as usize),
+        LPARAM(&mut end_u32 as *mut u32 as isize),
     );
-    true
+    match DesktopWidgetConfig::checklist_enter_op(
+        &utf16,
+        start_u32 as usize,
+        end_u32 as usize,
+    ) {
+        Some(ChecklistEnterOp::InsertContinuation(cont)) => {
+            let mut insert: Vec<u16> = cont.encode_utf16().collect();
+            insert.push(0);
+            let _ = SendMessageW(
+                edit,
+                EM_REPLACESEL,
+                WPARAM(1),
+                LPARAM(insert.as_ptr() as isize),
+            );
+            true
+        }
+        Some(ChecklistEnterOp::ClearEmptyPrefix {
+            line_start,
+            line_end,
+        }) => {
+            let _ = SendMessageW(
+                edit,
+                EM_SETSEL,
+                WPARAM(line_start),
+                LPARAM(line_end as isize),
+            );
+            let empty = [0u16];
+            let _ = SendMessageW(
+                edit,
+                EM_REPLACESEL,
+                WPARAM(1),
+                LPARAM(empty.as_ptr() as isize),
+            );
+            true
+        }
+        None => false,
+    }
 }
