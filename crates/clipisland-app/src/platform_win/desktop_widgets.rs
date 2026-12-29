@@ -12,11 +12,16 @@
 //! Geometry is persisted by the owner via [`crate::platform_win::island_window`] helpers.
 
 use crate::platform_win::d2d_kit;
+use crate::platform_win::desktop_widget_snap::{
+    snap_edge, snap_move_axis, x_targets, y_targets, AxisTarget, SnapRect,
+};
 use crate::platform_win::island_window;
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
+use crate::platform_win::sticky_editor;
 use crate::platform_win::typography::TypographyContext;
 use crate::platform_win::widget_card_view::{
-    draw_card_content, live_data_for, sticky_note_checkbox_hit,
+    draw_alignment_guides, draw_card_content, live_data_for, sticky_action_hit,
+    sticky_note_checkbox_hit, StickyCardAction,
 };
 use clipisland_core::widgets::element_hit_index;
 use clipisland_core::config::AppConfig;
@@ -33,11 +38,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, D2D1_FACTORY_TYPE_SINGLE_THREADED,
 };
 use windows::Win32::Graphics::Gdi::{
-    ScreenToClient,
+    GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     FindWindowExW, FindWindowW, GetCursorPos, GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST,
@@ -59,6 +64,8 @@ pub const SHADOW_PAD_BOTTOM: f32 = 44.0;
 
 const WIDGET_CLASS: PCWSTR = w!("ClipIslandDesktopWidgetClass");
 const EDGE_DIP: f32 = 7.0;
+/// Magnetic snapping threshold for desktop card move/resize, in DIPs.
+const SNAP_DIP: f32 = 8.0;
 
 const MENU_EDIT: usize = 0x101;
 const MENU_TOGGLE_THROUGH: usize = 0x102;
@@ -71,6 +78,8 @@ const MENU_ADD_STICKY: usize = 0x108;
 const MENU_ADD_WEATHER: usize = 0x109;
 const MENU_ADD_MONITOR: usize = 0x10A;
 const MENU_REFRESH_WEATHER: usize = 0x10B;
+const MENU_EDIT_CONTENT: usize = 0x10C;
+const MENU_ADD_TODO: usize = 0x10D;
 
 struct WidgetSurface {
     _factory: ID2D1Factory,
@@ -103,6 +112,10 @@ struct WidgetCtx {
     rendered: bool,
     shown: bool,
     zorder_applied: bool,
+    /// Card-local DIP x of the active vertical alignment guide (None when not snapped).
+    guide_x: Option<f32>,
+    /// Card-local DIP y of the active horizontal alignment guide.
+    guide_y: Option<f32>,
 }
 
 struct WidgetEntry {
@@ -231,6 +244,8 @@ pub fn init(owner: HWND, app: &AppConfig) {
 
 /// Destroys every widget window (called before the application exits).
 pub fn shutdown() {
+    // Persist an open Sticky Note inline edit before tearing down the card windows.
+    sticky_editor::finish_all();
     let _ = MANAGER.try_with(|cell| {
         if let Ok(mut mgr) = cell.try_borrow_mut() {
             mgr.owner = None;
@@ -309,6 +324,10 @@ impl WidgetCtx {
         let dpi = scale_of(self.hwnd);
         let dpi_changed = (dpi - self.dpi).abs() > 0.001;
         self.dpi = dpi;
+        if self.drag.is_none() {
+            self.guide_x = None;
+            self.guide_y = None;
+        }
 
         unsafe {
             let style = widget_ex_style(&self.cfg);
@@ -316,6 +335,7 @@ impl WidgetCtx {
         }
 
         if !want_visible {
+            sticky_editor::finish_for_card(self.hwnd);
             if self.shown {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
@@ -429,6 +449,14 @@ impl WidgetCtx {
         unsafe {
             rt.BeginDraw();
             draw_card_content(&rt, &widget_surface.typo, &self.cfg, &live, SHADOW_PAD_X, SHADOW_PAD_TOP);
+            draw_alignment_guides(
+                &rt,
+                &self.cfg,
+                SHADOW_PAD_X,
+                SHADOW_PAD_TOP,
+                self.guide_x,
+                self.guide_y,
+            );
             let _ = rt.EndDraw(None, None);
         }
 
@@ -514,6 +542,8 @@ unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool, visible: boo
         rendered: false,
         shown: false,
         zorder_applied: false,
+        guide_x: None,
+        guide_y: None,
     });
     let raw = Box::into_raw(ctx);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
@@ -609,6 +639,68 @@ fn begin_drag(ctx: &mut WidgetCtx, lparam: LPARAM) {
     }
 }
 
+/// Physical-pixel rectangles of every other visible desktop card.
+///
+/// Card `x`/`y` are screen pixels while `width`/`height` are DIPs, so each sibling is scaled by
+/// its own DPI before being offered as a snap target.
+fn other_card_rects(exclude_hwnd: HWND, exclude_id: &str) -> Vec<SnapRect> {
+    MANAGER.with(|cell| {
+        let Ok(mgr) = cell.try_borrow() else {
+            return Vec::new();
+        };
+        let mut rects = Vec::new();
+        for entry in &mgr.windows {
+            if entry.hwnd == exclude_hwnd {
+                continue;
+            }
+            let ptr = unsafe { GetWindowLongPtrW(entry.hwnd, GWLP_USERDATA) as *const WidgetCtx };
+            if ptr.is_null() {
+                continue;
+            }
+            let other = unsafe { &*ptr };
+            if !other.shown || other.cfg.id == exclude_id {
+                continue;
+            }
+            let w = (other.cfg.width as f32 * other.dpi).round() as i32;
+            let h = (other.cfg.height as f32 * other.dpi).round() as i32;
+            rects.push(SnapRect {
+                x: other.cfg.x,
+                y: other.cfg.y,
+                w,
+                h,
+            });
+        }
+        rects
+    })
+}
+
+fn work_area_for_point(center: POINT) -> Option<SnapRect> {
+    unsafe {
+        let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            Some(SnapRect {
+                x: info.rcWork.left,
+                y: info.rcWork.top,
+                w: info.rcWork.right - info.rcWork.left,
+                h: info.rcWork.bottom - info.rcWork.top,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Collects alignment targets for the monitor under the proposed card center.
+fn snap_targets(exclude_hwnd: HWND, exclude_id: &str, center: POINT) -> (Vec<AxisTarget>, Vec<AxisTarget>) {
+    let others = other_card_rects(exclude_hwnd, exclude_id);
+    let work = work_area_for_point(center);
+    (x_targets(&others, work), y_targets(&others, work))
+}
+
 fn update_drag(ctx: &mut WidgetCtx) {
     let Some(drag) = ctx.drag.as_ref() else {
         return;
@@ -628,11 +720,39 @@ fn update_drag(ctx: &mut WidgetCtx) {
 
     match kind {
         DragKind::Move => {
-            ctx.cfg.x = start_cfg.x + dx;
-            ctx.cfg.y = start_cfg.y + dy;
-            let (dst_x, dst_y) = ctx.dst_px();
-            if let Some(ref surface) = ctx.surface {
-                surface.surface.present(ctx.hwnd, dst_x, dst_y);
+            let w_px = (start_cfg.width as f32 * dpi).round() as i32;
+            let h_px = (start_cfg.height as f32 * dpi).round() as i32;
+            let mut new_x = start_cfg.x + dx;
+            let mut new_y = start_cfg.y + dy;
+            let threshold = (SNAP_DIP * dpi).round().max(1.0) as i32;
+            let center = POINT {
+                x: new_x + w_px / 2,
+                y: new_y + h_px / 2,
+            };
+            let (targets_x, targets_y) = snap_targets(ctx.hwnd, &ctx.id, center);
+            let mut guide_x = None;
+            let mut guide_y = None;
+            if let Some(snap) = snap_move_axis(new_x, w_px, &targets_x, threshold) {
+                new_x += snap.delta;
+                guide_x = Some(snap.guide_local as f32 / dpi);
+            }
+            if let Some(snap) = snap_move_axis(new_y, h_px, &targets_y, threshold) {
+                new_y += snap.delta;
+                guide_y = Some(snap.guide_local as f32 / dpi);
+            }
+            ctx.cfg.x = new_x;
+            ctx.cfg.y = new_y;
+            let guides_changed = ctx.guide_x != guide_x || ctx.guide_y != guide_y;
+            ctx.guide_x = guide_x;
+            ctx.guide_y = guide_y;
+            if guides_changed || guide_x.is_some() || guide_y.is_some() {
+                // Repaint the card so the active alignment line travels with the snapped edge.
+                ctx.render();
+            } else {
+                let (dst_x, dst_y) = ctx.dst_px();
+                if let Some(ref surface) = ctx.surface {
+                    surface.surface.present(ctx.hwnd, dst_x, dst_y);
+                }
             }
         }
         DragKind::Resize {
@@ -650,17 +770,59 @@ fn update_drag(ctx: &mut WidgetCtx) {
 
             let mut new_w_px = start_w_px;
             let mut new_h_px = start_h_px;
+            let threshold = (SNAP_DIP * dpi).round().max(1.0) as i32;
+            let center = POINT {
+                x: start_cfg.x + start_w_px / 2,
+                y: start_cfg.y + start_h_px / 2,
+            };
+            let (targets_x, targets_y) = snap_targets(ctx.hwnd, &ctx.id, center);
+            let mut snap_right = false;
+            let mut snap_left = false;
+            let mut snap_bottom = false;
+            let mut snap_top = false;
             if right {
                 new_w_px = (start_w_px + dx).clamp(min_w_px, max_w_px);
+                if let Some(snapped) =
+                    snap_edge(start_cfg.x + start_w_px + dx, &targets_x, threshold)
+                {
+                    let candidate = snapped - start_cfg.x;
+                    if (min_w_px..=max_w_px).contains(&candidate) {
+                        new_w_px = candidate;
+                        snap_right = true;
+                    }
+                }
             }
             if left {
                 new_w_px = (start_w_px - dx).clamp(min_w_px, max_w_px);
+                if let Some(snapped) = snap_edge(start_cfg.x + dx, &targets_x, threshold) {
+                    let candidate = start_cfg.x + start_w_px - snapped;
+                    if (min_w_px..=max_w_px).contains(&candidate) {
+                        new_w_px = candidate;
+                        snap_left = true;
+                    }
+                }
             }
             if bottom {
                 new_h_px = (start_h_px + dy).clamp(min_h_px, max_h_px);
+                if let Some(snapped) =
+                    snap_edge(start_cfg.y + start_h_px + dy, &targets_y, threshold)
+                {
+                    let candidate = snapped - start_cfg.y;
+                    if (min_h_px..=max_h_px).contains(&candidate) {
+                        new_h_px = candidate;
+                        snap_bottom = true;
+                    }
+                }
             }
             if top {
                 new_h_px = (start_h_px - dy).clamp(min_h_px, max_h_px);
+                if let Some(snapped) = snap_edge(start_cfg.y + dy, &targets_y, threshold) {
+                    let candidate = start_cfg.y + start_h_px - snapped;
+                    if (min_h_px..=max_h_px).contains(&candidate) {
+                        new_h_px = candidate;
+                        snap_top = true;
+                    }
+                }
             }
             let new_w_dip = ((new_w_px as f32 / dpi).round() as i32)
                 .clamp(WIDGET_MIN_WIDTH, WIDGET_MAX_WIDTH);
@@ -676,6 +838,22 @@ fn update_drag(ctx: &mut WidgetCtx) {
             if top {
                 new_y = start_cfg.y + (start_h_px - actual_h_px);
             }
+            let guide_x = if snap_right {
+                Some(new_w_dip as f32)
+            } else if snap_left {
+                Some(0.0)
+            } else {
+                None
+            };
+            let guide_y = if snap_bottom {
+                Some(new_h_dip as f32)
+            } else if snap_top {
+                Some(0.0)
+            } else {
+                None
+            };
+            ctx.guide_x = guide_x;
+            ctx.guide_y = guide_y;
             ctx.cfg.x = new_x;
             ctx.cfg.y = new_y;
             ctx.cfg.width = new_w_dip;
@@ -704,6 +882,12 @@ fn update_drag(ctx: &mut WidgetCtx) {
 /// Returns (id, optional geometry tuple, optional elements list) after ending a drag.
 fn end_drag(ctx: &mut WidgetCtx) -> Option<(String, Option<(i32, i32, i32, i32)>, Option<Vec<clipisland_core::widgets::WidgetElement>>)> {
     let drag = ctx.drag.take();
+    let had_guides = ctx.guide_x.is_some() || ctx.guide_y.is_some();
+    ctx.guide_x = None;
+    ctx.guide_y = None;
+    if had_guides {
+        ctx.render();
+    }
     unsafe {
         let _ = ReleaseCapture();
     }
@@ -727,13 +911,23 @@ fn show_context_menu(hwnd: HWND) {
         return;
     };
     let id = ctx.id.clone();
+    let is_sticky = ctx.cfg.kind.is_sticky_note();
     let through = ctx.cfg.click_through;
     let topmost = ctx.cfg.layer == WidgetLayer::TopMost;
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        append_menu(menu, MENU_EDIT, "编辑此桌面卡…");
+        if is_sticky {
+            append_menu(menu, MENU_EDIT_CONTENT, "编辑便签内容（卡内）");
+            append_menu(menu, MENU_ADD_TODO, "新建待办（卡内）");
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        append_menu(
+            menu,
+            MENU_EDIT,
+            if is_sticky { "卡片外观与设置…" } else { "编辑此桌面卡…" },
+        );
         append_menu(menu, MENU_HIDE, "隐藏此桌面卡");
         append_menu(
             menu,
@@ -784,8 +978,35 @@ fn show_context_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         if cmd != 0 {
             let weather_city = ctx.cfg.weather_city.clone();
-            handle_menu_command(&id, &weather_city, cmd);
+            if is_sticky && (cmd == MENU_EDIT_CONTENT || cmd == MENU_ADD_TODO) {
+                handle_inline_menu_command(hwnd, cmd);
+            } else {
+                handle_menu_command(&id, &weather_city, cmd);
+            }
         }
+    }
+}
+
+fn handle_inline_menu_command(card_hwnd: HWND, cmd: usize) {
+    let Some(ctx) = (unsafe { ctx_mut(card_hwnd) }) else {
+        return;
+    };
+    match cmd {
+        MENU_EDIT_CONTENT => {
+            let cfg_snapshot = ctx.cfg.clone();
+            sticky_editor::open_for_card(card_hwnd, &cfg_snapshot);
+        }
+        MENU_ADD_TODO => {
+            ctx.cfg.body = DesktopWidgetConfig::append_todo_line(&ctx.cfg.body);
+            ctx.render();
+            let cfg_snapshot = ctx.cfg.clone();
+            if !sticky_editor::open_for_card(card_hwnd, &cfg_snapshot) {
+                let id = ctx.id.clone();
+                let body = cfg_snapshot.body;
+                let _ = island_window::update_desktop_widget(&id, move |w| w.body = body);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -847,6 +1068,7 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_NCDESTROY => {
+            sticky_editor::discard_for_card(hwnd);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetCtx;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if !ptr.is_null() {
@@ -868,10 +1090,37 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_LBUTTONDOWN => {
             if let Some(ctx) = ctx_mut(hwnd) {
                 if ctx.cfg.kind.is_sticky_note() {
+                    if sticky_editor::is_editing_for(hwnd) {
+                        sticky_editor::finish_for_card(hwnd);
+                    }
                     let x = (lparam.0 & 0xFFFF) as i16 as f32 / ctx.dpi;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / ctx.dpi;
                     let lx = x - SHADOW_PAD_X;
                     let ly = y - SHADOW_PAD_TOP;
+                    if let Some(action) = sticky_action_hit(&ctx.cfg, lx, ly) {
+                        match action {
+                            StickyCardAction::AddTodo => {
+                                ctx.cfg.body = DesktopWidgetConfig::append_todo_line(&ctx.cfg.body);
+                                ctx.render();
+                                let cfg_snapshot = ctx.cfg.clone();
+                                if !sticky_editor::open_for_card(hwnd, &cfg_snapshot) {
+                                    let id = ctx.id.clone();
+                                    let body = cfg_snapshot.body.clone();
+                                    let _ = island_window::update_desktop_widget(&id, move |w| {
+                                        w.body = body;
+                                    });
+                                }
+                            }
+                            StickyCardAction::Edit => {
+                                let cfg_snapshot = ctx.cfg.clone();
+                                if !sticky_editor::open_for_card(hwnd, &cfg_snapshot) {
+                                    let id = ctx.id.clone();
+                                    island_window::open_widget_detail_by_id(&id);
+                                }
+                            }
+                        }
+                        return LRESULT(0);
+                    }
                     if let Some(line_idx) = sticky_note_checkbox_hit(&ctx.cfg, lx, ly) {
                         if ctx.cfg.toggle_checklist_line(line_idx) {
                             let id = ctx.id.clone();
@@ -889,7 +1138,10 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_LBUTTONDBLCLK => {
             if let Some(ctx) = ctx_mut(hwnd) {
-                if ctx.cfg.kind.is_sticky_note() || ctx.cfg.kind == WidgetKind::Text {
+                if ctx.cfg.kind.is_sticky_note() {
+                    let cfg_snapshot = ctx.cfg.clone();
+                    sticky_editor::open_for_card(hwnd, &cfg_snapshot);
+                } else if ctx.cfg.kind == WidgetKind::Text {
                     let id = ctx.id.clone();
                     island_window::open_widget_detail_by_id(&id);
                 }
@@ -920,17 +1172,31 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            if let Some(ctx) = ctx_mut(hwnd) {
-                ctx.drag = None;
+            // A stale CAPTURECHANGED notification from a previous drag can arrive after the next
+            // drag already called SetCapture again (notably with synthetic input). If we still
+            // own capture, ignore it so the new drag is not cancelled.
+            let still_captured = unsafe { GetCapture() } == hwnd;
+            if !still_captured {
+                if let Some(ctx) = ctx_mut(hwnd) {
+                    let had_guides = ctx.guide_x.is_some() || ctx.guide_y.is_some();
+                    ctx.drag = None;
+                    ctx.guide_x = None;
+                    ctx.guide_y = None;
+                    if had_guides {
+                        ctx.render();
+                    }
+                }
             }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            sticky_editor::finish_for_card(hwnd);
             show_context_menu(hwnd);
             LRESULT(0)
         }
         WM_DPICHANGED => {
             if let Some(ctx) = ctx_mut(hwnd) {
+                sticky_editor::finish_for_card(hwnd);
                 ctx.dpi = scale_of(hwnd);
                 ctx.render();
                 ctx.apply_z_order();
