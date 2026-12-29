@@ -313,23 +313,7 @@ impl IslandAnimState {
         let dt = dt_secs.clamp(0.001, 0.05);
         let mut active = false;
 
-        // Critically-damped macOS Dynamic Island spring: fast, silky organic glide with zero
-        // overshoot blank-gap against fixed expanded content bounds.
-        let (exp_k, exp_d) = if self.expand_target > 0.5 {
-            (360.0, 38.0)
-        } else {
-            (500.0, 44.8)
-        };
-        active |= step_spring(
-            &mut self.expand_t,
-            &mut self.expand_vel,
-            self.expand_target,
-            dt,
-            exp_k,
-            exp_d,
-            0.0,
-            1.0,
-        );
+        active |= self.advance_expansion(dt);
 
         // Live-Activity transient toast pill spring
         let (toast_k, toast_d) = if self.toast_target > 0.5 {
@@ -490,7 +474,24 @@ impl IslandAnimState {
             || scroll_moving
     }
 
-    /// Physical spring progress for geometry morphing (critically damped in `0.0..=1.0`).
+    /// Exact critically damped motion. Stop carrying outward velocity into a reversal.
+    fn advance_expansion(&mut self, dt: f32) -> bool {
+        let target = self.expand_target;
+        let offset = self.expand_t - target;
+        let omega = if target > 0.5 { 25.0 } else { 30.0 };
+        let velocity = if offset * self.expand_vel > 0.0 { 0.0 } else { self.expand_vel };
+        let slope = velocity + omega * offset;
+        let decay = (-omega * dt).exp();
+        self.expand_t = (target + (offset + slope * dt) * decay).clamp(0.0, 1.0);
+        self.expand_vel = (velocity - omega * slope * dt) * decay;
+        if !spring_active(self.expand_t, self.expand_vel, target) {
+            self.expand_t = target;
+            self.expand_vel = 0.0;
+            return false;
+        }
+        true
+    }
+
     pub fn eased_expand(&self) -> f32 {
         self.expand_t.clamp(0.0, 1.0)
     }
@@ -521,18 +522,17 @@ impl IslandAnimState {
         if e >= 0.22 {
             0.0
         } else {
-            let t = (1.0 - e / 0.22).clamp(0.0, 1.0);
-            t * t
+            1.0 - e / 0.22
         }
     }
 
-    /// Expanded panel content opacity (`0.0` until `expand > 0.26`) — strictly after collapsed content fades out.
+    /// Expanded panel content opacity (`0.0` until `expand > 0.22`) — strictly after collapsed content fades out.
     pub fn expanded_content_alpha(&self) -> f32 {
         let e = self.eased_expand();
-        if e <= 0.26 {
+        if e <= 0.22 {
             0.0
         } else {
-            ease_out_cubic(((e - 0.26) / 0.56).clamp(0.0, 1.0))
+            ease_out_cubic(((e - 0.22) / 0.60).clamp(0.0, 1.0))
         }
     }
 
@@ -968,6 +968,16 @@ impl IslandUiModel {
         true
     }
 
+    fn collapsed_height(&self) -> f32 {
+        let base = Self::PILL_HEIGHT as f32 + 2.0 * self.anim.eased_pill_hover();
+        lerp(base, Self::PILL_NOTIF_HEIGHT as f32, self.anim.eased_notif_banner())
+    }
+
+    pub fn island_radius(&self) -> f32 {
+        // Interpolate the endpoints, never half of the already expanding panel.
+        lerp(UiRadius::pill(self.collapsed_height()), UiRadius::PANEL, self.anim.eased_expand())
+    }
+
     /// Current morphed logical dimensions of the primary island panel (excluding shadow margin).
     pub fn current_island_size(&self) -> (f32, f32) {
         let e = self.anim.eased_expand();
@@ -988,8 +998,7 @@ impl IslandUiModel {
         let toast_w = lerp(hover_w, toast_target_w, self.anim.eased_toast());
         let notif_e = self.anim.eased_notif_banner();
         let collapsed_w = lerp(toast_w, Self::PILL_NOTIF_WIDTH as f32, notif_e);
-        let base_h = lerp(Self::PILL_HEIGHT as f32, Self::PILL_HEIGHT as f32 + 2.0, hover_e);
-        let collapsed_h = lerp(base_h, Self::PILL_NOTIF_HEIGHT as f32, notif_e);
+        let collapsed_h = self.collapsed_height();
 
         let (ew, eh) = self.expanded_size();
         let w = lerp(collapsed_w, ew, e);
@@ -1771,6 +1780,48 @@ mod tests {
         }
         assert!((anim.scroll_visual - 4.0).abs() < 0.01);
         assert!(!anim.is_animating_with_scroll(None, Some(4.0)));
+    }
+
+    #[test]
+    fn expansion_is_time_based_and_reverses_on_the_next_frame() {
+        for hz in [60, 120, 144, 165, 240] {
+            let mut anim = IslandAnimState::default();
+            anim.expand_target = 1.0;
+            let dt = 1.0 / hz as f32;
+            let frames = hz / 10;
+            for _ in 0..frames {
+                anim.step(dt, None, false);
+            }
+            let t = frames as f32 * dt;
+            let expected = 1.0 - (1.0 + 25.0 * t) * (-25.0 * t).exp();
+            assert!((anim.expand_t - expected).abs() < 0.00001);
+            let open = anim.expand_t;
+            anim.expand_target = 0.0;
+            anim.step(dt, None, false);
+            assert!(anim.expand_t < open);
+            let closing = anim.expand_t;
+            anim.expand_target = 1.0;
+            anim.step(dt, None, false);
+            assert!(anim.expand_t > closing);
+        }
+    }
+
+    #[test]
+    fn expansion_radius_and_content_follow_the_same_progress() {
+        let mut ui = IslandUiModel::default();
+        ui.anim.pill_hover_t = 1.0;
+        let mut radius = ui.island_radius();
+        assert_eq!(radius, 17.0);
+        for step in 1..=100 {
+            ui.anim.expand_t = step as f32 / 100.0;
+            let next = ui.island_radius();
+            assert!(next <= radius && next >= UiRadius::PANEL);
+            radius = next;
+            if step != 22 {
+                assert!(ui.anim.collapsed_content_alpha() + ui.anim.expanded_content_alpha() > 0.0);
+            }
+        }
+        assert_eq!(radius, UiRadius::PANEL);
     }
 
     #[test]

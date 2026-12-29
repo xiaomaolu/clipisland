@@ -151,7 +151,6 @@ struct PaletteBrushes {
     bg_opacity_percent: u8,
     bg: ID2D1SolidColorBrush,
     border: ID2D1SolidColorBrush,
-    inner_hl: ID2D1SolidColorBrush,
     ink1: ID2D1SolidColorBrush,
     ink2: ID2D1SolidColorBrush,
     ink3: ID2D1SolidColorBrush,
@@ -183,7 +182,6 @@ impl PaletteBrushes {
             bg_opacity_percent,
             bg: make_brush(rt, pal.island_bg)?,
             border: make_brush(rt, pal.island_border)?,
-            inner_hl: make_brush(rt, pal.island_inner_hl)?,
             ink1: make_brush(rt, pal.ink_primary)?,
             ink2: make_brush(rt, pal.ink_secondary)?,
             ink3: make_brush(rt, pal.ink_muted)?,
@@ -1353,7 +1351,7 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
     restart_results(rt);
     set_caret_timer_active(rt, true);
     ensure_anim_timer(rt);
-    render_and_present(rt);
+    // The VSync handler presents the first moving frame. Instant mode already rendered.
     sync_window_visibility_and_passthrough(rt);
     if acquire_focus {
         unsafe {
@@ -1400,7 +1398,6 @@ fn collapse_to_pill(rt: &mut AppRuntime) {
     rt.trigger.set_visibility(IslandVisibility::Pill);
     rt.trigger.set_interaction_locks(false, false);
     ensure_anim_timer(rt);
-    render_and_present(rt);
     if !rt.prev_foreground.0.is_null() {
         unsafe {
             let _ = SetForegroundWindow(rt.prev_foreground);
@@ -2617,7 +2614,10 @@ unsafe extern "system" fn wnd_proc(
                             let _ = GetCursorPos(&mut pt);
                             rt.active_monitor = monitor_for_point(pt).0;
                             expand_island(rt, false);
-                            return;
+                            // Consume this VSync rather than waiting another refresh.
+                            if !rt.anim_timer_running {
+                                return;
+                            }
                         }
                     }
                     let paused = rt.engine.is_paused();
@@ -4434,7 +4434,7 @@ fn render_and_present(app: &mut AppRuntime) {
     } else {
         IslandUiModel::SHADOW_PAD_TOP as f32
     };
-    let corner_r = lerp(UiRadius::pill(ih), UiRadius::PANEL, expand_e);
+    let corner_r = app.ui.island_radius();
     let horiz = app.ui.is_horizontal();
     let (prev_rel_x, prev_rel_y, prev_w, prev_h) = app.ui.preview_rect_logical();
     let prev_draw_x = ox + prev_rel_x + if horiz { 0.0 } else { lerp(if app.ui.preview_left { 14.0 } else { -14.0 }, 0.0, prev_e) };
@@ -4467,7 +4467,8 @@ fn render_and_present(app: &mut AppRuntime) {
                 radius: corner_r,
                 offset_y: shadow_dy,
                 sigma: shadow_sigma,
-                max_alpha: shadow_alpha,
+                max_alpha: shadow_alpha * 0.78,
+                contact: false,
                 cutout_interior: translucent_bg,
             })
         } else {
@@ -4483,6 +4484,7 @@ fn render_and_present(app: &mut AppRuntime) {
                 offset_y: 9.0,
                 sigma: 12.0,
                 max_alpha: shadow_alpha * prev_e,
+                contact: true,
                 cutout_interior: translucent_bg,
             })
         } else {
@@ -4512,7 +4514,6 @@ fn render_and_present(app: &mut AppRuntime) {
     let PaletteBrushes {
         bg: b_bg,
         border: b_border,
-        inner_hl: b_inner_hl,
         ink1: b_ink1,
         ink2: b_ink2,
         ink3: b_ink3,
@@ -4649,7 +4650,7 @@ fn render_and_present(app: &mut AppRuntime) {
         // Clip all interior content cleanly to the exact rounded island geometry during morph
         let clip_geom = d2d_factory.CreateRoundedRectangleGeometry(&panel_rr).ok();
         if let Some(ref geom) = clip_geom {
-            let layer_params = D2D1_LAYER_PARAMETERS {
+            let mut layer_params = D2D1_LAYER_PARAMETERS {
                 contentBounds: panel_rr.rect,
                 geometricMask: std::mem::ManuallyDrop::new(Some(geom.clone().into())),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -4659,6 +4660,8 @@ fn render_and_present(app: &mut AppRuntime) {
                 layerOptions: D2D1_LAYER_OPTIONS_NONE,
             };
             rt.PushLayer(&layer_params, None);
+            // PushLayer borrows the mask. Release the extra COM reference in the ABI struct.
+            std::mem::ManuallyDrop::drop(&mut layer_params.geometricMask);
         }
 
         let collapsed_alpha = app.ui.anim.collapsed_content_alpha();
@@ -4848,16 +4851,20 @@ fn render_and_present(app: &mut AppRuntime) {
             }
         }
 
-        // Render Expanded Island content strictly AFTER collapsed content dissolves, centered
-        // symmetrically inside the growing rounded mask with a subtle 6px downward glide.
+        // Keep the toolbar within the moving edges without changing text layout.
         let content_alpha = app.ui.anim.expanded_content_alpha();
         if content_alpha > 0.005 {
             let (ew, eh) = app.ui.expanded_size();
-            let morphing_content = expand_e < 0.998;
+            let morphing_content = expand_e < 1.0;
             if morphing_content {
-                let content_dx = (iw - ew) * 0.5;
-                let content_dy = lerp(-6.0, 0.0, content_alpha);
-                rt.SetTransform(&Matrix3x2::translation(content_dx, content_dy));
+                let k = iw / ew;
+                rt.SetTransform(&Matrix3x2 {
+                    M11: k,
+                    M22: k,
+                    M31: ox * (1.0 - k),
+                    M32: oy * (1.0 - k),
+                    ..Default::default()
+                });
             }
 
             let b_c_ink1 = if content_alpha > 0.99 {
@@ -7208,35 +7215,10 @@ fn render_and_present(app: &mut AppRuntime) {
             rt.PopLayer();
         }
 
-        // Crisp 1px outer border + 0.7px subtle specular highlight on the single smooth curve
+        // A single physical pixel around the panel. Dwell feedback stays inside.
         if hidden_fade > 0.005 {
-            if hidden_fade < 0.99 {
-                if let Some(b_fb) = make_brush(&rt, scale_alpha(pal.island_border, hidden_fade)) {
-                    rt.DrawRoundedRectangle(&panel_rr, &b_fb, 1.0, None);
-                }
-            } else {
-                rt.DrawRoundedRectangle(&panel_rr, &b_border, 1.0, None);
-                if collapsed_alpha > 0.01 && !hidden_icon_mode {
-                    let cue_e = app.ui.anim.eased_cue();
-                    if cue_e > 0.01 {
-                        if let Some(b_cue_rim) =
-                            make_brush(&rt, scale_alpha(pal.accent, 0.42 * cue_e * collapsed_alpha))
-                        {
-                            rt.DrawRoundedRectangle(&panel_rr, &b_cue_rim, 1.15, None);
-                        }
-                    }
-                }
-                let inner_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: ox + 1.0,
-                        top: oy + 1.0,
-                        right: ox + iw - 1.0,
-                        bottom: oy + ih - 1.0,
-                    },
-                    radiusX: (corner_r - 1.0).max(1.0),
-                    radiusY: (corner_r - 1.0).max(1.0),
-                };
-                rt.DrawRoundedRectangle(&inner_rr, &b_inner_hl, 0.7, None);
+            if let Some(edge) = make_brush(&rt, scale_alpha(pal.island_border, 0.6 * hidden_fade)) {
+                rt.DrawRoundedRectangle(&panel_rr, &edge, 1.0 / scale, None);
             }
         }
 

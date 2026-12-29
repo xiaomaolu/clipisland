@@ -29,6 +29,7 @@ pub struct ShadowSpec {
     /// When true (translucent panel background), cuts out the panel interior from the shadow
     /// so dark shadow pixels never muddy a semi-transparent white or tinted surface.
     pub cutout_interior: bool,
+    pub contact: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,7 @@ struct ShadowKey {
     sig10: i32,
     a1000: i32,
     cutout: bool,
+    contact: bool,
 }
 
 impl ShadowSpec {
@@ -56,6 +58,7 @@ impl ShadowSpec {
             sig10: (self.sigma * 10.0).round() as i32,
             a1000: (self.max_alpha * 1000.0).round() as i32,
             cutout: self.cutout_interior,
+            contact: self.contact,
         }
     }
 }
@@ -291,7 +294,7 @@ fn paint_shadow_cache(
     // `resize` only zero-fills newly grown bytes; always clear the retained prefix too.
     cache.fill(0);
     for spec in shadows.into_iter().flatten() {
-        paint_gaussian_shadow_into(cache, width, height, dpi_scale, spec);
+        paint_gaussian_shadow_into(cache, width, height, dpi_scale, spec, shadows[1].is_none());
     }
     for spec in shadows.into_iter().flatten() {
         if spec.cutout_interior {
@@ -376,6 +379,7 @@ fn paint_gaussian_shadow_into(
     surf_h: i32,
     dpi_scale: f32,
     spec: ShadowSpec,
+    single_shadow: bool,
 ) {
     if spec.max_alpha <= 0.002 || spec.sigma <= 0.25 {
         return;
@@ -397,7 +401,7 @@ fn paint_gaussian_shadow_into(
     let con_dy = (spec.offset_y * 0.28) * s;
     let con_sig = (spec.sigma * 0.34 * s).max(0.8);
     let con_inv_s2 = 1.0 / (con_sig * std::f32::consts::SQRT_2);
-    let con_alpha = spec.max_alpha * 0.34;
+    let con_alpha = if spec.contact { spec.max_alpha * 0.34 } else { 0.0 };
     let con_cut = con_sig * 3.2;
     let peak_alpha = (amb_alpha + con_alpha * (1.0 - amb_alpha)).clamp(0.0, 1.0);
     let peak_q = (peak_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -442,7 +446,17 @@ fn paint_gaussian_shadow_into(
 
     let stride = surf_w as usize;
 
+    // Straight side edges repeat every four physical rows (Bayer dithering).
+    // Only reuse rows beyond both corner and blur extents, never for layered shadows.
+    let repeat_from = ((y + amb_dy + r + amb_cut + 2.0).ceil() as i32).max(min_y);
+    let repeat_until = ((y + h - r - amb_cut - 2.0).floor() as i32).min(max_y);
     for py in min_y..max_y {
+        if single_shadow && !spec.contact && py >= repeat_from + 4 && py < repeat_until {
+            let dst = py as usize * stride * 4;
+            let src = dst - 4 * stride * 4;
+            buf.copy_within(src..src + stride * 4, dst);
+            continue;
+        }
         let py_f = py as f32 + 0.5;
         let qy_amb = (py_f - amb_cy).abs() - by;
         let qy_con = (py_f - con_cy).abs() - by;
@@ -492,7 +506,7 @@ fn paint_gaussian_shadow_into(
                     amb_alpha * 0.5 * erfc_from_lut(lut, dist_amb * amb_inv_s2)
                 };
                 let dist_con = qy_con - r;
-                let a_con = if dist_con > con_cut {
+                let a_con = if !spec.contact || dist_con > con_cut {
                     0.0
                 } else {
                     con_alpha * 0.5 * erfc_from_lut(lut, dist_con * con_inv_s2)
@@ -539,12 +553,12 @@ fn paint_gaussian_shadow_into(
                 amb_alpha * 0.5 * erfc_from_lut(lut, dist_amb * amb_inv_s2)
             };
 
-            let dist_con = if qy_con <= 0.0 {
+            let dist_con = if !spec.contact || qy_con <= 0.0 {
                 qx.max(qy_con) - r
             } else {
                 sdf_rounded_box(qx, qy_con, r)
             };
-            let a_con = if dist_con > con_cut {
+            let a_con = if !spec.contact || dist_con > con_cut {
                 0.0
             } else {
                 con_alpha * 0.5 * erfc_from_lut(lut, dist_con * con_inv_s2)
@@ -678,6 +692,7 @@ mod tests {
             offset_y: 9.0,
             sigma: 12.0,
             max_alpha: 0.38,
+            contact: true,
             cutout_interior: false,
         }
     }
@@ -692,7 +707,31 @@ mod tests {
             offset_y: 3.5,
             sigma: 5.5,
             max_alpha: 0.32,
+            contact: true,
             cutout_interior: false,
+        }
+    }
+
+    #[test]
+    fn repeated_shadow_rows_match_full_rasterization() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut spec = expanded_shadow();
+            spec.contact = false;
+            spec.x += 0.35;
+            spec.h -= 12.7;
+            let w = (492.0_f32 * scale).ceil() as i32;
+            let h = (586.0_f32 * scale).ceil() as i32;
+            for cutout in [false, true] {
+                spec.cutout_interior = cutout;
+                let mut expected = vec![0; (w * h * 4) as usize];
+                paint_gaussian_shadow_into(&mut expected, w, h, scale, spec, false);
+                if cutout {
+                    cutout_panel_interior(&mut expected, w, h, scale, spec);
+                }
+                let mut actual = Vec::new();
+                paint_shadow_cache(&mut actual, w, h, scale, [Some(spec), None]);
+                assert!(actual == expected, "scale={scale} cutout={cutout}");
+            }
         }
     }
 

@@ -621,6 +621,7 @@ fn render_overlay(st: &mut OverlayState) {
         offset_y: 8.0,
         sigma: 11.0,
         max_alpha: if st.dark_mode { 0.42 } else { 0.22 },
+        contact: true,
         cutout_interior: false,
     };
     let pill_shadow = if st.config.show_icon {
@@ -634,6 +635,7 @@ fn render_overlay(st: &mut OverlayState) {
             offset_y: 3.5,
             sigma: 5.5,
             max_alpha: if st.dark_mode { 0.34 } else { 0.18 },
+            contact: true,
             cutout_interior: false,
         })
     } else {
