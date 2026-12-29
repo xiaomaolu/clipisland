@@ -1263,10 +1263,148 @@ pub unsafe fn draw_card_ex(
             draw_weather_card(rt, typo, cfg, &live.weather, cl, oy + network_content_top(cfg), cr, oy + card_h - 14.0, bg_col, accent, text_col, title_col, opacity);
         }
         WidgetKind::StickyNote => {
-            draw_sticky_note_card(rt, typo, cfg, cl, oy + network_content_top(cfg), cr, oy + card_h - 14.0, bg_col, accent, text_col, opacity);
+            let body_bottom = oy + sticky_body_bottom(cfg);
+            draw_sticky_note_card(rt, typo, cfg, cl, oy + network_content_top(cfg), cr, body_bottom, bg_col, accent, text_col, opacity);
+            draw_sticky_action_buttons(rt, typo, cfg, ox, oy, accent, text_col, opacity);
         }
         WidgetKind::SystemMonitor => {
             draw_system_monitor_card(rt, typo, cfg, &live.sys, cl, oy + network_content_top(cfg), cr, oy + card_h - 14.0, bg_col, accent, text_col, title_col, opacity, !has_header);
+        }
+    }
+}
+
+/// Draws magnetic alignment guides for a card being moved or resized.
+///
+/// `guide_x` / `guide_y` are card-local DIP positions of the snapped edge or center line.
+/// The guides are drawn over the finished card and cleared when the drag ends.
+pub unsafe fn draw_alignment_guides(
+    rt: &ID2D1RenderTarget,
+    cfg: &DesktopWidgetConfig,
+    ox: f32,
+    oy: f32,
+    guide_x: Option<f32>,
+    guide_y: Option<f32>,
+) {
+    if guide_x.is_none() && guide_y.is_none() {
+        return;
+    }
+    let accent = hex_to_rgba(&cfg.accent_color, [0.36, 0.61, 0.97], 0.90);
+    let Some(brush) = mk_brush(rt, [accent[0], accent[1], accent[2], 0.62]) else {
+        return;
+    };
+    let w = cfg.width as f32;
+    let h = cfg.height as f32;
+    if let Some(gx) = guide_x {
+        let x = ox + gx.clamp(0.0, w);
+        rt.DrawLine(pt(x, oy), pt(x, oy + h), &brush, 1.6, None);
+    }
+    if let Some(gy) = guide_y {
+        let y = oy + gy.clamp(0.0, h);
+        rt.DrawLine(pt(ox, y), pt(ox + w, y), &brush, 1.6, None);
+    }
+}
+
+/// Which inline action on a Sticky Note footer was clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickyCardAction {
+    AddTodo,
+    Edit,
+}
+
+/// Footer strip height reserved for Sticky Note inline actions (DIPs).
+pub const STICKY_ACTION_BAR_H: f32 = 38.0;
+
+/// Whether this Sticky Note is tall enough to show the inline action strip.
+pub fn sticky_actions_visible(cfg: &DesktopWidgetConfig) -> bool {
+    cfg.kind.is_sticky_note() && cfg.height >= 130
+}
+
+/// Bottom of the Sticky Note content area in card-local DIPs (above the action strip).
+pub fn sticky_body_bottom(cfg: &DesktopWidgetConfig) -> f32 {
+    let actions = if sticky_actions_visible(cfg) { STICKY_ACTION_BAR_H } else { 0.0 };
+    (cfg.height as f32 - 14.0 - actions).max(24.0)
+}
+
+/// Inline action pill rects `(add_todo, edit)` in card-local DIPs, or `None` for tiny cards.
+pub fn sticky_action_rects(cfg: &DesktopWidgetConfig) -> Option<((f32, f32, f32, f32), (f32, f32, f32, f32))> {
+    if !sticky_actions_visible(cfg) {
+        return None;
+    }
+    let plan = compute_layout(cfg);
+    let left = plan.content_left;
+    let right = plan.content_right;
+    let width = right - left;
+    if width < 60.0 {
+        return None;
+    }
+    let bottom = cfg.height as f32 - 12.0;
+    let top = bottom - 24.0;
+    let (add_w, edit_w) = if width >= 170.0 { (68.0, 46.0) } else { (30.0, 30.0) };
+    let edit = (right - edit_w, top, right, bottom);
+    let add = (edit.0 - 6.0 - add_w, top, edit.0 - 6.0, bottom);
+    Some((add, edit))
+}
+
+/// Hit-tests the Sticky Note inline action strip with card-local DIP coordinates.
+pub fn sticky_action_hit(cfg: &DesktopWidgetConfig, lx: f32, ly: f32) -> Option<StickyCardAction> {
+    let (add, edit) = sticky_action_rects(cfg)?;
+    let hit = |r: (f32, f32, f32, f32)| lx >= r.0 && lx <= r.2 && ly >= r.1 && ly <= r.3;
+    if hit(add) {
+        Some(StickyCardAction::AddTodo)
+    } else if hit(edit) {
+        Some(StickyCardAction::Edit)
+    } else {
+        None
+    }
+}
+
+unsafe fn draw_sticky_action_buttons(
+    rt: &ID2D1RenderTarget,
+    typo: &TypographyContext,
+    cfg: &DesktopWidgetConfig,
+    ox: f32,
+    oy: f32,
+    accent: [f32; 4],
+    text_col: [f32; 4],
+    opacity: f32,
+) {
+    let Some((add, edit)) = sticky_action_rects(cfg) else {
+        return;
+    };
+    let plan = compute_layout(cfg);
+    let labels = (plan.content_right - plan.content_left) >= 170.0;
+    let bg_soft = [text_col[0], text_col[1], text_col[2], 0.07 * opacity];
+    let border_soft = [text_col[0], text_col[1], text_col[2], 0.16 * opacity];
+    let (Some(b_fill), Some(b_border), Some(b_add), Some(b_edit)) = (
+        mk_brush(rt, bg_soft),
+        mk_brush(rt, border_soft),
+        mk_brush(rt, [accent[0], accent[1], accent[2], accent[3] * 0.95]),
+        mk_brush(rt, [text_col[0], text_col[1], text_col[2], text_col[3] * 0.80]),
+    ) else {
+        return;
+    };
+    for (r, is_add) in [(add, true), (edit, false)] {
+        let rr = rect(ox + r.0, oy + r.1, ox + r.2, oy + r.3);
+        fill_rr(rt, rr, 11.0, &b_fill);
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT { rect: rr, radiusX: 11.0, radiusY: 11.0 },
+            &b_border,
+            1.0,
+            None,
+        );
+        let font_size = if labels { 11.5 } else { 12.0 };
+        if let Ok(fmt) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, font_size) {
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let text = if is_add {
+                if labels { "＋ 待办" } else { "＋" }
+            } else if labels {
+                "编辑"
+            } else {
+                "改"
+            };
+            let brush = if is_add { &b_add } else { &b_edit };
+            draw_text(rt, &fmt, text, rr, brush, 2);
         }
     }
 }
@@ -1280,7 +1418,7 @@ pub fn sticky_note_checkbox_hit(cfg: &DesktopWidgetConfig, lx: f32, ly: f32) -> 
     let cl = plan.content_left;
     let body_top = network_content_top(cfg);
     let line_h = (cfg.body_size * 1.55).clamp(18.0, 32.0);
-    if ly < body_top || lx < cl || lx > cl + 26.0 {
+    if ly < body_top || ly > sticky_body_bottom(cfg) || lx < cl || lx > cl + 26.0 {
         return None;
     }
     let idx = ((ly - body_top) / line_h).floor() as usize;
@@ -1913,5 +2051,34 @@ mod tests {
     fn split_number_unit_works() {
         assert_eq!(split_number_unit("12.50 MB/s"), ("12.50".into(), "MB/s".into()));
         assert_eq!(split_number_unit("0 B/s"), ("0".into(), "B/s".into()));
+    }
+
+    #[test]
+    fn sticky_action_buttons_hit_test_and_respect_compact_cards() {
+        let cfg = DesktopWidgetConfig::for_kind(WidgetKind::StickyNote, 0);
+        let (add, edit) = sticky_action_rects(&cfg).expect("default sticky note has action strip");
+        assert!(add.2 < edit.0, "add-todo pill sits left of edit pill");
+        assert!(edit.2 <= cfg.width as f32 && edit.3 < cfg.height as f32);
+        let add_center = ((add.0 + add.2) * 0.5, (add.1 + add.3) * 0.5);
+        let edit_center = ((edit.0 + edit.2) * 0.5, (edit.1 + edit.3) * 0.5);
+        assert_eq!(sticky_action_hit(&cfg, add_center.0, add_center.1), Some(StickyCardAction::AddTodo));
+        assert_eq!(sticky_action_hit(&cfg, edit_center.0, edit_center.1), Some(StickyCardAction::Edit));
+        // Text lines above the footer are never mistaken for action buttons.
+        assert_eq!(sticky_action_hit(&cfg, add_center.0, add.1 - 4.0), None);
+        assert!(sticky_body_bottom(&cfg) <= add.1, "body area ends above action strip");
+
+        // Too-short cards drop the action strip rather than covering content.
+        let mut tiny = cfg.clone();
+        tiny.height = 90;
+        assert_eq!(sticky_action_rects(&tiny), None);
+        assert_eq!(sticky_action_hit(&tiny, 100.0, 80.0), None);
+        assert!(sticky_body_bottom(&tiny) > 50.0);
+
+        // Compact widths use icon-only pills but keep both actions reachable.
+        let mut narrow = cfg.clone();
+        narrow.width = 150;
+        let (add, edit) = sticky_action_rects(&narrow).expect("narrow card still gets compact actions");
+        assert!(edit.2 - edit.0 <= 30.0 && add.2 - add.0 <= 30.0);
+        assert!(add.0 >= 0.0);
     }
 }

@@ -427,7 +427,7 @@ impl DesktopWidgetConfig {
             body: match kind {
                 WidgetKind::Text => WIDGET_DEFAULT_BODY.into(),
                 WidgetKind::StickyNote => {
-                    "- [ ] 整理今日重要事项\n- [ ] 检查未读消息通知\n双击便签即可快速编辑".into()
+                    "- [ ] 整理今日重要事项\n- [ ] 检查未读消息通知\n双击卡面直接编辑，或用下方按钮新建待办".into()
                 }
                 _ => String::new(),
             },
@@ -578,6 +578,50 @@ impl DesktopWidgetConfig {
         }
         self.body = lines.join("\n");
         true
+    }
+
+    /// Normalizes line endings of edited Sticky Note text to LF.
+    pub fn normalize_body_newlines(body: &str) -> String {
+        body.replace("\r\n", "\n").replace('\r', "\n")
+    }
+
+    /// Appends a fresh unchecked todo line to a Sticky Note body and returns the new body.
+    ///
+    /// The new todo is always placed on its own line, keeping any existing trailing text intact.
+    pub fn append_todo_line(body: &str) -> String {
+        let mut next = Self::normalize_body_newlines(body);
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str("- [ ] ");
+        next
+    }
+
+    /// Cleans editor output before it is persisted: normalizes newlines, removes trailing blank
+    /// lines and trailing empty checklist lines (e.g. a "＋ 待办" that was never filled in).
+    pub fn clean_edited_body(body: &str) -> String {
+        let normalized = Self::normalize_body_newlines(body);
+        let mut lines: Vec<&str> = normalized.lines().collect();
+        while let Some(last) = lines.last() {
+            let trimmed = last.trim();
+            if trimmed.is_empty() || matches!(trimmed, "- [ ]" | "- [x]" | "- [X]") {
+                lines.pop();
+            } else {
+                break;
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// Returns the checklist prefix to continue when Enter is pressed on `line` in the inline
+    /// editor, or an empty string for ordinary text lines.
+    pub fn checklist_continuation(line: &str) -> &'static str {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("- [ ] ") || trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") {
+            "- [ ] "
+        } else {
+            ""
+        }
     }
 
     /// Whether any element on the system monitor card is currently enabled.
@@ -1169,5 +1213,37 @@ mod tests {
         ] {
             assert_eq!(DesktopWidgetConfig::for_kind(kind, 0).opacity, 1.0);
         }
+    }
+
+    #[test]
+    fn sticky_inline_helpers_append_and_clean_todos() {
+        let base = "- [ ] 第一项\n普通说明";
+        let appended = DesktopWidgetConfig::append_todo_line(base);
+        assert_eq!(appended, "- [ ] 第一项\n普通说明\n- [ ] ");
+        // An empty note gets a todo line without a leading blank line.
+        assert_eq!(DesktopWidgetConfig::append_todo_line(""), "- [ ] ");
+        // Existing trailing newline is respected rather than doubled.
+        assert_eq!(DesktopWidgetConfig::append_todo_line("abc\n"), "abc\n- [ ] ");
+
+        // Editor returns CRLF text (Windows EDIT control): normalize and clean trailing empties.
+        assert_eq!(
+            DesktopWidgetConfig::clean_edited_body("第一行\r\n- [x] 已完成\r\n- [ ] \r\n\r\n"),
+            "第一行\n- [x] 已完成"
+        );
+        // Content after an empty todo is preserved; only trailing empty todos are removed.
+        assert_eq!(
+            DesktopWidgetConfig::clean_edited_body("- [ ] 保留\n- [ ] \n- [ ] 后续"),
+            "- [ ] 保留\n- [ ] \n- [ ] 后续"
+        );
+        assert_eq!(DesktopWidgetConfig::clean_edited_body("  \r\n- [ ] "), "");
+    }
+
+    #[test]
+    fn sticky_checklist_continuation_only_for_checklist_lines() {
+        assert_eq!(DesktopWidgetConfig::checklist_continuation("- [ ] 买牛奶"), "- [ ] ");
+        assert_eq!(DesktopWidgetConfig::checklist_continuation("  - [x] 完成"), "- [ ] ");
+        assert_eq!(DesktopWidgetConfig::checklist_continuation("- [X] 大写"), "- [ ] ");
+        assert_eq!(DesktopWidgetConfig::checklist_continuation("普通文字"), "");
+        assert_eq!(DesktopWidgetConfig::checklist_continuation("- 普通列表"), "");
     }
 }
