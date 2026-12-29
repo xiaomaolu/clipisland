@@ -207,7 +207,9 @@ impl ThemePalette {
 /// - `pill_hover_t` + `pill_hover_vel`: subtle breathing enlargement on icon pill hover
 /// - `preview_t` + `preview_vel`: side/bottom preview popover slide + fade
 /// - `cue_t`: top hot-zone dwell accent feedback
-/// - `sel_y` / `scroll_visual`: silky exponential glide for selection highlight and pixel-smooth list/card scrolling
+/// - `sel_y` / `sel_x` / `scroll_visual`: silky exponential glide for vertical/horizontal selection and pixel-smooth scrolling
+/// - `refill_from_idx` / `refill_offset`: smooth slide-in refill when a card or row is deleted
+/// - `preview_w_vis` / `preview_h_vis` / `preview_zoom_vis`: damped lightbox aspect-ratio morph & wheel zoom
 #[derive(Debug, Clone)]
 pub struct IslandAnimState {
     pub expand_t: f32,
@@ -230,8 +232,16 @@ pub struct IslandAnimState {
     pub dwell_progress: f32,
     pub sel_y: f32,
     pub sel_y_initialized: bool,
+    pub sel_x: f32,
+    pub sel_x_initialized: bool,
     pub scroll_visual: f32,
     pub scroll_visual_initialized: bool,
+    pub refill_from_idx: Option<usize>,
+    pub refill_offset: f32,
+    pub preview_w_vis: f32,
+    pub preview_h_vis: f32,
+    pub preview_size_initialized: bool,
+    pub preview_zoom_vis: f32,
 }
 
 impl Default for IslandAnimState {
@@ -257,13 +267,40 @@ impl Default for IslandAnimState {
             dwell_progress: 0.0,
             sel_y: 0.0,
             sel_y_initialized: false,
+            sel_x: 0.0,
+            sel_x_initialized: false,
             scroll_visual: 0.0,
             scroll_visual_initialized: false,
+            refill_from_idx: None,
+            refill_offset: 0.0,
+            preview_w_vis: 0.0,
+            preview_h_vis: 0.0,
+            preview_size_initialized: false,
+            preview_zoom_vis: 1.0,
         }
     }
 }
 
 impl IslandAnimState {
+    /// Triggers a smooth 1-slot refill slide-in for all items at or after `from_idx`.
+    #[inline]
+    pub fn trigger_refill(&mut self, from_idx: usize) {
+        self.refill_from_idx = Some(from_idx);
+        self.refill_offset = 1.0;
+    }
+
+    #[inline]
+    pub fn clear_refill(&mut self) {
+        self.refill_from_idx = None;
+        self.refill_offset = 0.0;
+    }
+
+    #[inline]
+    pub fn reset_preview_motion(&mut self) {
+        self.preview_size_initialized = false;
+        self.preview_zoom_vis = 1.0;
+    }
+
     /// Advances spring physics & glide animations by `dt_secs`. Returns `true` if another frame is needed.
     #[cfg(test)]
     pub fn step(&mut self, dt_secs: f32, sel_target_y: Option<f32>, instant: bool) -> bool {
@@ -1016,24 +1053,57 @@ impl IslandUiModel {
         }
     }
 
+    /// Current interpolated visual dimensions `(pw, ph)` of the preview lightbox during aspect-ratio transitions.
+    pub fn visual_preview_panel_size(&self) -> (f32, f32) {
+        if self.anim.preview_size_initialized
+            && self.anim.preview_w_vis > 1.0
+            && self.anim.preview_h_vis > 1.0
+        {
+            (self.anim.preview_w_vis, self.anim.preview_h_vis)
+        } else {
+            self.preview_panel_size()
+        }
+    }
+
     /// Extra space to the left of the main panel, shared by painting and hit testing.
     pub fn panel_inset(&self) -> f32 {
         if self.preview_left
             && !self.is_horizontal()
+            && self.preview_item().is_some()
             && (self.preview_open || self.anim.preview_t > 0.001)
         {
-            self.preview_panel_size().0 + Self::PREVIEW_GAP as f32
+            let target_w = self.preview_panel_size().0;
+            let vis_w = self.visual_preview_panel_size().0;
+            target_w.max(vis_w) + Self::PREVIEW_GAP as f32
         } else {
             0.0
         }
     }
 
-    /// Preview popover logical rectangle `(x, y, w, h)` relative to `(ox, oy)` (the main island top-left).
-    /// - Vertical mode: docked on the side with enough room.
-    /// - Horizontal mode: docked directly below the horizontal shelf, centered horizontally.
+    /// Target preview popover logical rectangle `(x, y, w, h)` relative to `(ox, oy)`.
+    #[cfg(test)]
     pub fn preview_rect_logical(&self) -> (f32, f32, f32, f32) {
         let (ew, eh) = self.expanded_size();
         let (pw, ph) = self.preview_panel_size();
+        if self.is_horizontal() {
+            let px = (ew - pw) * 0.5;
+            let py = eh + Self::PREVIEW_GAP as f32;
+            (px, py, pw, ph)
+        } else {
+            let px = if self.preview_left {
+                -(pw + Self::PREVIEW_GAP as f32)
+            } else {
+                ew + Self::PREVIEW_GAP as f32
+            };
+            (px, 0.0, pw, ph)
+        }
+    }
+
+    /// Smoothly damped live visual preview rectangle `(x, y, w, h)` relative to `(ox, oy)` for
+    /// silky aspect-ratio morphing when switching between landscape and portrait images.
+    pub fn visual_preview_rect_logical(&self) -> (f32, f32, f32, f32) {
+        let (ew, eh) = self.expanded_size();
+        let (pw, ph) = self.visual_preview_panel_size();
         if self.is_horizontal() {
             let px = (ew - pw) * 0.5;
             let py = eh + Self::PREVIEW_GAP as f32;
@@ -1136,6 +1206,41 @@ impl IslandUiModel {
         Some(self.list_top_y(paused, fullscreen) + rel as f32 * Self::ROW_HEIGHT)
     }
 
+    /// Target horizontal card X offset (relative to `ox`) for smooth horizontal selection frame glide.
+    pub fn selected_card_target_x(&self) -> Option<f32> {
+        if !self.is_horizontal() {
+            return None;
+        }
+        let (len, sel) = match self.active_view {
+            IslandView::Notifications => (self.notifications.len(), self.notif_selected_index),
+            IslandView::Shelf => (self.shelf_items.len(), self.shelf_selected_index),
+            IslandView::Clipboard => (self.items.len(), self.selected_index),
+        };
+        if len == 0 || sel >= len {
+            return None;
+        }
+        let max_vis = self.active_max_scroll_offset() as f32;
+        let vis_scroll = if self.anim.scroll_visual_initialized {
+            self.anim.scroll_visual.clamp(0.0, max_vis)
+        } else {
+            (self.active_scroll_offset() as f32).clamp(0.0, max_vis)
+        };
+        let stride = Self::HORIZ_CARD_WIDTH + Self::HORIZ_CARD_GAP;
+        let shift = self.refill_slot_shift(sel);
+        Some(Self::HORIZ_CARD_PAD_X + (sel as f32 - vis_scroll + shift) * stride)
+    }
+
+    /// Returns the smooth `[0.0 .. 1.0]` slot offset for cards/rows sliding left/up after a single deletion.
+    #[inline]
+    pub fn refill_slot_shift(&self, item_idx: usize) -> f32 {
+        match self.anim.refill_from_idx {
+            Some(from) if item_idx >= from && self.anim.refill_offset > 0.002 => {
+                self.anim.refill_offset
+            }
+            _ => 0.0,
+        }
+    }
+
     /// Updates live telemetry text displayed on the collapsed island pill and computes its stable
     /// quantized width so 1-second numeric fluctuations never jitter the pill horizontally.
     pub fn set_pill_live_text(&mut self, text: Option<String>) -> bool {
@@ -1205,12 +1310,53 @@ impl IslandUiModel {
         (w, h)
     }
 
+    /// Stable envelope logical size for the layered HWND canvas: locks immediately to the full
+    /// target bounding envelope on frame 1 of any expand/toast/banner/hover transition and only
+    /// shrinks back once the collapse settles completely (`<= 0.002`), eliminating per-frame DWM
+    /// composition surface reallocations and 1px integer-rounding horizontal shimmer.
+    pub fn envelope_island_size(&self) -> (f32, f32) {
+        if self.anim.expand_target > 0.5 || self.anim.expand_t > 0.002 {
+            return self.expanded_size();
+        }
+        let has_live = self.pill_live_text.is_some();
+        let base_w = if has_live {
+            self.pill_live_width.clamp(132.0, 224.0)
+        } else {
+            Self::PILL_ICON_WIDTH as f32
+        };
+        if self.anim.notif_banner_target > 0.5 || self.anim.notif_banner_t > 0.002 {
+            return (
+                (Self::PILL_NOTIF_WIDTH as f32).max(base_w),
+                Self::PILL_NOTIF_HEIGHT as f32,
+            );
+        }
+        if self.anim.toast_target > 0.5 || self.anim.toast_t > 0.002 {
+            return (
+                (Self::PILL_TOAST_WIDTH as f32).max(base_w),
+                Self::PILL_HEIGHT as f32 + 2.0,
+            );
+        }
+        if self.anim.pill_hover_target > 0.5 || self.anim.pill_hover_t > 0.002 {
+            let hover_w = if has_live {
+                base_w + 8.0
+            } else {
+                Self::PILL_HOVER_WIDTH as f32
+            };
+            return (hover_w, Self::PILL_HEIGHT as f32 + 2.0);
+        }
+        (base_w, Self::PILL_HEIGHT as f32)
+    }
+
     /// Total layered HWND logical size including shadow margin and optional preview popover.
     pub fn layered_window_logical_size(&self) -> (i32, i32) {
-        let (iw, ih) = self.current_island_size();
-        let has_preview = self.preview_open || self.anim.preview_t > 0.001;
+        let (env_w, env_h) = self.envelope_island_size();
+        let has_preview =
+            self.preview_item().is_some() && (self.preview_open || self.anim.preview_t > 0.001);
         let (extra_w, extra_h) = if has_preview {
-            let (pw, ph) = self.preview_panel_size();
+            let (tpw, tph) = self.preview_panel_size();
+            let (vpw, vph) = self.visual_preview_panel_size();
+            let pw = tpw.max(vpw);
+            let ph = tph.max(vph);
             if self.is_horizontal() {
                 (0, Self::PREVIEW_GAP + ph.ceil() as i32)
             } else {
@@ -1219,8 +1365,8 @@ impl IslandUiModel {
         } else {
             (0, 0)
         };
-        let total_w = iw.ceil() as i32 + extra_w + Self::SHADOW_PAD_X * 2;
-        let total_h = ih.ceil() as i32 + extra_h + Self::SHADOW_PAD_TOP + Self::SHADOW_PAD_BOTTOM;
+        let total_w = env_w.ceil() as i32 + extra_w + Self::SHADOW_PAD_X * 2;
+        let total_h = env_h.ceil() as i32 + extra_h + Self::SHADOW_PAD_TOP + Self::SHADOW_PAD_BOTTOM;
         (total_w, total_h)
     }
 
@@ -1251,6 +1397,10 @@ impl IslandUiModel {
         self.preview_override_idx = None;
         self.preview_img_dims = None;
         self.anim.sel_y_initialized = false;
+        self.anim.sel_x_initialized = false;
+        self.anim.clear_refill();
+        self.anim.scroll_visual = 0.0;
+        self.anim.scroll_visual_initialized = false;
         self.revealed_sensitive.clear();
     }
 
@@ -1391,9 +1541,11 @@ impl IslandUiModel {
             self.selected_index = 0;
             self.scroll_offset = 0;
             self.preview_open = false;
+            self.preview_pinned = false;
             self.preview_override_idx = None;
             self.preview_img_dims = None;
             self.anim.preview_target = 0.0;
+            self.anim.preview_t = 0.0;
         } else {
             self.scroll_offset = self.scroll_offset.min(self.items.len().saturating_sub(self.visible_rows()));
             if self.selected_index >= self.items.len() {
@@ -1404,6 +1556,9 @@ impl IslandUiModel {
                     self.preview_override_idx = None;
                 }
             }
+        }
+        if self.active_view == IslandView::Clipboard {
+            self.sync_scroll_visual_bounds();
         }
     }
 
@@ -1478,6 +1633,9 @@ impl IslandUiModel {
                 self.notif_selected_index = self.notifications.len() - 1;
             }
         }
+        if self.active_view == IslandView::Notifications {
+            self.sync_scroll_visual_bounds();
+        }
     }
 
     pub fn selected_shelf_item(&self) -> Option<&ShelfItem> {
@@ -1524,6 +1682,9 @@ impl IslandUiModel {
                 self.shelf_selected_index = self.shelf_items.len() - 1;
             }
         }
+        if self.active_view == IslandView::Shelf {
+            self.sync_scroll_visual_bounds();
+        }
     }
 
     /// Returns the active view's integer target scroll offset for smooth visual scroll interpolation.
@@ -1533,6 +1694,152 @@ impl IslandUiModel {
             IslandView::Notifications => self.notif_scroll_offset,
             IslandView::Shelf => self.shelf_scroll_offset,
         }
+    }
+
+    /// Returns the maximum valid scroll offset for the currently active view.
+    pub fn active_max_scroll_offset(&self) -> usize {
+        let len = match self.active_view {
+            IslandView::Clipboard => self.items.len(),
+            IslandView::Notifications => self.notifications.len(),
+            IslandView::Shelf => self.shelf_items.len(),
+        };
+        len.saturating_sub(self.visible_rows().max(1))
+    }
+
+    /// Keeps `anim.scroll_visual` strictly within `[0, active_max_scroll_offset]` after any
+    /// deletion, clear, undo, or filter change so horizontal cards and vertical rows never
+    /// freeze past the end of the list or leave an empty trailing slot.
+    pub fn sync_scroll_visual_bounds(&mut self) {
+        let len = match self.active_view {
+            IslandView::Clipboard => self.items.len(),
+            IslandView::Notifications => self.notifications.len(),
+            IslandView::Shelf => self.shelf_items.len(),
+        };
+        if len == 0 {
+            self.anim.scroll_visual = 0.0;
+            self.anim.scroll_visual_initialized = false;
+            return;
+        }
+        let max_off = self.active_max_scroll_offset() as f32;
+        if self.anim.scroll_visual_initialized {
+            self.anim.scroll_visual = self.anim.scroll_visual.clamp(0.0, max_off);
+        }
+    }
+
+    /// Returns true if visual scroll, horizontal/vertical selection, refill slide, or lightbox
+    /// size/zoom/fade differs from its logical target and needs the animation loop to settle.
+    pub fn needs_visual_settle(&self) -> bool {
+        let target_scroll = self.active_scroll_offset() as f32;
+        let scroll_pending = self.anim.scroll_visual_initialized
+            && (self.anim.scroll_visual - target_scroll).abs() >= 0.004;
+        let preview_pending = (self.anim.preview_t - self.anim.preview_target).abs() >= 0.004;
+        let refill_pending = self.anim.refill_from_idx.is_some() && self.anim.refill_offset > 0.004;
+        let sel_x_pending = match self.selected_card_target_x() {
+            Some(tx) if self.anim.sel_x_initialized => (self.anim.sel_x - tx).abs() >= 0.35,
+            _ => false,
+        };
+        let lightbox_pending = if self.preview_open || self.anim.preview_t > 0.001 {
+            let (tpw, tph) = self.preview_panel_size();
+            let size_moving = self.anim.preview_size_initialized
+                && ((self.anim.preview_w_vis - tpw).abs() >= 0.35
+                    || (self.anim.preview_h_vis - tph).abs() >= 0.35);
+            let zoom_moving = (self.anim.preview_zoom_vis - self.preview_zoom).abs() >= 0.002;
+            size_moving || zoom_moving
+        } else {
+            false
+        };
+        scroll_pending || preview_pending || refill_pending || sel_x_pending || lightbox_pending
+    }
+
+    /// Advances all Dynamic Island spring, selection glide, card refill, and damped lightbox
+    /// channels for one VSync frame. Returns `true` if another frame is still required.
+    pub fn step_animations(
+        &mut self,
+        dt_secs: f32,
+        paused: bool,
+        fullscreen: bool,
+        instant: bool,
+    ) -> bool {
+        let sel_y = self.selected_row_target_y(paused, fullscreen);
+        let scroll_target = Some(self.active_scroll_offset() as f32);
+        let mut active = self
+            .anim
+            .step_with_scroll(dt_secs, sel_y, scroll_target, instant);
+
+        let dt = dt_secs.clamp(0.001, 0.05);
+
+        // 1. Delete refill slide-in (1.0 -> 0.0)
+        if self.anim.refill_from_idx.is_some() {
+            if instant || self.anim.refill_offset <= 0.004 {
+                self.anim.clear_refill();
+            } else {
+                let factor = 1.0 - (-24.0 * dt).exp();
+                self.anim.refill_offset *= 1.0 - factor;
+                if self.anim.refill_offset <= 0.004 {
+                    self.anim.clear_refill();
+                } else {
+                    active = true;
+                }
+            }
+        }
+
+        // 2. Horizontal card selection glide (`sel_x`)
+        if let Some(target_x) = self.selected_card_target_x() {
+            if instant || !self.anim.sel_x_initialized {
+                self.anim.sel_x = target_x;
+                self.anim.sel_x_initialized = true;
+            } else {
+                let diff = target_x - self.anim.sel_x;
+                if diff.abs() < 0.35 {
+                    self.anim.sel_x = target_x;
+                } else {
+                    let factor = 1.0 - (-28.0 * dt).exp();
+                    self.anim.sel_x += diff * factor;
+                    active = true;
+                }
+            }
+        } else {
+            self.anim.sel_x_initialized = false;
+        }
+
+        // 3. Damped adaptive lightbox dimensions (`preview_w_vis`, `preview_h_vis`) & wheel zoom (`preview_zoom_vis`)
+        if self.preview_open || self.anim.preview_t > 0.001 {
+            let (tpw, tph) = self.preview_panel_size();
+            if instant || !self.anim.preview_size_initialized {
+                self.anim.preview_w_vis = tpw;
+                self.anim.preview_h_vis = tph;
+                self.anim.preview_size_initialized = true;
+            } else {
+                let dw = tpw - self.anim.preview_w_vis;
+                let dh = tph - self.anim.preview_h_vis;
+                if dw.abs() < 0.35 && dh.abs() < 0.35 {
+                    self.anim.preview_w_vis = tpw;
+                    self.anim.preview_h_vis = tph;
+                } else {
+                    let factor = 1.0 - (-24.0 * dt).exp();
+                    self.anim.preview_w_vis += dw * factor;
+                    self.anim.preview_h_vis += dh * factor;
+                    active = true;
+                }
+            }
+
+            if instant {
+                self.anim.preview_zoom_vis = self.preview_zoom;
+            } else {
+                let dz = self.preview_zoom - self.anim.preview_zoom_vis;
+                if dz.abs() < 0.002 {
+                    self.anim.preview_zoom_vis = self.preview_zoom;
+                } else {
+                    let factor = 1.0 - (-26.0 * dt).exp();
+                    self.anim.preview_zoom_vis += dz * factor;
+                    active = true;
+                }
+            }
+        } else {
+            self.anim.reset_preview_motion();
+        }
+
+        active
     }
 
     /// Clamps `search_cursor` to a valid UTF-8 char boundary in `search_query`.
@@ -1726,6 +2033,7 @@ mod tests {
     #[test]
     fn left_preview_keeps_the_panel_and_hit_test_in_the_same_space() {
         let mut ui = IslandUiModel::default();
+        ui.replace_results(vec![mock_item(0)], 1);
         ui.preview_left = true;
         assert_eq!(ui.panel_inset(), 0.0);
         ui.preview_open = true;
@@ -2123,5 +2431,90 @@ mod tests {
         ui.monitor_work_h = 600.0;
         let (ew, _) = ui.expanded_size();
         assert!(ew <= 700.0 - 64.0);
+    }
+
+    #[test]
+    fn horizontal_delete_clamps_scroll_visual_and_tears_down_empty_preview() {
+        let mut ui = IslandUiModel::default();
+        ui.layout_mode = LayoutMode::Horizontal;
+        ui.visibility = IslandVisibility::Expanded;
+        ui.anim.expand_t = 1.0;
+        ui.anim.expand_target = 1.0;
+        let items: Vec<ClipboardItem> = (0..6).map(mock_item).collect();
+        ui.replace_results(items.clone(), 6);
+        ui.scroll_offset = 2;
+        ui.anim.scroll_visual = 2.0;
+        ui.anim.scroll_visual_initialized = true;
+        ui.preview_open = true;
+        ui.anim.preview_target = 1.0;
+        ui.anim.preview_t = 1.0;
+        let height_with_preview = ui.layered_window_logical_size().1;
+
+        // Deleting two items shrinks max horizontal scroll from 2 -> 0; scroll_visual must clamp immediately.
+        ui.replace_results(items[..4].to_vec(), 4);
+        assert_eq!(ui.scroll_offset, 0);
+        assert_eq!(ui.anim.scroll_visual, 0.0);
+        assert!(!ui.needs_visual_settle());
+
+        // Clearing all remaining items tears down preview completely so no phantom empty popup stays on screen.
+        ui.replace_results(Vec::new(), 0);
+        assert!(!ui.preview_open);
+        assert!(!ui.preview_pinned);
+        assert_eq!(ui.anim.preview_target, 0.0);
+        assert_eq!(ui.anim.preview_t, 0.0);
+        assert!(!ui.anim.scroll_visual_initialized);
+        assert!(ui.layered_window_logical_size().1 < height_with_preview);
+    }
+
+    #[test]
+    fn envelope_sizing_horizontal_glide_and_damped_lightbox() {
+        let mut ui = IslandUiModel::default();
+        ui.layout_mode = LayoutMode::Horizontal;
+        let items: Vec<ClipboardItem> = (0..5).map(mock_item).collect();
+        ui.replace_results(items, 5);
+
+        let idle_pill_env = ui.layered_window_logical_size();
+        ui.anim.expand_target = 1.0;
+        let expand_frame1_env = ui.layered_window_logical_size();
+        assert!(expand_frame1_env.0 > idle_pill_env.0 && expand_frame1_env.1 > idle_pill_env.1);
+
+        // Envelope stays 100% rock-steady throughout every intermediate expand & collapse frame
+        for _ in 0..12 {
+            ui.step_animations(1.0 / 120.0, false, false, false);
+            assert_eq!(ui.layered_window_logical_size(), expand_frame1_env);
+        }
+        ui.step_animations(1.0, false, false, true);
+
+        // Horizontal selection glide (`sel_x`) and delete refill slide-in (`refill_offset`)
+        let x0 = ui.selected_card_target_x().unwrap();
+        assert!((ui.anim.sel_x - x0).abs() < 0.01);
+        ui.move_selection(2);
+        let x2 = ui.selected_card_target_x().unwrap();
+        assert!(x2 > x0);
+        assert!(ui.step_animations(1.0 / 120.0, false, false, false));
+        assert!(ui.anim.sel_x > x0 && ui.anim.sel_x < x2);
+
+        ui.anim.trigger_refill(1);
+        assert_eq!(ui.refill_slot_shift(0), 0.0);
+        assert!((ui.refill_slot_shift(2) - 1.0).abs() < 1e-4);
+        assert!(ui.step_animations(1.0 / 60.0, false, false, false));
+        assert!(ui.refill_slot_shift(2) < 1.0 && ui.refill_slot_shift(2) > 0.0);
+
+        // Damped lightbox zoom & aspect-ratio morph
+        let sel = ui.selected_index;
+        ui.items[sel].item_type = ItemType::Image;
+        ui.preview_open = true;
+        ui.anim.preview_target = 1.0;
+        ui.preview_img_dims = Some((1920, 1080));
+        ui.step_animations(1.0, false, false, true);
+        let (landscape_w, landscape_h) = ui.visual_preview_panel_size();
+
+        ui.preview_img_dims = Some((400, 900));
+        ui.preview_zoom = 2.0;
+        assert!(ui.needs_visual_settle());
+        assert!(ui.step_animations(1.0 / 120.0, false, false, false));
+        let (mid_w, mid_h) = ui.visual_preview_panel_size();
+        assert!(mid_w < landscape_w && mid_h > landscape_h);
+        assert!(ui.anim.preview_zoom_vis > 1.0 && ui.anim.preview_zoom_vis < 2.0);
     }
 }

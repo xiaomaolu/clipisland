@@ -101,12 +101,13 @@ use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_DASH_STYLE_DASH, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS_NONE,
-    D2D1_LAYER_PARAMETERS, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1Layer, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DASH_STYLE_DASH, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
@@ -134,7 +135,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, KillTimer,
     LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, GWL_EXSTYLE, IDC_ARROW, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE,
@@ -244,6 +245,9 @@ struct D2dResources {
     typo: TypographyContext,
     surface: LayeredD2dSurface,
     brushes: Option<PaletteBrushes>,
+    panel_layer: Option<ID2D1Layer>,
+    preview_layer: Option<ID2D1Layer>,
+    img_layer: Option<ID2D1Layer>,
     round_stroke: Option<ID2D1StrokeStyle>,
     dash_stroke: Option<ID2D1StrokeStyle>,
     font_body: IDWriteTextFormat,
@@ -276,7 +280,7 @@ impl D2dResources {
 
 #[derive(Clone, Copy)]
 enum DragCandidate {
-    ClipboardItem { sx: f32, sy: f32, idx: usize },
+    ClipboardItem { sx: f32, sy: f32, idx: usize, was_previewed: bool },
     ShelfItem { sx: f32, sy: f32, idx: usize },
     ShelfAll { sx: f32, sy: f32 },
 }
@@ -320,7 +324,10 @@ struct AppRuntime {
     click_through_active: bool,
     trigger_overlay_open: bool,
     ole_drag_active: bool,
+    popup_menu_active: bool,
     drag_candidate: Option<DragCandidate>,
+    last_panel_ox: f32,
+    last_panel_screen_rect: RECT,
     cached_blob_bytes: u64,
     cached_thumb_bytes: u64,
 }
@@ -462,7 +469,10 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             click_through_active: false,
             trigger_overlay_open: false,
             ole_drag_active: false,
+            popup_menu_active: false,
             drag_candidate: None,
+            last_panel_ox: IslandUiModel::SHADOW_PAD_X as f32,
+            last_panel_screen_rect: RECT::default(),
             cached_blob_bytes: 0,
             cached_thumb_bytes: 0,
         };
@@ -640,12 +650,19 @@ fn init_d2d() -> windows::core::Result<D2dResources> {
         let font_mono = typo.create_mono_format(12.5)?;
         let _ = font_mono.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
 
+        let panel_layer = surface.rt.CreateLayer(None).ok();
+        let preview_layer = surface.rt.CreateLayer(None).ok();
+        let img_layer = surface.rt.CreateLayer(None).ok();
+
         Ok(D2dResources {
             d2d_factory,
             dwrite_factory,
             typo,
             surface,
             brushes: None,
+            panel_layer,
+            preview_layer,
+            img_layer,
             round_stroke,
             dash_stroke,
             font_body,
@@ -796,14 +813,14 @@ fn ensure_anim_timer(rt: &mut AppRuntime) {
     let instant = rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
 
     if instant {
-        rt.ui.anim.step_with_scroll(1.0, sel_y, scroll_target, true);
+        rt.ui.step_animations(1.0, paused, fs, true);
         stop_anim_timer(rt);
         render_and_present(rt);
         finish_hidden_collapse_if_ready(rt);
         return;
     }
 
-    if rt.ui.anim.is_animating_with_scroll(sel_y, scroll_target) {
+    if rt.ui.anim.is_animating_with_scroll(sel_y, scroll_target) || rt.ui.needs_visual_settle() {
         if !rt.anim_timer_running {
             rt.last_anim_instant = Instant::now();
             rt.vsync.set_active(true);
@@ -826,6 +843,9 @@ fn refresh_list(rt: &mut AppRuntime) {
     if let Ok(page) = rt.engine.list(&rt.ui.to_list_query()) {
         rt.ui.replace_results(page.items, page.total);
         refresh_preview_data(rt);
+        if rt.ui.needs_visual_settle() {
+            ensure_anim_timer(rt);
+        }
     }
 }
 
@@ -848,6 +868,9 @@ fn refresh_notifications_view(rt: &mut AppRuntime) {
     }
     rt.ui.unread_notifications = rt.notif_feed.unread_count();
     rt.ui.clamp_notif_selection();
+    if rt.ui.needs_visual_settle() {
+        ensure_anim_timer(rt);
+    }
 }
 
 fn toggle_notif_group_at(rt: &mut AppRuntime, idx: usize, notif: &SystemNotification) {
@@ -969,6 +992,9 @@ fn refresh_shelf_view(rt: &mut AppRuntime) {
     rt.shelf.refresh_existence();
     rt.ui.shelf_items = rt.shelf.filtered(&rt.ui.search_query);
     rt.ui.clamp_shelf_selection();
+    if rt.ui.needs_visual_settle() {
+        ensure_anim_timer(rt);
+    }
 }
 
 fn copy_shelf_paths_to_clipboard(rt: &mut AppRuntime, paths: &[PathBuf]) {
@@ -992,6 +1018,8 @@ fn copy_shelf_paths_to_clipboard(rt: &mut AppRuntime, paths: &[PathBuf]) {
 fn restart_results(rt: &mut AppRuntime) {
     rt.trigger.set_interaction_locks(rt.ui.preview_pinned, !rt.ui.search_query.is_empty());
     rt.ui.anim.scroll_visual_initialized = false;
+    rt.ui.anim.sel_x_initialized = false;
+    rt.ui.anim.clear_refill();
     match rt.ui.active_view {
         IslandView::Notifications => {
             rt.ui.notif_selected_index = 0;
@@ -1294,11 +1322,37 @@ fn trigger_pill_toast(rt: &mut AppRuntime, message: &str) {
 }
 
 fn delete_item_with_undo(rt: &mut AppRuntime, id: &str) {
+    let deleted_pos = rt.ui.items.iter().position(|it| it.id == id);
+    let prev_scroll = rt.ui.scroll_offset;
+    let deleting_previewed =
+        rt.ui.preview_open && rt.ui.preview_item().is_some_and(|item| item.id == id);
     if rt.engine.delete_with_undo(id).is_ok() {
+        rt.ui.batch_selected.retain(|existing| existing != id);
+        rt.ui.revealed_sensitive.remove(id);
+        if deleting_previewed {
+            rt.ui.preview_open = false;
+            rt.ui.preview_pinned = false;
+            rt.ui.preview_override_idx = None;
+            rt.ui.preview_img_dims = None;
+            rt.ui.anim.preview_target = 0.0;
+            rt.trigger
+                .set_interaction_locks(false, !rt.ui.search_query.is_empty());
+        }
         rt.ui.undo_banner_active = true;
         rt.ui.toast_message = Some("已删除 1 条记录".into());
         refresh_list(rt);
+        if let Some(pos) = deleted_pos {
+            if rt.ui.scroll_offset == prev_scroll && pos < rt.ui.items.len() {
+                rt.ui.anim.trigger_refill(pos);
+            }
+        }
+        if rt.ui.needs_visual_settle() {
+            ensure_anim_timer(rt);
+        }
         render_and_present(rt);
+        if crate::platform_win::settings_window::is_storage_tab_open() {
+            sync_settings_clear_snapshot(rt, None);
+        }
     }
 }
 
@@ -1307,13 +1361,23 @@ fn trigger_undo_delete(rt: &mut AppRuntime) {
         rt.ui.undo_banner_active = false;
         rt.ui.toast_message = Some("已撤销删除".into());
         refresh_list(rt);
+        if rt.ui.needs_visual_settle() {
+            ensure_anim_timer(rt);
+        }
         render_and_present(rt);
+        if crate::platform_win::settings_window::is_storage_tab_open() {
+            sync_settings_clear_snapshot(rt, None);
+        }
     }
 }
 
 fn set_preview_open(rt: &mut AppRuntime, open: bool) {
+    let was_open = rt.ui.preview_open;
     rt.ui.preview_override_idx = None;
     rt.ui.preview_open = open;
+    if open && !was_open && rt.ui.anim.preview_t <= 0.01 {
+        rt.ui.anim.reset_preview_motion();
+    }
     if !open {
         rt.ui.preview_pinned = false;
         rt.ui.preview_img_dims = None;
@@ -1550,9 +1614,20 @@ fn execute_clipboard_clear(rt: &mut AppRuntime, filter: ClearFilter) -> Option<S
     rt.preview_bitmaps.clear();
     rt.preview_decoder.clear_in_flight();
     rt.ui.batch_selected.clear();
+    rt.ui.revealed_sensitive.clear();
     rt.ui.undo_banner_active = false;
     rt.ui.preview_open = false;
+    rt.ui.preview_pinned = false;
+    rt.ui.preview_override_idx = None;
     rt.ui.preview_img_dims = None;
+    rt.ui.anim.preview_target = 0.0;
+    rt.ui.anim.preview_t = 0.0;
+    rt.ui.scroll_offset = 0;
+    rt.ui.anim.scroll_visual = 0.0;
+    rt.ui.anim.scroll_visual_initialized = false;
+    rt.ui.hover = HoverTarget::None;
+    rt.trigger
+        .set_interaction_locks(false, !rt.ui.search_query.is_empty());
     refresh_list(rt);
     render_and_present(rt);
 
@@ -1574,10 +1649,25 @@ fn execute_clipboard_clear(rt: &mut AppRuntime, filter: ClearFilter) -> Option<S
 
 /// Executes a deferred Win32 modal popup menu AFTER releasing the `APP` `RefCell` borrow.
 fn run_pending_popup_menu(menu: PendingPopupMenu) {
+    APP.with(|slot| {
+        if let Some(ref mut rt) = *slot.borrow_mut() {
+            rt.popup_menu_active = true;
+            set_trigger_timer_active(rt, false);
+        }
+    });
     match menu {
         PendingPopupMenu::ClipboardClear => run_clipboard_clear_menu_deferred(),
         PendingPopupMenu::ShelfContext(idx) => run_shelf_context_menu_deferred(idx),
     }
+    APP.with(|slot| {
+        if let Some(ref mut rt) = *slot.borrow_mut() {
+            rt.popup_menu_active = false;
+            if rt.ui.hover != HoverTarget::None {
+                rt.ui.hover = HoverTarget::None;
+                render_and_present(rt);
+            }
+        }
+    });
 }
 
 /// Shows a native Win32 popup menu for high-frequency clipboard quick-clearing.
@@ -2525,6 +2615,9 @@ unsafe extern "system" fn wnd_proc(
                             if let Some(item) = rt.ui.preview_item().cloned() {
                                 sync_preview_image_dims(rt, &item);
                             }
+                            if rt.ui.needs_visual_settle() {
+                                ensure_anim_timer(rt);
+                            }
                             render_and_present(rt);
                         }
                     }
@@ -2583,21 +2676,18 @@ unsafe extern "system" fn wnd_proc(
                         found
                     };
                     let collapsed = rt.ui.visibility == IslandVisibility::Pill;
-                    // Fast path: while collapsed and cursor is well below the top pill/banner band,
-                    // skip GetWindowRect & GetDpiForWindow syscalls completely.
+                    // Fast path: check cached visual panel bounds directly (zero GetWindowRect /
+                    // GetDpiForWindow syscalls, and accurate even while the fixed-envelope HWND
+                    // canvas holds expanded bounds during collapse morphing).
                     let inside = if collapsed && (!rt.engine.config().trigger.show_icon || rel_y > 120) {
                         false
                     } else {
-                        let mut wr = RECT::default();
-                        let scale = dpi_scale(hwnd);
-                        let pad_x = (IslandUiModel::SHADOW_PAD_X as f32 * scale) as i32;
-                        let pad_top = (IslandUiModel::SHADOW_PAD_TOP as f32 * scale) as i32;
-                        let pad_bot = (IslandUiModel::SHADOW_PAD_BOTTOM as f32 * scale) as i32;
-                        GetWindowRect(hwnd, &mut wr).is_ok()
-                            && x >= wr.left + pad_x
-                            && x <= wr.right - pad_x
-                            && y >= if collapsed { wr.top + pad_top } else { wr.top }
-                            && y <= wr.bottom - pad_bot
+                        let sr = rt.last_panel_screen_rect;
+                        sr.right > sr.left
+                            && x >= sr.left
+                            && x <= sr.right
+                            && y >= if collapsed { sr.top } else { rt.active_monitor.top }
+                            && y <= sr.bottom
                     };
 
                     if rt.ui.visibility == IslandVisibility::Expanded {
@@ -2610,11 +2700,12 @@ unsafe extern "system" fn wnd_proc(
                                 && rt.ui.search_query.is_empty()
                                 && !rt.trigger.is_explicit_open()
                                 && !rt.ole_drag_active
+                                && !rt.popup_menu_active
                                 && !rt.ui.drop_hover_active
                             {
                                 set_trigger_timer_active(rt, true);
                             }
-                            if rt.ui.hover != HoverTarget::None {
+                            if !rt.popup_menu_active && rt.ui.hover != HoverTarget::None {
                                 rt.ui.hover = HoverTarget::None;
                                 render_and_present(rt);
                             }
@@ -2624,7 +2715,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
 
-                    if rt.trigger_overlay_open {
+                    if rt.trigger_overlay_open || rt.popup_menu_active {
                         return;
                     }
                     // NotchNook/Dropover-style drag-to-top wake-up: if the user drags with LMB
@@ -3094,12 +3185,9 @@ unsafe extern "system" fn wnd_proc(
                     }
                     let paused = rt.engine.is_paused();
                     let fs = rt.engine.runtime_state().fullscreen_detected;
-                    let sel_y = rt.ui.selected_row_target_y(paused, fs);
-                    let scroll_target = Some(rt.ui.active_scroll_offset() as f32);
                     let instant =
                         rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
-                    let mut still_going =
-                        rt.ui.anim.step_with_scroll(dt, sel_y, scroll_target, instant);
+                    let mut still_going = rt.ui.step_animations(dt, paused, fs, instant);
                     if rt.ui.visibility == IslandVisibility::Pill && rt.ui.anim.cue_target > 0.5 {
                         let now_ms = rt.boot_instant.elapsed().as_millis() as u64;
                         let next_p = rt.trigger.dwell_progress(now_ms);
@@ -3199,7 +3287,9 @@ unsafe extern "system" fn wnd_proc(
                                 rt.active_monitor = monitor_for_point(pt).0;
                                 expand_island(rt, false);
                             }
-                            TriggerAction::CollapseToPill => collapse_to_pill(rt),
+                            TriggerAction::CollapseToPill if !rt.popup_menu_active => {
+                                collapse_to_pill(rt);
+                            }
                             _ => {
                                 if rt.ui.visibility == IslandVisibility::Pill
                                     && should_show_collapsed_surface(rt)
@@ -3240,6 +3330,7 @@ unsafe extern "system" fn wnd_proc(
                                 && !rt.ui.preview_pinned
                                 && !rt.trigger_overlay_open
                                 && !rt.ole_drag_active
+                                && !rt.popup_menu_active
                                 && !rt.ui.drop_hover_active
                                 && rt.last_explicit_expand.elapsed().as_millis() >= 250
                             {
@@ -3393,7 +3484,7 @@ unsafe extern "system" fn wnd_proc(
             let mut pending_popup: Option<PendingPopupMenu> = None;
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
-                    let px = x - rt.ui.panel_inset();
+                    let px = to_island_local_x(rt, x);
                     // Allow drag-out from item body or Shelf items / "全部拖出" button
                     if rt.ui.visibility == IslandVisibility::Expanded
                         && !rt.ui.batch_mode
@@ -3401,11 +3492,17 @@ unsafe extern "system" fn wnd_proc(
                     {
                         match hit_test_hover(rt, px, y) {
                             HoverTarget::Row(idx) if idx < rt.ui.items.len() => {
+                                let was_previewed = rt.ui.preview_open
+                                    && rt
+                                        .ui
+                                        .preview_item()
+                                        .is_some_and(|it| it.id == rt.ui.items[idx].id);
                                 rt.ui.selected_index = idx;
                                 rt.drag_candidate = Some(DragCandidate::ClipboardItem {
                                     sx: px,
                                     sy: y,
                                     idx,
+                                    was_previewed,
                                 });
                                 ensure_anim_timer(rt);
                                 render_and_present(rt);
@@ -3444,11 +3541,18 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(cand) = rt.drag_candidate.take() {
                         let shift = is_key_down(VK_SHIFT.0);
                         match cand {
-                            DragCandidate::ClipboardItem { idx, .. } => {
+                            DragCandidate::ClipboardItem { idx, was_previewed, .. } => {
                                 if let Some(item) = rt.ui.items.get(idx) {
                                     let is_img = item.item_type == ItemType::Image;
                                     if is_img && !shift {
-                                        open_or_toggle_image_preview(rt, idx);
+                                        if was_previewed {
+                                            set_preview_open(rt, false);
+                                        } else {
+                                            rt.ui.selected_index = idx;
+                                            rt.ui.preview_zoom = 1.0;
+                                            rt.ui.preview_rotation = 0;
+                                            set_preview_open(rt, true);
+                                        }
                                     } else {
                                         rt.ui.selected_index = idx;
                                         copy_selected_item(rt, shift);
@@ -3488,7 +3592,7 @@ unsafe extern "system" fn wnd_proc(
                     return;
                 };
                 if let Some(ref mut rt) = *borrow {
-                    let px = x - rt.ui.panel_inset();
+                    let px = to_island_local_x(rt, x);
                     if (wparam.0 & MK_LBUTTON.0 as usize) != 0 {
                         if let Some(cand) = rt.drag_candidate {
                             let (sx, sy) = match cand {
@@ -3605,11 +3709,12 @@ unsafe extern "system" fn wnd_proc(
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     if rt.ui.visibility == IslandVisibility::Expanded && rt.ui.is_shelf_view() {
-                        let px = x - rt.ui.panel_inset();
+                        let px = to_island_local_x(rt, x);
                         if let HoverTarget::ShelfRow(idx) | HoverTarget::ShelfRemove(idx) =
                             hit_test_hover(rt, px, y)
                         {
                             rt.ui.shelf_selected_index = idx;
+                            ensure_anim_timer(rt);
                             render_and_present(rt);
                             pending_popup = Some(PendingPopupMenu::ShelfContext(idx));
                         }
@@ -3636,6 +3741,7 @@ unsafe extern "system" fn wnd_proc(
                         if zooming_preview {
                             let step = (delta as f32 / 120.0) * 0.15;
                             rt.ui.preview_zoom = (rt.ui.preview_zoom + step).clamp(0.5, 3.0);
+                            ensure_anim_timer(rt);
                             render_and_present(rt);
                         } else {
                             // High-resolution Precision Touchpad wheel accumulation (120 = 1 notch).
@@ -3820,6 +3926,8 @@ unsafe extern "system" fn wnd_proc(
                             } else {
                                 rt.ui.active_view = IslandView::Clipboard;
                                 rt.ui.anim.sel_y_initialized = false;
+                                rt.ui.anim.sel_x_initialized = false;
+                                rt.ui.anim.clear_refill();
                                 rt.ui.anim.scroll_visual_initialized = false;
                                 refresh_list(rt);
                                 render_and_present(rt);
@@ -3843,8 +3951,16 @@ unsafe extern "system" fn wnd_proc(
                             }
                         } else if vk == VK_DELETE.0 && rt.ui.search_query.is_empty() {
                             if let Some(item) = rt.ui.selected_shelf_item().cloned() {
+                                let pos = rt.ui.shelf_selected_index;
+                                let prev_scroll = rt.ui.shelf_scroll_offset;
                                 rt.shelf.remove_by_path(&item.path);
                                 refresh_shelf_view(rt);
+                                if rt.ui.shelf_scroll_offset == prev_scroll
+                                    && pos < rt.ui.shelf_items.len()
+                                {
+                                    rt.ui.anim.trigger_refill(pos);
+                                    ensure_anim_timer(rt);
+                                }
                                 render_and_present(rt);
                             }
                         }
@@ -3872,6 +3988,8 @@ unsafe extern "system" fn wnd_proc(
                             } else {
                                 rt.ui.active_view = IslandView::Clipboard;
                                 rt.ui.anim.sel_y_initialized = false;
+                                rt.ui.anim.sel_x_initialized = false;
+                                rt.ui.anim.clear_refill();
                                 rt.ui.anim.scroll_visual_initialized = false;
                                 refresh_list(rt);
                                 render_and_present(rt);
@@ -3895,11 +4013,19 @@ unsafe extern "system" fn wnd_proc(
                             }
                         } else if vk == VK_DELETE.0 && rt.ui.search_query.is_empty() {
                             if let Some(notif) = rt.ui.selected_notification().cloned() {
+                                let pos = rt.ui.notif_selected_index;
+                                let prev_scroll = rt.ui.notif_scroll_offset;
                                 if notif.is_group_header() {
                                     rt.ui.expanded_notif_groups.remove(&notif.dedup_key());
                                 }
                                 rt.notif_feed.dismiss_ids(&notif.effective_ids());
                                 refresh_notifications_view(rt);
+                                if rt.ui.notif_scroll_offset == prev_scroll
+                                    && pos < rt.ui.notifications.len()
+                                {
+                                    rt.ui.anim.trigger_refill(pos);
+                                    ensure_anim_timer(rt);
+                                }
                                 render_and_present(rt);
                             }
                         }
@@ -3954,6 +4080,7 @@ unsafe extern "system" fn wnd_proc(
                             .unwrap_or(false)
                     {
                         rt.ui.preview_rotation = (rt.ui.preview_rotation + 90) % 360;
+                        ensure_anim_timer(rt);
                         render_and_present(rt);
                     }
                 }
@@ -4033,6 +4160,14 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Converts `to_panel_coords` logical X (`client_x / scale - SHADOW_PAD_X`) into true
+/// island-local X (`client_x / scale - last_panel_ox`), remaining pixel-accurate even while the
+/// fixed-envelope HWND canvas holds expanded dimensions during expand/collapse/pill transitions.
+#[inline]
+fn to_island_local_x(rt: &AppRuntime, lx: f32) -> f32 {
+    lx + IslandUiModel::SHADOW_PAD_X as f32 - rt.last_panel_ox
 }
 
 fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
@@ -4349,7 +4484,7 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     }
 
     // 5. Preview popover hit-testing (Adaptive Image Lightbox vs minimal text/file/link preview)
-    let (px, py, pw, ph) = rt.ui.preview_rect_logical();
+    let (px, py, pw, ph) = rt.ui.visual_preview_rect_logical();
     if rt.ui.preview_open && x >= px && x <= px + pw && y >= py && y <= py + ph {
         let ly = y - py;
         let lx = x - px;
@@ -4436,9 +4571,32 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                 rt.ui.clear_batch();
             } else if x >= ew - 106.0 && !rt.ui.batch_selected.is_empty() {
                 let ids = rt.ui.batch_selected.clone();
+                let deleting_previewed = rt.ui.preview_open
+                    && rt
+                        .ui
+                        .preview_item()
+                        .is_some_and(|item| ids.iter().any(|id| id == &item.id));
                 let _ = rt.engine.delete(&ids);
+                for id in &ids {
+                    rt.ui.revealed_sensitive.remove(id);
+                }
+                if deleting_previewed {
+                    rt.ui.preview_open = false;
+                    rt.ui.preview_pinned = false;
+                    rt.ui.preview_override_idx = None;
+                    rt.ui.preview_img_dims = None;
+                    rt.ui.anim.preview_target = 0.0;
+                    rt.trigger
+                        .set_interaction_locks(false, !rt.ui.search_query.is_empty());
+                }
                 rt.ui.clear_batch();
                 refresh_list(rt);
+                if rt.ui.needs_visual_settle() {
+                    ensure_anim_timer(rt);
+                }
+                if crate::platform_win::settings_window::is_storage_tab_open() {
+                    sync_settings_clear_snapshot(rt, None);
+                }
             } else if x >= ew - 160.0 && !rt.ui.batch_selected.is_empty() {
                 let _ = rt.engine.export_selected_json(&rt.ui.batch_selected);
                 trigger_pill_toast(rt, "已导出");
@@ -4477,6 +4635,8 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             rt.ui.active_view = target;
             rt.ui.search_clear();
             rt.ui.anim.sel_y_initialized = false;
+            rt.ui.anim.sel_x_initialized = false;
+            rt.ui.anim.clear_refill();
             restart_results(rt);
             render_and_present(rt);
         };
@@ -4537,11 +4697,13 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             HoverTarget::NotifClearAll => {
                 rt.notif_feed.clear_all();
                 rt.ui.expanded_notif_groups.clear();
+                rt.ui.anim.clear_refill();
                 refresh_notifications_view(rt);
                 render_and_present(rt);
             }
             HoverTarget::ShelfClearAll => {
                 rt.shelf.clear();
+                rt.ui.anim.clear_refill();
                 refresh_shelf_view(rt);
                 render_and_present(rt);
             }
@@ -4564,8 +4726,13 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         match hit_test_hover(rt, x, y) {
             HoverTarget::ShelfRemove(idx) => {
                 if let Some(item) = rt.ui.shelf_items.get(idx).cloned() {
+                    let prev_scroll = rt.ui.shelf_scroll_offset;
                     rt.shelf.remove_by_path(&item.path);
                     refresh_shelf_view(rt);
+                    if rt.ui.shelf_scroll_offset == prev_scroll && idx < rt.ui.shelf_items.len() {
+                        rt.ui.anim.trigger_refill(idx);
+                        ensure_anim_timer(rt);
+                    }
                     render_and_present(rt);
                 }
             }
@@ -4597,15 +4764,21 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                 {
                     let idx = rt.ui.notif_scroll_offset + col;
                     if let Some(notif) = rt.ui.notifications.get(idx).cloned() {
-                        rt.ui.notif_selected_index = idx;
                         let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                         if y >= cy_bot - 34.0 && y <= cy_bot - 6.0 {
                             if in_card_x >= cw - 30.0 && in_card_x <= cw - 6.0 {
+                                let prev_scroll = rt.ui.notif_scroll_offset;
                                 if notif.is_group_header() {
                                     rt.ui.expanded_notif_groups.remove(&notif.dedup_key());
                                 }
                                 rt.notif_feed.dismiss_ids(&notif.effective_ids());
                                 refresh_notifications_view(rt);
+                                if rt.ui.notif_scroll_offset == prev_scroll
+                                    && idx < rt.ui.notifications.len()
+                                {
+                                    rt.ui.anim.trigger_refill(idx);
+                                    ensure_anim_timer(rt);
+                                }
                                 render_and_present(rt);
                                 return None;
                             }
@@ -4614,6 +4787,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                                 return None;
                             }
                         }
+                        rt.ui.notif_selected_index = idx;
                         if notif.is_group_header() {
                             toggle_notif_group_at(rt, idx, &notif);
                         } else {
@@ -4626,19 +4800,25 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             let row = ((y - list_top) / IslandUiModel::ROW_HEIGHT).floor() as usize;
             let idx = rt.ui.notif_scroll_offset + row;
             if let Some(notif) = rt.ui.notifications.get(idx).cloned() {
-                rt.ui.notif_selected_index = idx;
                 if x >= ew - 40.0 && x <= ew - 14.0 {
+                    let prev_scroll = rt.ui.notif_scroll_offset;
                     if notif.is_group_header() {
                         rt.ui.expanded_notif_groups.remove(&notif.dedup_key());
                     }
                     rt.notif_feed.dismiss_ids(&notif.effective_ids());
                     refresh_notifications_view(rt);
+                    if rt.ui.notif_scroll_offset == prev_scroll && idx < rt.ui.notifications.len() {
+                        rt.ui.anim.trigger_refill(idx);
+                        ensure_anim_timer(rt);
+                    }
                     render_and_present(rt);
                 } else if notif.otp_code.is_some() && x >= ew - 124.0 && x <= ew - 46.0 {
                     copy_notification_item(rt, &notif, true);
                 } else if notif.is_group_header() {
+                    rt.ui.notif_selected_index = idx;
                     toggle_notif_group_at(rt, idx, &notif);
                 } else {
+                    rt.ui.notif_selected_index = idx;
                     copy_notification_item(rt, &notif, true);
                 }
             }
@@ -4659,12 +4839,11 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             {
                 let idx = rt.ui.scroll_offset + col;
                 if let Some(item) = rt.ui.items.get(idx).cloned() {
-                    rt.ui.selected_index = idx;
-                    ensure_anim_timer(rt);
-
                     if rt.ui.batch_mode || is_key_down(VK_CONTROL.0) {
+                        rt.ui.selected_index = idx;
                         rt.ui.batch_mode = true;
                         rt.ui.toggle_batch_item(&item.id);
+                        ensure_anim_timer(rt);
                         render_and_present(rt);
                         return None;
                     }
@@ -4693,6 +4872,8 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                     if item.item_type == ItemType::Image && !is_key_down(VK_SHIFT.0) {
                         open_or_toggle_image_preview(rt, idx);
                     } else {
+                        rt.ui.selected_index = idx;
+                        ensure_anim_timer(rt);
                         copy_selected_item(rt, is_key_down(VK_SHIFT.0));
                     }
                 }
@@ -4703,12 +4884,11 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         let row = ((y - list_top) / IslandUiModel::ROW_HEIGHT).floor() as usize;
         let idx = rt.ui.scroll_offset + row;
         if let Some(item) = rt.ui.items.get(idx).cloned() {
-            rt.ui.selected_index = idx;
-            ensure_anim_timer(rt);
-
             if rt.ui.batch_mode || is_key_down(VK_CONTROL.0) {
+                rt.ui.selected_index = idx;
                 rt.ui.batch_mode = true;
                 rt.ui.toggle_batch_item(&item.id);
+                ensure_anim_timer(rt);
                 render_and_present(rt);
                 return None;
             }
@@ -4728,6 +4908,8 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             } else if item.item_type == ItemType::Image && !is_key_down(VK_SHIFT.0) {
                 open_or_toggle_image_preview(rt, idx);
             } else {
+                rt.ui.selected_index = idx;
+                ensure_anim_timer(rt);
                 copy_selected_item(rt, is_key_down(VK_SHIFT.0));
             }
         }
@@ -4735,7 +4917,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
     }
 
     // 5. Preview Popover (Adaptive Image Lightbox vs minimal non-image preview)
-    let (px, py, pw, ph) = rt.ui.preview_rect_logical();
+    let (px, py, pw, ph) = rt.ui.visual_preview_rect_logical();
     if rt.ui.preview_open && x >= px && x <= px + pw && y >= py && y <= py + ph {
         let target = hit_test_hover(rt, x, y);
         if target == HoverTarget::PreviewClose {
@@ -4779,6 +4961,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                 {
                     // Single click on zoomed image resets smoothly back to 100% fit
                     rt.ui.preview_zoom = 1.0;
+                    ensure_anim_timer(rt);
                     render_and_present(rt);
                 }
                 _ => {}
@@ -4855,13 +5038,14 @@ fn render_and_present(app: &mut AppRuntime) {
     let ph_px = (lh as f32 * scale).round() as i32;
 
     let (iw, ih) = app.ui.current_island_size();
+    let (env_w, _) = app.ui.envelope_island_size();
     let mr = app.active_monitor;
     let mon_w = mr.right - mr.left;
-    let panel_x_px = ((iw + IslandUiModel::SHADOW_PAD_X as f32 * 2.0) * scale).round() as i32;
+    let panel_x_px = ((env_w + IslandUiModel::SHADOW_PAD_X as f32 * 2.0) * scale).round() as i32;
     let anchor = app.engine.config().trigger.anchor(mon_w);
     let pad = (IslandUiModel::SHADOW_PAD_X as f32 * scale).round() as i32;
     let panel_left = (anchor - panel_x_px / 2).clamp(-pad, (mon_w - panel_x_px + pad).max(-pad));
-    let (prev_panel_w, _) = app.ui.preview_panel_size();
+    let (prev_panel_w, _) = app.ui.visual_preview_panel_size();
     let extra = ((prev_panel_w + IslandUiModel::PREVIEW_GAP as f32) * scale).round() as i32;
     app.ui.preview_left = anchor > mon_w / 2 && panel_left + panel_x_px + extra > mon_w + pad;
     let inset = app.ui.panel_inset();
@@ -4877,16 +5061,16 @@ fn render_and_present(app: &mut AppRuntime) {
     } else {
         1.0
     };
-    // Lock the morphing island's horizontal center to `anchor` with sub-pixel precision so
-    // integer window width rounding never causes 1-2px horizontal shimmer during expand/collapse.
-    let ox = if inset > 0.5 || expand_e >= 0.998 {
-        IslandUiModel::SHADOW_PAD_X as f32 + inset
+    // Lock the morphing island's horizontal center to `anchor` with sub-pixel precision inside
+    // the fixed-envelope HWND so expand/collapse never triggers DWM surface resize or 1px shimmer.
+    let panel_anchor_x = if inset > 0.5 {
+        IslandUiModel::SHADOW_PAD_X as f32 + inset + env_w * 0.5
     } else {
-        let ideal_ox = ((mr.left + anchor - dst_x) as f32 / scale) - iw * 0.5;
-        let max_ox = (lw as f32 - iw - IslandUiModel::SHADOW_PAD_X as f32 + 2.0)
-            .max(IslandUiModel::SHADOW_PAD_X as f32 - 2.0);
-        ideal_ox.clamp(IslandUiModel::SHADOW_PAD_X as f32 - 2.0, max_ox)
+        (mr.left + anchor - dst_x) as f32 / scale
     };
+    let max_ox = (lw as f32 - iw - IslandUiModel::SHADOW_PAD_X as f32 + 2.0)
+        .max(IslandUiModel::SHADOW_PAD_X as f32 - 2.0);
+    let ox = (panel_anchor_x - iw * 0.5).clamp(IslandUiModel::SHADOW_PAD_X as f32 - 2.0, max_ox);
     // In hidden-icon mode, smoothly emerge vertically from the top edge bar instead of popping below it.
     let oy = if hidden_icon_mode && hidden_fade < 0.999 {
         lerp(4.0, IslandUiModel::SHADOW_PAD_TOP as f32, hidden_fade)
@@ -4895,9 +5079,33 @@ fn render_and_present(app: &mut AppRuntime) {
     };
     let corner_r = app.ui.island_radius();
     let horiz = app.ui.is_horizontal();
-    let (prev_rel_x, prev_rel_y, prev_w, prev_h) = app.ui.preview_rect_logical();
-    let prev_draw_x = ox + prev_rel_x + if horiz { 0.0 } else { lerp(if app.ui.preview_left { 14.0 } else { -14.0 }, 0.0, prev_e) };
+    let (prev_rel_x, prev_rel_y, prev_w, prev_h) = app.ui.visual_preview_rect_logical();
+    let prev_draw_x = ox
+        + prev_rel_x
+        + if horiz {
+            0.0
+        } else {
+            lerp(if app.ui.preview_left { 14.0 } else { -14.0 }, 0.0, prev_e)
+        };
     let prev_draw_y = oy + prev_rel_y + if horiz { lerp(-12.0, 0.0, prev_e) } else { 0.0 };
+
+    app.last_panel_ox = ox;
+    let mut sr_left = dst_x + (ox * scale).floor() as i32;
+    let mut sr_top = dst_y + (oy * scale).floor() as i32;
+    let mut sr_right = dst_x + ((ox + iw) * scale).ceil() as i32;
+    let mut sr_bottom = dst_y + ((oy + ih) * scale).ceil() as i32;
+    if prev_e > 0.01 && expand_e > 0.5 && app.ui.preview_item().is_some() {
+        sr_left = sr_left.min(dst_x + (prev_draw_x * scale).floor() as i32);
+        sr_top = sr_top.min(dst_y + (prev_draw_y * scale).floor() as i32);
+        sr_right = sr_right.max(dst_x + ((prev_draw_x + prev_w) * scale).ceil() as i32);
+        sr_bottom = sr_bottom.max(dst_y + ((prev_draw_y + prev_h) * scale).ceil() as i32);
+    }
+    app.last_panel_screen_rect = RECT {
+        left: sr_left,
+        top: sr_top,
+        right: sr_right,
+        bottom: sr_bottom,
+    };
 
     let Some(ref mut d2d) = app.d2d else {
         return;
@@ -4906,11 +5114,15 @@ fn render_and_present(app: &mut AppRuntime) {
         return;
     }
 
-    // Prepare transparent DIB + cached interior-skipping Gaussian SDF shadows (0 erfc on static repaints).
+    // 9-slice D2D shadow specs using canonical radius/sigma tiers (100% cache hit during morphs,
+    // zero per-frame CPU Gaussian rasterization or full-canvas DIB memset).
     let translucent_bg = app.ui.bg_opacity_percent < 100;
     let shadow_specs = if !app.ui.low_power {
-        let shadow_dy = lerp(3.5, 9.0, expand_e);
-        let shadow_sigma = lerp(5.5, 12.0, expand_e);
+        let (canon_r, canon_dy, canon_sigma) = if expand_e > 0.002 {
+            (UiRadius::PANEL, 9.0, 12.0)
+        } else {
+            (16.0, 3.5, 5.5)
+        };
         let base_alpha = if app.ui.dark_mode {
             lerp(0.32, 0.38, expand_e)
         } else {
@@ -4923,9 +5135,9 @@ fn render_and_present(app: &mut AppRuntime) {
                 y: oy,
                 w: iw,
                 h: ih,
-                radius: corner_r,
-                offset_y: shadow_dy,
-                sigma: shadow_sigma,
+                radius: canon_r,
+                offset_y: canon_dy,
+                sigma: canon_sigma,
                 max_alpha: shadow_alpha * 0.78,
                 contact: false,
                 cutout_interior: translucent_bg,
@@ -4933,7 +5145,7 @@ fn render_and_present(app: &mut AppRuntime) {
         } else {
             None
         };
-        let preview = if prev_e > 0.01 && expand_e > 0.5 {
+        let preview = if prev_e > 0.01 && expand_e > 0.5 && app.ui.preview_item().is_some() {
             Some(ShadowSpec {
                 x: prev_draw_x,
                 y: prev_draw_y,
@@ -4953,18 +5165,30 @@ fn render_and_present(app: &mut AppRuntime) {
     } else {
         [None, None]
     };
-    d2d.surface.prepare_frame_shadows(shadow_specs);
+
+    let rt: ID2D1RenderTarget = d2d.surface.rt.clone().into();
+    d2d.typo.apply_render_target_tuning(&rt, app.ui.dark_mode);
+    let d2d_factory = d2d.d2d_factory.clone();
+    let dwrite_factory = d2d.dwrite_factory.clone();
+    let panel_layer = d2d.panel_layer.clone();
+    let preview_layer = d2d.preview_layer.clone();
+    let img_layer = d2d.img_layer.clone();
+
+    unsafe {
+        rt.BeginDraw();
+        rt.Clear(Some(&D2D1_COLOR_F::default()));
+        d2d.surface.draw_d2d_shadows(&d2d_factory, shadow_specs);
+    }
 
     let pal = app.ui.palette();
     let Some(brushes) = (unsafe {
         d2d.cached_brushes(app.ui.dark_mode, app.ui.bg_opacity_percent, pal)
     }) else {
+        unsafe {
+            let _ = rt.EndDraw(None, None);
+        }
         return;
     };
-    let rt: ID2D1RenderTarget = d2d.surface.rt.clone().into();
-    d2d.typo.apply_render_target_tuning(&rt, app.ui.dark_mode);
-    let d2d_factory = d2d.d2d_factory.clone();
-    let dwrite_factory = d2d.dwrite_factory.clone();
     let stroke = d2d.round_stroke.as_ref();
     let paused = app.engine.is_paused();
     let fs = app.engine.runtime_state().fullscreen_detected;
@@ -4994,9 +5218,6 @@ fn render_and_present(app: &mut AppRuntime) {
     } = brushes;
 
     unsafe {
-        // NOTE: Do NOT call rt.Clear() here so Direct2D composites cleanly onto our Gaussian shadow!
-        rt.BeginDraw();
-
         // Hidden-mode sleek luminous blue top-edge indicator bar (dissolves cleanly before the
         // emerging island panel appears — zero overlap between bar and expanding surface).
         let bar_fade = app.ui.anim.edge_bar_alpha();
@@ -5085,7 +5306,7 @@ fn render_and_present(app: &mut AppRuntime) {
             }
         }
 
-        // Anti-aliased Single Rounded Island Surface sitting on the smooth Gaussian shadow
+        // Anti-aliased Single Rounded Island Surface sitting on the 9-slice D2D Gaussian shadow
         let panel_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: ox,
@@ -5106,21 +5327,32 @@ fn render_and_present(app: &mut AppRuntime) {
             }
         }
 
-        // Clip all interior content cleanly to the exact rounded island geometry during morph
-        let clip_geom = d2d_factory.CreateRoundedRectangleGeometry(&panel_rr).ok();
-        if let Some(ref geom) = clip_geom {
-            let mut layer_params = D2D1_LAYER_PARAMETERS {
-                contentBounds: panel_rr.rect,
-                geometricMask: std::mem::ManuallyDrop::new(Some(geom.clone().into())),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: hidden_fade,
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS_NONE,
-            };
-            rt.PushLayer(&layer_params, None);
-            // PushLayer borrows the mask. Release the extra COM reference in the ABI struct.
-            std::mem::ManuallyDrop::drop(&mut layer_params.geometricMask);
+        // Clip interior content to the morphing rounded island geometry ONLY during active
+        // expand/collapse or hidden-fade transitions (skipped completely when settled expanded!).
+        let content_alpha = app.ui.anim.expanded_content_alpha();
+        let need_panel_layer = expand_e < 0.999 || hidden_fade < 0.999;
+        let mut pushed_panel_layer = false;
+        if need_panel_layer {
+            if let Ok(geom) = d2d_factory.CreateRoundedRectangleGeometry(&panel_rr) {
+                let layer_opacity = if content_alpha > 0.005 {
+                    hidden_fade * content_alpha
+                } else {
+                    hidden_fade
+                };
+                let mut layer_params = D2D1_LAYER_PARAMETERS {
+                    contentBounds: panel_rr.rect,
+                    geometricMask: std::mem::ManuallyDrop::new(Some(geom.into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: layer_opacity,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                rt.PushLayer(&layer_params, panel_layer.as_ref());
+                // PushLayer borrows the mask. Release the extra COM reference in the ABI struct.
+                std::mem::ManuallyDrop::drop(&mut layer_params.geometricMask);
+                pushed_panel_layer = true;
+            }
         }
 
         let collapsed_alpha = app.ui.anim.collapsed_content_alpha();
@@ -5310,59 +5542,31 @@ fn render_and_present(app: &mut AppRuntime) {
             }
         }
 
-        // Keep the toolbar within the moving edges without changing text layout.
-        let content_alpha = app.ui.anim.expanded_content_alpha();
+        // Gentle Raycast/macOS-style content emergence: subtle 0.92 -> 1.0 scale centered on
+        // `ox + iw * 0.5` + `-8px -> 0px` top-anchored glide, while `panel_layer` handles opacity
+        // so all interior brushes stay 100% static cached COM objects.
         if content_alpha > 0.005 {
             let (ew, eh) = app.ui.expanded_size();
-            let morphing_content = expand_e < 1.0;
+            let morphing_content = expand_e < 0.999;
             if morphing_content {
-                let k = iw / ew;
+                let k = lerp(0.92, 1.0, content_alpha);
+                let slide_y = lerp(-8.0, 0.0, content_alpha);
+                let src_cx = ox + ew * 0.5;
+                let dst_cx = ox + iw * 0.5;
                 rt.SetTransform(&Matrix3x2 {
                     M11: k,
                     M22: k,
-                    M31: ox * (1.0 - k),
-                    M32: oy * (1.0 - k),
+                    M31: dst_cx - k * src_cx,
+                    M32: oy * (1.0 - k) + slide_y,
                     ..Default::default()
                 });
             }
 
-            let b_c_ink1 = if content_alpha > 0.99 {
-                b_ink1.clone()
-            } else {
-                make_brush(&rt, scale_alpha(pal.ink_primary, content_alpha))
-                    .unwrap_or_else(|| b_ink1.clone())
-            };
-            let b_c_ink2 = if content_alpha > 0.99 {
-                b_ink2.clone()
-            } else {
-                make_brush(&rt, scale_alpha(pal.ink_secondary, content_alpha))
-                    .unwrap_or_else(|| b_ink2.clone())
-            };
-            let b_c_ink3 = if content_alpha > 0.99 {
-                b_ink3.clone()
-            } else {
-                make_brush(&rt, scale_alpha(pal.ink_muted, content_alpha))
-                    .unwrap_or_else(|| b_ink3.clone())
-            };
-            let b_card_bg = if content_alpha > 0.99 {
-                b_cached_card_bg.clone()
-            } else {
-                make_brush(
-                    &rt,
-                    if app.ui.dark_mode {
-                        [1.0, 1.0, 1.0, 0.042 * content_alpha]
-                    } else {
-                        [0.059, 0.090, 0.165, 0.032 * content_alpha]
-                    },
-                )
-                .unwrap_or_else(|| b_hover.clone())
-            };
-            let b_card_border = if content_alpha > 0.99 {
-                b_cached_card_border.clone()
-            } else {
-                make_brush(&rt, scale_alpha(pal.island_border, content_alpha * 0.8))
-                    .unwrap_or_else(|| b_hair.clone())
-            };
+            let b_c_ink1 = b_ink1.clone();
+            let b_c_ink2 = b_ink2.clone();
+            let b_c_ink3 = b_ink3.clone();
+            let b_card_bg = b_cached_card_bg.clone();
+            let b_card_border = b_cached_card_border.clone();
 
             // Helper closure: renders a crisp rounded search field with magnifying glass, blinking caret,
             // select-all highlight, and clickable clear `×` button.
@@ -5494,9 +5698,9 @@ fn render_and_present(app: &mut AppRuntime) {
             let b_nav_active = make_brush(
                 &rt,
                 if app.ui.dark_mode {
-                    [1.0, 1.0, 1.0, 0.14 * content_alpha]
+                    [1.0, 1.0, 1.0, 0.14]
                 } else {
-                    [1.0, 1.0, 1.0, 0.98 * content_alpha]
+                    [1.0, 1.0, 1.0, 0.98]
                 },
             )
             .unwrap_or_else(|| b_sel.clone());
@@ -6066,10 +6270,11 @@ fn render_and_present(app: &mut AppRuntime) {
             let list_top = oy + app.ui.list_top_y(paused, fs);
             let list_bot = oy + eh - IslandUiModel::FOOTER_HEIGHT;
             let visible = app.ui.visible_rows_with_state(paused, fs);
+            let max_vis_scroll = app.ui.active_max_scroll_offset() as f32;
             let vis_scroll = if app.ui.anim.scroll_visual_initialized {
-                app.ui.anim.scroll_visual.max(0.0)
+                app.ui.anim.scroll_visual.clamp(0.0, max_vis_scroll)
             } else {
-                app.ui.active_scroll_offset() as f32
+                (app.ui.active_scroll_offset() as f32).clamp(0.0, max_vis_scroll)
             };
             let list_clip = D2D_RECT_F {
                 left: ox,
@@ -6121,6 +6326,28 @@ fn render_and_present(app: &mut AppRuntime) {
                     let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                     let stride = cw + IslandUiModel::HORIZ_CARD_GAP;
 
+                    let gliding_sel_rr = app.ui.selected_card_target_x().map(|tx| {
+                        let sx = ox
+                            + if app.ui.anim.sel_x_initialized {
+                                app.ui.anim.sel_x
+                            } else {
+                                tx
+                            };
+                        D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: sx,
+                                top: card_top,
+                                right: sx + cw,
+                                bottom: card_bot,
+                            },
+                            radiusX: UiRadius::CARD,
+                            radiusY: UiRadius::CARD,
+                        }
+                    });
+                    if let Some(ref sel_rr) = gliding_sel_rr {
+                        rt.FillRoundedRectangle(sel_rr, &b_sel);
+                    }
+
                     let vis_start = (vis_scroll.floor() as usize).min(app.ui.shelf_items.len());
                     for (col_idx, item) in app
                         .ui
@@ -6131,7 +6358,10 @@ fn render_and_present(app: &mut AppRuntime) {
                         .enumerate()
                     {
                         let s_idx = vis_start + col_idx;
-                        let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + (s_idx as f32 - vis_scroll) * stride;
+                        let shift = app.ui.refill_slot_shift(s_idx);
+                        let cx = ox
+                            + IslandUiModel::HORIZ_CARD_PAD_X
+                            + (s_idx as f32 - vis_scroll + shift) * stride;
                         let is_sel = s_idx == app.ui.shelf_selected_index;
                         let is_hov = matches!(
                             app.ui.hover,
@@ -6147,14 +6377,12 @@ fn render_and_present(app: &mut AppRuntime) {
                             radiusX: UiRadius::CARD,
                             radiusY: UiRadius::CARD,
                         };
-                        let fill_brush = if is_sel {
-                            &b_sel
-                        } else if is_hov {
-                            &b_hover
-                        } else {
-                            &b_card_bg
-                        };
-                        rt.FillRoundedRectangle(&card_rr, fill_brush);
+                        if !is_sel {
+                            rt.FillRoundedRectangle(
+                                &card_rr,
+                                if is_hov { &b_hover } else { &b_card_bg },
+                            );
+                        }
 
                         // Top row: native Shell icon or 48x48 image thumbnail + size tag
                         if let Some(bmp) = ensure_shelf_icon(&mut app.shelf_icons, &rt, app.hwnd, &item.path) {
@@ -6262,15 +6490,31 @@ fn render_and_present(app: &mut AppRuntime) {
                                 stroke,
                             );
                         }
-                        rt.DrawRoundedRectangle(
-                            &card_rr,
-                            if is_sel { &b_accent } else { &b_card_border },
-                            if is_sel { 1.35 } else { 0.8 },
-                            None,
-                        );
+                        rt.DrawRoundedRectangle(&card_rr, &b_card_border, 0.8, None);
+                    }
+                    if let Some(ref sel_rr) = gliding_sel_rr {
+                        rt.DrawRoundedRectangle(sel_rr, &b_accent, 1.35, None);
                     }
                 } else {
-                    // Vertical Shelf List Rows
+                    // Vertical Shelf List Rows with gliding selection pill + delete refill slide
+                    if let Some(target_y) = app.ui.selected_row_target_y(paused, fs) {
+                        let sy = if app.ui.anim.sel_y_initialized {
+                            oy + app.ui.anim.sel_y
+                        } else {
+                            oy + target_y
+                        };
+                        let sel_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: ox + 8.0,
+                                top: sy + 2.0,
+                                right: ox + ew - 10.0,
+                                bottom: sy + IslandUiModel::ROW_HEIGHT - 2.0,
+                            },
+                            radiusX: UiRadius::ITEM,
+                            radiusY: UiRadius::ITEM,
+                        };
+                        rt.FillRoundedRectangle(&sel_rr, &b_sel);
+                    }
                     let vis_start = (vis_scroll.floor() as usize).min(app.ui.shelf_items.len());
                     for (row_idx, item) in app
                         .ui
@@ -6281,13 +6525,15 @@ fn render_and_present(app: &mut AppRuntime) {
                         .enumerate()
                     {
                         let s_idx = vis_start + row_idx;
-                        let ry = list_top + (s_idx as f32 - vis_scroll) * IslandUiModel::ROW_HEIGHT;
+                        let shift = app.ui.refill_slot_shift(s_idx);
+                        let ry = list_top
+                            + (s_idx as f32 - vis_scroll + shift) * IslandUiModel::ROW_HEIGHT;
                         let is_sel = s_idx == app.ui.shelf_selected_index;
                         let is_hov = matches!(
                             app.ui.hover,
                             HoverTarget::ShelfRow(i) | HoverTarget::ShelfRemove(i) if i == s_idx
                         );
-                        if is_sel || is_hov {
+                        if is_hov && !is_sel {
                             let rr = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
                                     left: ox + 8.0,
@@ -6298,7 +6544,7 @@ fn render_and_present(app: &mut AppRuntime) {
                                 radiusX: UiRadius::ITEM,
                                 radiusY: UiRadius::ITEM,
                             };
-                            rt.FillRoundedRectangle(&rr, if is_sel { &b_sel } else { &b_hover });
+                            rt.FillRoundedRectangle(&rr, &b_hover);
                         }
 
                         if let Some(bmp) = ensure_shelf_icon(&mut app.shelf_icons, &rt, app.hwnd, &item.path) {
@@ -6434,6 +6680,28 @@ fn render_and_present(app: &mut AppRuntime) {
                     let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                     let stride = cw + IslandUiModel::HORIZ_CARD_GAP;
 
+                    let gliding_sel_rr = app.ui.selected_card_target_x().map(|tx| {
+                        let sx = ox
+                            + if app.ui.anim.sel_x_initialized {
+                                app.ui.anim.sel_x
+                            } else {
+                                tx
+                            };
+                        D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: sx,
+                                top: card_top,
+                                right: sx + cw,
+                                bottom: card_bot,
+                            },
+                            radiusX: UiRadius::CARD,
+                            radiusY: UiRadius::CARD,
+                        }
+                    });
+                    if let Some(ref sel_rr) = gliding_sel_rr {
+                        rt.FillRoundedRectangle(sel_rr, &b_sel);
+                    }
+
                     let vis_start = (vis_scroll.floor() as usize).min(app.ui.notifications.len());
                     for (col_idx, notif) in app
                         .ui
@@ -6444,7 +6712,10 @@ fn render_and_present(app: &mut AppRuntime) {
                         .enumerate()
                     {
                         let notif_idx = vis_start + col_idx;
-                        let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + (notif_idx as f32 - vis_scroll) * stride;
+                        let shift = app.ui.refill_slot_shift(notif_idx);
+                        let cx = ox
+                            + IslandUiModel::HORIZ_CARD_PAD_X
+                            + (notif_idx as f32 - vis_scroll + shift) * stride;
                         let is_sel = notif_idx == app.ui.notif_selected_index;
                         let is_hov = matches!(
                             app.ui.hover,
@@ -6464,13 +6735,6 @@ fn render_and_present(app: &mut AppRuntime) {
                             radiusX: UiRadius::CARD,
                             radiusY: UiRadius::CARD,
                         };
-                        let fill_brush = if is_sel {
-                            &b_sel
-                        } else if is_hov {
-                            &b_hover
-                        } else {
-                            &b_card_bg
-                        };
                         // Subtle stacked under-card layer when repetitive notifications are collapsed
                         if notif.stack_role == NotificationRowRole::CollapsedGroup {
                             let stack_rr = D2D1_ROUNDED_RECT {
@@ -6486,7 +6750,12 @@ fn render_and_present(app: &mut AppRuntime) {
                             rt.FillRoundedRectangle(&stack_rr, &b_hover);
                             rt.DrawRoundedRectangle(&stack_rr, &b_card_border, 0.7, None);
                         }
-                        rt.FillRoundedRectangle(&card_rr, fill_brush);
+                        if !is_sel {
+                            rt.FillRoundedRectangle(
+                                &card_rr,
+                                if is_hov { &b_hover } else { &b_card_bg },
+                            );
+                        }
                         // Subtle left accent thread rail for expanded child cards
                         if notif.is_group_child() {
                             rt.FillRoundedRectangle(
@@ -6673,12 +6942,10 @@ fn render_and_present(app: &mut AppRuntime) {
                             );
                         }
 
-                        rt.DrawRoundedRectangle(
-                            &card_rr,
-                            if is_sel { &b_accent } else { &b_card_border },
-                            if is_sel { 1.35 } else { 0.8 },
-                            None,
-                        );
+                        rt.DrawRoundedRectangle(&card_rr, &b_card_border, 0.8, None);
+                    }
+                    if let Some(ref sel_rr) = gliding_sel_rr {
+                        rt.DrawRoundedRectangle(sel_rr, &b_accent, 1.35, None);
                     }
 
                     // Horizontal scroll indicator
@@ -6731,7 +6998,9 @@ fn render_and_present(app: &mut AppRuntime) {
                         .enumerate()
                     {
                         let notif_idx = vis_start + row_idx;
-                        let ry = list_top + (notif_idx as f32 - vis_scroll) * IslandUiModel::ROW_HEIGHT;
+                        let shift = app.ui.refill_slot_shift(notif_idx);
+                        let ry = list_top
+                            + (notif_idx as f32 - vis_scroll + shift) * IslandUiModel::ROW_HEIGHT;
                         let is_sel = notif_idx == app.ui.notif_selected_index;
                         let is_hov = matches!(
                             app.ui.hover,
@@ -7042,6 +7311,32 @@ fn render_and_present(app: &mut AppRuntime) {
                 let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                 let stride = cw + IslandUiModel::HORIZ_CARD_GAP;
 
+                let gliding_sel_rr = if !app.ui.batch_mode {
+                    app.ui.selected_card_target_x().map(|tx| {
+                        let sx = ox
+                            + if app.ui.anim.sel_x_initialized {
+                                app.ui.anim.sel_x
+                            } else {
+                                tx
+                            };
+                        D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: sx,
+                                top: card_top,
+                                right: sx + cw,
+                                bottom: card_bot,
+                            },
+                            radiusX: UiRadius::CARD,
+                            radiusY: UiRadius::CARD,
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(ref sel_rr) = gliding_sel_rr {
+                    rt.FillRoundedRectangle(sel_rr, &b_sel);
+                }
+
                 let vis_start = (vis_scroll.floor() as usize).min(app.ui.items.len());
                 for (col_idx, item) in app
                     .ui
@@ -7052,7 +7347,10 @@ fn render_and_present(app: &mut AppRuntime) {
                     .enumerate()
                 {
                     let item_idx = vis_start + col_idx;
-                    let cx = ox + IslandUiModel::HORIZ_CARD_PAD_X + (item_idx as f32 - vis_scroll) * stride;
+                    let shift = app.ui.refill_slot_shift(item_idx);
+                    let cx = ox
+                        + IslandUiModel::HORIZ_CARD_PAD_X
+                        + (item_idx as f32 - vis_scroll + shift) * stride;
                     let is_sel = item_idx == app.ui.selected_index;
                     let is_hov = matches!(
                         app.ui.hover,
@@ -7071,16 +7369,14 @@ fn render_and_present(app: &mut AppRuntime) {
                         radiusX: UiRadius::CARD,
                         radiusY: UiRadius::CARD,
                     };
-                    let fill_brush = if is_checked {
-                        &b_accent_soft
-                    } else if is_sel {
-                        &b_sel
-                    } else if is_hov {
-                        &b_hover
-                    } else {
-                        &b_card_bg
-                    };
-                    rt.FillRoundedRectangle(&card_rr, fill_brush);
+                    if is_checked {
+                        rt.FillRoundedRectangle(&card_rr, &b_accent_soft);
+                    } else if !is_sel || app.ui.batch_mode {
+                        rt.FillRoundedRectangle(
+                            &card_rr,
+                            if is_hov { &b_hover } else { &b_card_bg },
+                        );
+                    }
 
                     let app_name = if item.source_app.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                         friendly_app_name(item.source_app.as_deref())
@@ -7091,7 +7387,7 @@ fn render_and_present(app: &mut AppRuntime) {
                     let has_ocr = item.item_type == ItemType::Image
                         && clipisland_core::smart::has_ocr_text(&item.metadata_json);
 
-                    // Full-Bleed Horizontal Image Card (Edge-to-Edge rounded image + frosted badges)
+                    // Full-Bleed Horizontal Image Card via GPU ID2D1BitmapBrush (zero offscreen PushLayer!)
                     let mut rendered_full_bleed = false;
                     if item.item_type == ItemType::Image {
                         let engine_ref = &app.engine;
@@ -7104,44 +7400,15 @@ fn render_and_present(app: &mut AppRuntime) {
                                 right: cx + cw - 5.0,
                                 bottom: card_bot - 5.0,
                             };
-                            let img_rr = D2D1_ROUNDED_RECT {
-                                rect: img_rect,
-                                radiusX: UiRadius::CONTROL,
-                                radiusY: UiRadius::CONTROL,
-                            };
-                            if let Ok(tgeom) = d2d_factory.CreateRoundedRectangleGeometry(&img_rr) {
-                                let lp = D2D1_LAYER_PARAMETERS {
-                                    contentBounds: img_rect,
-                                    geometricMask: std::mem::ManuallyDrop::new(Some(tgeom.into())),
-                                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                    maskTransform: Matrix3x2::identity(),
-                                    opacity: content_alpha,
-                                    opacityBrush: std::mem::ManuallyDrop::new(None),
-                                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                                };
-                                rt.PushLayer(&lp, None);
-                                let box_w = img_rect.right - img_rect.left;
-                                let box_h = img_rect.bottom - img_rect.top;
-                                let scale_fill = (box_w / bw.max(1) as f32).max(box_h / bh.max(1) as f32);
-                                let dw = bw as f32 * scale_fill;
-                                let dh = bh as f32 * scale_fill;
-                                let mcx = (img_rect.left + img_rect.right) * 0.5;
-                                let mcy = (img_rect.top + img_rect.bottom) * 0.5;
-                                let dest = D2D_RECT_F {
-                                    left: mcx - dw * 0.5,
-                                    top: mcy - dh * 0.5,
-                                    right: mcx + dw * 0.5,
-                                    bottom: mcy + dh * 0.5,
-                                };
-                                rt.DrawBitmap(
-                                    bmp,
-                                    Some(&dest),
-                                    1.0,
-                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                                    None,
-                                );
-                                rt.PopLayer();
-                            }
+                            d2d_kit::fill_rounded_bitmap_cover(
+                                &rt,
+                                bmp,
+                                bw,
+                                bh,
+                                img_rect,
+                                UiRadius::CONTROL,
+                                1.0,
+                            );
 
                             // Frosted top-left pill: source app · time
                             let top_pill = D2D1_ROUNDED_RECT {
@@ -7238,7 +7505,7 @@ fn render_and_present(app: &mut AppRuntime) {
                             None
                         };
                         if let Some(col) = smart_col {
-                            if let Some(b_sw) = make_brush(&rt, scale_alpha(col.rgba_f32(), content_alpha)) {
+                            if let Some(b_sw) = make_brush(&rt, col.rgba_f32()) {
                                 let ell = D2D1_ELLIPSE {
                                     point: D2D_POINT_2F { x: cx + 19.0, y: card_top + 18.0 },
                                     radiusX: 7.0,
@@ -7292,7 +7559,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         let body_top = card_top + 34.0;
                         let body_bot = card_bot - 36.0;
                         if let Some(col) = smart_col {
-                            if let Some(b_sw) = make_brush(&rt, scale_alpha(col.rgba_f32(), content_alpha)) {
+                            if let Some(b_sw) = make_brush(&rt, col.rgba_f32()) {
                                 let sw_rr = D2D1_ROUNDED_RECT {
                                     rect: D2D_RECT_F {
                                         left: cx + 12.0,
@@ -7383,10 +7650,13 @@ fn render_and_present(app: &mut AppRuntime) {
 
                     rt.DrawRoundedRectangle(
                         &card_rr,
-                        if is_sel || is_checked { &b_accent } else { &b_card_border },
-                        if is_sel || is_checked { 1.35 } else { 0.8 },
+                        if is_checked { &b_accent } else { &b_card_border },
+                        if is_checked { 1.35 } else { 0.8 },
                         None,
                     );
+                }
+                if let Some(ref sel_rr) = gliding_sel_rr {
+                    rt.DrawRoundedRectangle(sel_rr, &b_accent, 1.35, None);
                 }
 
                 // Subtle Horizontal scroll indicator bar right above footer when more items exist
@@ -7455,7 +7725,9 @@ fn render_and_present(app: &mut AppRuntime) {
                     .enumerate()
                 {
                     let item_idx = vis_start + row_idx;
-                    let ry = list_top + (item_idx as f32 - vis_scroll) * IslandUiModel::ROW_HEIGHT;
+                    let shift = app.ui.refill_slot_shift(item_idx);
+                    let ry = list_top
+                        + (item_idx as f32 - vis_scroll + shift) * IslandUiModel::ROW_HEIGHT;
                     let is_sel = item_idx == app.ui.selected_index;
                     let is_hov = matches!(
                         app.ui.hover,
@@ -7496,7 +7768,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         None
                     };
                     if let Some(col) = smart_col {
-                        if let Some(b_sw) = make_brush(&rt, scale_alpha(col.rgba_f32(), content_alpha)) {
+                        if let Some(b_sw) = make_brush(&rt, col.rgba_f32()) {
                             let ell = D2D1_ELLIPSE {
                                 point: D2D_POINT_2F { x: ox + 26.0, y: ry + 22.0 },
                                 radiusX: 7.5,
@@ -7520,7 +7792,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         draw_item_bare_icon(&rt, item, ox + 18.0, ry + 14.0, icon_brush, stroke);
                     }
 
-                    // Rounded-corner clipped image thumbnail (4px concentric inner radius)
+                    // Rounded-corner clipped image thumbnail via GPU ID2D1BitmapBrush (zero PushLayer!)
                     let mut text_left = ox + 44.0;
                     if item.item_type == ItemType::Image {
                         let engine_ref = &app.engine;
@@ -7538,39 +7810,15 @@ fn render_and_present(app: &mut AppRuntime) {
                                 radiusX: UiRadius::CONTROL_INNER,
                                 radiusY: UiRadius::CONTROL_INNER,
                             };
-                            if let Ok(tgeom) = d2d_factory.CreateRoundedRectangleGeometry(&thumb_rr) {
-                                let lp = D2D1_LAYER_PARAMETERS {
-                                    contentBounds: thumb_rect,
-                                    geometricMask: std::mem::ManuallyDrop::new(Some(tgeom.into())),
-                                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                    maskTransform: Matrix3x2::identity(),
-                                    opacity: content_alpha,
-                                    opacityBrush: std::mem::ManuallyDrop::new(None),
-                                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                                };
-                                rt.PushLayer(&lp, None);
-                                let box_w = thumb_rect.right - thumb_rect.left;
-                                let box_h = thumb_rect.bottom - thumb_rect.top;
-                                let scale_fill = (box_w / bw.max(1) as f32).max(box_h / bh.max(1) as f32);
-                                let dw = bw as f32 * scale_fill;
-                                let dh = bh as f32 * scale_fill;
-                                let cx = (thumb_rect.left + thumb_rect.right) * 0.5;
-                                let cy = (thumb_rect.top + thumb_rect.bottom) * 0.5;
-                                let dest = D2D_RECT_F {
-                                    left: cx - dw * 0.5,
-                                    top: cy - dh * 0.5,
-                                    right: cx + dw * 0.5,
-                                    bottom: cy + dh * 0.5,
-                                };
-                                rt.DrawBitmap(
-                                    bmp,
-                                    Some(&dest),
-                                    1.0,
-                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                                    None,
-                                );
-                                rt.PopLayer();
-                            }
+                            d2d_kit::fill_rounded_bitmap_cover(
+                                &rt,
+                                bmp,
+                                bw,
+                                bh,
+                                thumb_rect,
+                                UiRadius::CONTROL_INNER,
+                                1.0,
+                            );
                             rt.DrawRoundedRectangle(&thumb_rr, &b_hair, 1.0, None);
                             text_left = ox + 102.0;
                         }
@@ -7850,12 +8098,19 @@ fn render_and_present(app: &mut AppRuntime) {
                             HoverTarget::HeaderCollapse => (ox + ew - 24.0, oy + 40.0),
                             HoverTarget::HeaderPause => {
                                 if horiz {
+                                    (ox + ew - 158.0, oy + app.ui.filter_top_y(paused, fs) + 34.0)
+                                } else {
+                                    (ox + ew - 154.0, tb_tip_y)
+                                }
+                            }
+                            HoverTarget::HeaderBatch => {
+                                if horiz {
                                     (ox + ew - 126.0, oy + app.ui.filter_top_y(paused, fs) + 34.0)
                                 } else {
                                     (ox + ew - 122.0, tb_tip_y)
                                 }
                             }
-                            HoverTarget::HeaderBatch => {
+                            HoverTarget::HeaderClear => {
                                 if horiz {
                                     (ox + ew - 94.0, oy + app.ui.filter_top_y(paused, fs) + 34.0)
                                 } else {
@@ -7895,7 +8150,7 @@ fn render_and_present(app: &mut AppRuntime) {
             }
         }
 
-        if clip_geom.is_some() {
+        if pushed_panel_layer {
             rt.PopLayer();
         }
 
@@ -7907,7 +8162,7 @@ fn render_and_present(app: &mut AppRuntime) {
         }
 
         // 6. Preview Popover: Adaptive Image Lightbox (frameless edge-to-edge) or minimal text/link/file viewer
-        if prev_e > 0.01 && expand_e > 0.5 {
+        if prev_e > 0.01 && expand_e > 0.5 && app.ui.preview_item().is_some() {
             let px = prev_draw_x;
             let py = prev_draw_y;
             let pw = prev_w;
@@ -7929,7 +8184,7 @@ fn render_and_present(app: &mut AppRuntime) {
             rt.FillRoundedRectangle(&prev_rr, &b_pbg);
 
             if let Ok(pgeom) = d2d_factory.CreateRoundedRectangleGeometry(&prev_rr) {
-                let lp = D2D1_LAYER_PARAMETERS {
+                let mut lp = D2D1_LAYER_PARAMETERS {
                     contentBounds: prev_rr.rect,
                     geometricMask: std::mem::ManuallyDrop::new(Some(pgeom.into())),
                     maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -7938,7 +8193,8 @@ fn render_and_present(app: &mut AppRuntime) {
                     opacityBrush: std::mem::ManuallyDrop::new(None),
                     layerOptions: D2D1_LAYER_OPTIONS_NONE,
                 };
-                rt.PushLayer(&lp, None);
+                rt.PushLayer(&lp, preview_layer.as_ref());
+                std::mem::ManuallyDrop::drop(&mut lp.geometricMask);
 
                 if let Some(item) = app.ui.preview_item().cloned() {
                     let locked = item.sensitive
@@ -7985,7 +8241,8 @@ fn render_and_present(app: &mut AppRuntime) {
                             let swapped = app.ui.preview_rotation % 180 != 0;
                             let eff_w = if swapped { bh } else { bw }.max(1) as f32;
                             let eff_h = if swapped { bw } else { bh }.max(1) as f32;
-                            let fit = (img_w / eff_w).min(img_h / eff_h).min(1.0) * app.ui.preview_zoom;
+                            let vis_zoom = app.ui.anim.preview_zoom_vis.clamp(0.5, 3.0);
+                            let fit = (img_w / eff_w).min(img_h / eff_h).min(1.0) * vis_zoom;
                             let dw = bw as f32 * fit;
                             let dh = bh as f32 * fit;
                             let cx = img_l + img_w * 0.5;
@@ -8003,7 +8260,7 @@ fn render_and_present(app: &mut AppRuntime) {
                             };
                             let img_geom = d2d_factory.CreateRoundedRectangleGeometry(&img_clip_rr).ok();
                             if let Some(ref g) = img_geom {
-                                let ilp = D2D1_LAYER_PARAMETERS {
+                                let mut ilp = D2D1_LAYER_PARAMETERS {
                                     contentBounds: img_clip_rr.rect,
                                     geometricMask: std::mem::ManuallyDrop::new(Some(g.clone().into())),
                                     maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -8012,7 +8269,8 @@ fn render_and_present(app: &mut AppRuntime) {
                                     opacityBrush: std::mem::ManuallyDrop::new(None),
                                     layerOptions: D2D1_LAYER_OPTIONS_NONE,
                                 };
-                                rt.PushLayer(&ilp, None);
+                                rt.PushLayer(&ilp, img_layer.as_ref());
+                                std::mem::ManuallyDrop::drop(&mut ilp.geometricMask);
                             }
 
                             let angle_rad = (app.ui.preview_rotation as f32).to_radians();

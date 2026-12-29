@@ -8,9 +8,12 @@ use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::core::Interface;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    ID2D1Bitmap, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_BRUSH_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BRUSH_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -202,4 +205,57 @@ pub unsafe fn draw_text_clipped(
     with_wide_scratch(text, |wide| {
         rt.DrawText(wide, fmt, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
     });
+}
+
+/// Renders an aspect-fill (`object-fit: cover`) rounded image directly via `ID2D1BitmapBrush`
+/// + `FillRoundedRectangle`, completely eliminating per-card `CreateRoundedRectangleGeometry`
+/// and temporary offscreen `PushLayer` buffer allocations!
+pub unsafe fn fill_rounded_bitmap_cover(
+    rt: &ID2D1RenderTarget,
+    bmp: &ID2D1Bitmap,
+    px_w: u32,
+    px_h: u32,
+    clip_rect: D2D_RECT_F,
+    radius: f32,
+    opacity: f32,
+) {
+    let box_w = (clip_rect.right - clip_rect.left).max(1.0);
+    let box_h = (clip_rect.bottom - clip_rect.top).max(1.0);
+    let bmp_dip = bmp.GetSize();
+    let sw = bmp_dip.width.max(1.0);
+    let sh = bmp_dip.height.max(1.0);
+    let aspect_w = px_w.max(1) as f32;
+    let aspect_h = px_h.max(1) as f32;
+    let scale_fill = (box_w / aspect_w).max(box_h / aspect_h);
+    let dw = aspect_w * scale_fill;
+    let dh = aspect_h * scale_fill;
+    let dl = (clip_rect.left + clip_rect.right - dw) * 0.5;
+    let dt = (clip_rect.top + clip_rect.bottom - dh) * 0.5;
+
+    let bbp = D2D1_BITMAP_BRUSH_PROPERTIES {
+        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+        interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    };
+    let bp = D2D1_BRUSH_PROPERTIES {
+        opacity: opacity.clamp(0.0, 1.0),
+        transform: Matrix3x2 {
+            M11: dw / sw,
+            M12: 0.0,
+            M21: 0.0,
+            M22: dh / sh,
+            M31: dl,
+            M32: dt,
+        },
+    };
+    if let Ok(brush) = rt.CreateBitmapBrush(bmp, Some(&bbp), Some(&bp)) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: clip_rect,
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &brush,
+        );
+    }
 }
