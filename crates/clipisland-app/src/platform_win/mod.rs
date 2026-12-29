@@ -18,6 +18,7 @@ pub mod ocr;
 pub mod paste;
 pub mod settings_window;
 pub mod shell_icons;
+pub mod single_instance;
 pub mod sys_monitor;
 pub mod tray;
 pub mod weather_monitor;

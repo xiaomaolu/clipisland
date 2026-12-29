@@ -17,8 +17,19 @@ fn main() {
     if std::env::args().any(|a| a == "--portable") {
         config.portable_mode = true;
     }
-    let config_path = config.resolve_data_dir().join("config.json");
+    let data_dir = config.resolve_data_dir();
+    let config_path = data_dir.join("config.json");
     let portable = config.portable_mode;
+
+    // Single-instance guard, acquired before loading/initialising the shared data directory.
+    // A second launch for the same data directory asks the running instance to open its
+    // settings window and then exits instead of starting a duplicate tray/engine.
+    #[cfg(windows)]
+    let _single_instance = match platform_win::single_instance::acquire_for_data_dir(&data_dir) {
+        Some(guard) => guard,
+        None => return,
+    };
+
     let mut config = AppConfig::load_or_default(&config_path);
     // A first portable launch has no config file yet.
     config.portable_mode |= portable;
