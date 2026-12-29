@@ -11,7 +11,9 @@
 //! - right-click opens a menu (edit, toggle click-through / layer, add, remove, settings).
 //! Geometry is persisted by the owner via [`crate::platform_win::island_window`] helpers.
 
+use crate::kubai_icons::KubaiIcon;
 use crate::platform_win::d2d_kit;
+use crate::platform_win::d2d_menu::{self, MenuChip, MenuEntry};
 use crate::platform_win::desktop_widget_snap::{
     snap_edge, snap_move_axis, x_targets, y_targets, AxisTarget, SnapRect,
 };
@@ -23,15 +25,13 @@ use crate::platform_win::widget_card_view::{
     draw_alignment_guides, draw_card_content, live_data_for, sticky_action_hit,
     sticky_note_checkbox_hit, StickyCardAction,
 };
-use clipisland_core::widgets::element_hit_index;
 use clipisland_core::config::AppConfig;
+use clipisland_core::widgets::element_hit_index;
 use clipisland_core::widgets::{
     DesktopWidgetConfig, WidgetKind, WidgetLayer, WIDGET_MAX_HEIGHT, WIDGET_MAX_WIDTH,
     WIDGET_MIN_HEIGHT, WIDGET_MIN_WIDTH,
 };
 use std::cell::RefCell;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{
@@ -44,17 +44,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    FindWindowExW, FindWindowW, GetCursorPos, GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST,
-    HWND_TOPMOST, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, IDC_ARROW,
-    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetCursorPos,
+    GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, LoadIconW, MA_NOACTIVATE,
+    RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS,
+    GWLP_USERDATA, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOWNOACTIVATE, WINDOWPOS, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 /// Logical DIPs of shadow margin around the card inside each layered window.
@@ -904,88 +902,117 @@ fn end_drag(ctx: &mut WidgetCtx) -> Option<(String, Option<(i32, i32, i32, i32)>
     })
 }
 
-unsafe fn append_menu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, id: usize, label: &str) {
-    let wide: Vec<u16> = OsStr::new(label).encode_wide().chain(Some(0)).collect();
-    let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(wide.as_ptr()));
-}
-
 fn show_context_menu(hwnd: HWND) {
-    let Some(ctx) = (unsafe { ctx_mut(hwnd) }) else {
+    let snapshot = unsafe { ctx_mut(hwnd) }.map(|ctx| {
+        (
+            ctx.id.clone(),
+            ctx.cfg.weather_city.clone(),
+            ctx.cfg.kind.is_sticky_note(),
+            ctx.cfg.kind.is_weather(),
+            ctx.cfg.kind.is_network(),
+            ctx.cfg.kind.label(),
+            ctx.cfg.click_through,
+            ctx.cfg.layer == WidgetLayer::TopMost,
+        )
+    });
+    let Some((
+        id,
+        weather_city,
+        is_sticky,
+        is_weather,
+        is_network,
+        kind_label,
+        through,
+        topmost,
+    )) = snapshot
+    else {
         return;
     };
-    let id = ctx.id.clone();
-    let is_sticky = ctx.cfg.kind.is_sticky_note();
-    let through = ctx.cfg.click_through;
-    let topmost = ctx.cfg.layer == WidgetLayer::TopMost;
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-        if is_sticky {
-            append_menu(menu, MENU_EDIT_CONTENT, "编辑便签内容（卡内）");
-            append_menu(menu, MENU_ADD_TODO, "新建待办（卡内）");
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        append_menu(
-            menu,
-            MENU_EDIT,
-            if is_sticky { "卡片外观与设置…" } else { "编辑此桌面卡…" },
-        );
-        append_menu(menu, MENU_HIDE, "隐藏此桌面卡");
-        append_menu(
-            menu,
-            MENU_TOGGLE_THROUGH,
-            if through {
-                "鼠标穿透：开（点击关闭）"
-            } else {
-                "鼠标穿透：关（点击开启）"
-            },
-        );
-        append_menu(
-            menu,
-            MENU_TOGGLE_LAYER,
-            if topmost {
-                "移到桌面层（被其他窗口遮挡）"
-            } else {
-                "置顶显示（浮于所有窗口之上）"
-            },
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        if ctx.cfg.kind.is_weather() {
-            append_menu(menu, MENU_REFRESH_WEATHER, "立即刷新天气");
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        append_menu(menu, MENU_ADD_MONITOR, "新建系统监测卡…");
-        append_menu(menu, MENU_ADD_WEATHER, "新建天气卡…");
-        append_menu(menu, MENU_ADD_STICKY, "新建桌面便签…");
-        append_menu(menu, MENU_ADD, "新建文字卡…");
-        if !ctx.cfg.kind.is_network() {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_menu(menu, MENU_REMOVE, &format!("删除此{}", ctx.cfg.kind.label()));
-        }
-        append_menu(menu, MENU_SETTINGS, "打开桌面卡设置…");
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | windows::Win32::UI::WindowsAndMessaging::TPM_LEFTALIGN,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        )
-        .0 as usize;
-        let _ = DestroyMenu(menu);
-        if cmd != 0 {
-            let weather_city = ctx.cfg.weather_city.clone();
-            if is_sticky && (cmd == MENU_EDIT_CONTENT || cmd == MENU_ADD_TODO) {
-                handle_inline_menu_command(hwnd, cmd);
+    let new_card_chips = [
+        MenuChip {
+            id: MENU_ADD_MONITOR,
+            label: "监测",
+            active: false,
+        },
+        MenuChip {
+            id: MENU_ADD_WEATHER,
+            label: "天气",
+            active: false,
+        },
+        MenuChip {
+            id: MENU_ADD_STICKY,
+            label: "便签",
+            active: false,
+        },
+        MenuChip {
+            id: MENU_ADD,
+            label: "文字",
+            active: false,
+        },
+    ];
+    let remove_label = format!("删除此{kind_label}");
+
+    let mut entries = Vec::with_capacity(12);
+    if is_sticky {
+        entries.push(
+            MenuEntry::action(MENU_EDIT_CONTENT, "编辑便签内容")
+                .with_icon(KubaiIcon::FileText)
+                .with_meta("双击"),
+        );
+        entries.push(
+            MenuEntry::action(MENU_ADD_TODO, "新建待办事项").with_icon(KubaiIcon::ListChecks),
+        );
+        entries.push(MenuEntry::Separator);
+    }
+    entries.push(
+        MenuEntry::action(
+            MENU_EDIT,
+            if is_sticky {
+                "卡片外观与设置…"
             } else {
-                handle_menu_command(&id, &weather_city, cmd);
-            }
+                "编辑此桌面卡…"
+            },
+        )
+        .with_icon(KubaiIcon::Palette),
+    );
+    entries.push(MenuEntry::action(MENU_HIDE, "隐藏此桌面卡").with_icon(KubaiIcon::Eye));
+    entries.push(
+        MenuEntry::action(MENU_TOGGLE_THROUGH, "鼠标穿透")
+            .with_icon(KubaiIcon::Lock)
+            .with_checked(through)
+            .with_meta(if through { "已开启" } else { "关闭" }),
+    );
+    entries.push(
+        MenuEntry::action(MENU_TOGGLE_LAYER, "置顶浮于窗口之上")
+            .with_icon(KubaiIcon::Pin)
+            .with_checked(topmost),
+    );
+    if is_weather {
+        entries.push(
+            MenuEntry::action(MENU_REFRESH_WEATHER, "立即刷新天气").with_icon(KubaiIcon::RotateCw),
+        );
+    }
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::chips("新建卡片", &new_card_chips));
+    entries.push(MenuEntry::action(MENU_SETTINGS, "桌面卡设置…").with_icon(KubaiIcon::Settings));
+    if !is_network {
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::action(MENU_REMOVE, &remove_label)
+                .with_icon(KubaiIcon::Trash)
+                .danger()
+                .with_confirm("再次点击确认删除"),
+        );
+    }
+
+    let cmd =
+        d2d_menu::show_popup_menu(hwnd, None, island_window::current_ui_dark_mode(), false, &entries);
+    if cmd != 0 {
+        if is_sticky && (cmd == MENU_EDIT_CONTENT || cmd == MENU_ADD_TODO) {
+            handle_inline_menu_command(hwnd, cmd);
+        } else {
+            handle_menu_command(&id, &weather_city, cmd);
         }
     }
 }

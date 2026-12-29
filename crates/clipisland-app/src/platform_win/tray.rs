@@ -1,16 +1,16 @@
+use crate::kubai_icons::KubaiIcon;
+use crate::platform_win::d2d_menu::{show_popup_menu, MenuChip, MenuEntry};
 use clipisland_core::updater::CURRENT_VERSION;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
-    TrackPopupMenu, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON,
+    LoadIconW, PostMessageW, IDI_APPLICATION, WM_COMMAND,
 };
 
 pub use crate::platform_win::messages::WM_TRAY_ICON;
@@ -26,10 +26,10 @@ pub const MENU_ID_QUIT: usize = 1008;
 pub const MENU_ID_CHECK_UPDATE: usize = 1009;
 pub const MENU_ID_DESKTOP_WIDGETS: usize = 1010;
 pub const MENU_ID_TRIGGER_OVERLAY: usize = 1011;
-    pub const MENU_ID_DESKTOP_ZONES: usize = 1012;
-    pub const MENU_ID_RESTORE_DESKTOP_ICONS: usize = 1013;
-    pub const MENU_ID_SHOW_HIDDEN_WIDGETS: usize = 1014;
-    pub const MENU_ID_CREATE_SHORTCUT: usize = 1015;
+pub const MENU_ID_DESKTOP_ZONES: usize = 1012;
+pub const MENU_ID_RESTORE_DESKTOP_ICONS: usize = 1013;
+pub const MENU_ID_SHOW_HIDDEN_WIDGETS: usize = 1014;
+pub const MENU_ID_CREATE_SHORTCUT: usize = 1015;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -50,63 +50,122 @@ impl TrayIcon {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
         }
     }
-
 }
 
-/// Shows the tray context menu for `hwnd`.
+/// Shows the Direct2D tray context menu for `hwnd`.
 ///
-/// MUST be called without holding any borrow of the global `APP` RefCell: `TrackPopupMenu`
-/// runs a modal message loop that dispatches timers/posts to the main window, and those
-/// handlers legitimately borrow `APP` mutably. Holding a borrow here caused a release-mode
-/// `RefCell already borrowed` abort whenever the menu stayed open long enough for a network
-/// sample or other timer message to arrive.
-pub fn show_context_menu(hwnd: HWND, paused: bool, open_hotkey: &str, hidden_widgets: usize) {
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-            let open_label = if open_hotkey.trim().is_empty() {
-                "打开布吉岛".to_string()
-            } else {
-                format!("打开布吉岛 ({open_hotkey})")
-            };
-            append_item(menu, MENU_ID_OPEN, &open_label);
-            append_item(
-                menu,
-                MENU_ID_PAUSE,
-                if paused { "恢复剪贴板记录" } else { "暂停剪贴板记录" },
-            );
-            append_item(menu, MENU_ID_TRIGGER_OVERLAY, "调整顶部触发区...");
-            append_item(menu, MENU_ID_SETTINGS, "设置与性能诊断...");
-                append_item(menu, MENU_ID_DESKTOP_ZONES, "桌面整理与中转站...");
-                append_item(menu, MENU_ID_RESTORE_DESKTOP_ICONS, "恢复系统原生桌面图标");
-                append_item(menu, MENU_ID_DESKTOP_WIDGETS, "桌面卡设置...");
-                append_item(menu, MENU_ID_CREATE_SHORTCUT, "创建桌面快捷方式");
-                if hidden_widgets > 0 {
-                    append_item(menu, MENU_ID_SHOW_HIDDEN_WIDGETS, &format!("显示已隐藏的桌面卡（{hidden_widgets}）"));
-                }
-            append_item(menu, MENU_ID_CHECK_UPDATE, &format!("检查更新 (v{CURRENT_VERSION})..."));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(menu, MENU_ID_EXPORT_JSON, "导出历史 (JSON)");
-            append_item(menu, MENU_ID_EXPORT_CSV, "导出历史 (CSV)");
-            append_item(menu, MENU_ID_EXPORT_IMAGES, "导出图片包 (PNG)");
-            append_item(menu, MENU_ID_CLEAR, "清空非收藏历史");
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(menu, MENU_ID_QUIT, "退出布吉岛");
+/// MUST be called without holding any borrow of the global `APP` RefCell: `show_popup_menu`
+/// runs a modal message loop that dispatches timers/posts to the main window.
+pub fn show_context_menu(
+    hwnd: HWND,
+    paused: bool,
+    open_hotkey: &str,
+    hidden_widgets: usize,
+    dark: bool,
+) {
+    let hk = open_hotkey.trim();
+    let hidden_meta = format!("{hidden_widgets} 张");
+    let ver_meta = format!("v{CURRENT_VERSION}");
+    let export_chips = [
+        MenuChip {
+            id: MENU_ID_EXPORT_JSON,
+            label: "JSON",
+            active: false,
+        },
+        MenuChip {
+            id: MENU_ID_EXPORT_CSV,
+            label: "CSV",
+            active: false,
+        },
+        MenuChip {
+            id: MENU_ID_EXPORT_IMAGES,
+            label: "PNG",
+            active: false,
+        },
+    ];
+    let desktop_tool_chips = [
+        MenuChip {
+            id: MENU_ID_CREATE_SHORTCUT,
+            label: "创建快捷方式",
+            active: false,
+        },
+        MenuChip {
+            id: MENU_ID_RESTORE_DESKTOP_ICONS,
+            label: "恢复桌面图标",
+            active: false,
+        },
+    ];
 
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
+    let mut entries: Vec<MenuEntry<'_>> = Vec::with_capacity(14);
+    entries.push(
+        MenuEntry::action(MENU_ID_OPEN, "打开布吉岛")
+            .with_icon(KubaiIcon::Clipboard)
+            .with_meta(hk),
+    );
+    entries.push(
+        MenuEntry::action(
+            MENU_ID_PAUSE,
+            if paused {
+                "恢复剪贴板记录"
+            } else {
+                "暂停剪贴板记录"
+            },
+        )
+        .with_icon(if paused {
+            KubaiIcon::Play
+        } else {
+            KubaiIcon::Pause
+        }),
+    );
+    entries.push(
+        MenuEntry::action(MENU_ID_TRIGGER_OVERLAY, "调整顶部触发区")
+            .with_icon(KubaiIcon::LayoutPanelTop),
+    );
+    entries.push(MenuEntry::Separator);
+
+    entries.push(
+        MenuEntry::action(MENU_ID_DESKTOP_WIDGETS, "桌面卡设置").with_icon(KubaiIcon::Activity),
+    );
+    if hidden_widgets > 0 {
+        entries.push(
+            MenuEntry::action(MENU_ID_SHOW_HIDDEN_WIDGETS, "显示已隐藏桌面卡")
+                .with_icon(KubaiIcon::Eye)
+                .with_meta(&hidden_meta),
+        );
+    }
+    entries.push(
+        MenuEntry::action(MENU_ID_DESKTOP_ZONES, "桌面整理与中转站").with_icon(KubaiIcon::Folder),
+    );
+    entries.push(MenuEntry::chips("桌面工具", &desktop_tool_chips));
+    entries.push(MenuEntry::Separator);
+
+    entries.push(MenuEntry::chips("导出历史", &export_chips));
+    entries.push(
+        MenuEntry::action(MENU_ID_CLEAR, "清空非收藏历史")
+            .with_icon(KubaiIcon::Trash)
+            .danger()
+            .with_confirm("再次点击确认清空"),
+    );
+    entries.push(
+        MenuEntry::action(MENU_ID_SETTINGS, "设置与性能诊断").with_icon(KubaiIcon::Settings),
+    );
+    entries.push(
+        MenuEntry::action(MENU_ID_CHECK_UPDATE, "检查更新")
+            .with_icon(KubaiIcon::CloudDownload)
+            .with_meta(&ver_meta),
+    );
+    entries.push(MenuEntry::Separator);
+    entries.push(
+        MenuEntry::action(MENU_ID_QUIT, "退出布吉岛")
+            .with_icon(KubaiIcon::Close)
+            .danger(),
+    );
+
+    let cmd = show_popup_menu(hwnd, None, dark, true, &entries);
+    if cmd != 0 {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(cmd), LPARAM(0));
+        }
     }
 }
 
@@ -152,11 +211,6 @@ fn build_nid(hwnd: HWND, paused: bool) -> NOTIFYICONDATAW {
         szTip: tip_buf,
         ..Default::default()
     }
-}
-
-unsafe fn append_item(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, id: usize, label: &str) {
-    let w: Vec<u16> = OsStr::new(label).encode_wide().chain(Some(0)).collect();
-    let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
 }
 
 #[cfg(test)]
