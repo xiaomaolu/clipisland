@@ -3946,11 +3946,19 @@ unsafe fn draw_card_row_chrome(
     _z: WidgetRowZones,
     _is_fixed: bool,
     _visible: bool,
-    _pal: &ThemePalette,
-    b_sel: &ID2D1SolidColorBrush,
+    pal: &ThemePalette,
+    _b_sel: &ID2D1SolidColorBrush,
 ) {
+    let dark = pal.island_bg[0] < 0.5;
+    let fill = if dark { [1.0, 1.0, 1.0, 0.035] } else { [0.972, 0.978, 0.988, 1.0] };
     let row_rect = D2D_RECT_F { left: cx, top: y + 1.0, right: cr, bottom: y + 39.0 };
-    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_rect, radiusX: 8.0, radiusY: 8.0 }, b_sel);
+    let rr = D2D1_ROUNDED_RECT { rect: row_rect, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL };
+    if let Some(b_bg) = mk_brush(rt, fill) {
+        rt.FillRoundedRectangle(&rr, &b_bg);
+    }
+    if let Some(b_bd) = mk_brush(rt, pal.hairline) {
+        rt.DrawRoundedRectangle(&rr, &b_bd, 1.0, None);
+    }
 }
 
 unsafe fn draw_mini_switch(
@@ -3963,8 +3971,18 @@ unsafe fn draw_mini_switch(
 ) {
     let sx = z.vis_l + (WIDGET_VIS_ZONE_W - 36.0) * 0.5;
     let sy = y + 10.0;
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F { left: sx, top: sy, right: sx + 36.0, bottom: sy + 20.0 },
+        radiusX: 10.0,
+        radiusY: 10.0,
+    };
     if let Some(b_sw) = mk_brush(rt, if visible { pal.accent } else { pal.row_selected }) {
-        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: sx, top: sy, right: sx + 36.0, bottom: sy + 20.0 }, radiusX: 10.0, radiusY: 10.0 }, &b_sw);
+        rt.FillRoundedRectangle(&rr, &b_sw);
+    }
+    if !visible {
+        if let Some(b_bd) = mk_brush(rt, pal.hairline) {
+            rt.DrawRoundedRectangle(&rr, &b_bd, 1.0, None);
+        }
     }
     if let Some(b_k) = mk_brush(rt, [1.0, 1.0, 1.0, 1.0]) {
         let kx = if visible { sx + 25.0 } else { sx + 11.0 };
@@ -3980,18 +3998,19 @@ unsafe fn draw_row_buttons(
     show_edit: bool,
     show_del: bool,
     b_sel: &ID2D1SolidColorBrush,
-    b_ink1: &ID2D1SolidColorBrush,
+    _b_ink1: &ID2D1SolidColorBrush,
     b_ink2: &ID2D1SolidColorBrush,
     pal: &ThemePalette,
 ) {
     if show_edit {
         let edit_rect = D2D_RECT_F { left: z.edit_l, top: y + 7.0, right: z.edit_l + WIDGET_BTN_W, bottom: y + 32.0 };
-        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: edit_rect, radiusX: 6.0, radiusY: 6.0 }, b_sel);
-        draw_str(rt, &d2d.font_seg_center, "编辑", edit_rect, b_ink1);
+        if let Some(b_acc) = mk_brush(rt, pal.accent) {
+            draw_str(rt, &d2d.font_seg_center, "编辑", edit_rect, &b_acc);
+        }
     }
     if show_del {
         let del_rect = D2D_RECT_F { left: z.del_l, top: y + 7.0, right: z.right, bottom: y + 32.0 };
-        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: del_rect, radiusX: 6.0, radiusY: 6.0 }, b_sel);
+        let _ = b_sel;
         if let Some(bd) = mk_brush(rt, pal.status_danger) {
             draw_str(rt, &d2d.font_seg_center, "删除", del_rect, &bd);
         }
