@@ -1,4 +1,5 @@
 use crate::i18n::ZH;
+use crate::kubai_icons::KubaiIcon;
 use crate::platform_win::autostart::set_autostart;
 use crate::platform_win::bitmap_cache::{AsyncBitmapDecoder, D2dBitmapLru, WM_PREVIEW_BMP_READY};
 use crate::platform_win::clipboard::{
@@ -134,17 +135,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LBUTTON, VK_LEFT, VK_MENU, VK_O, VK_OEM_COMMA, VK_P, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT,
     VK_SPACE, VK_TAB, VK_UP, VK_V, VK_Z,
 };
+use crate::platform_win::d2d_menu::{show_popup_menu, MenuEntry};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, GWL_EXSTYLE, IDC_ARROW, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE,
-    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE,
-    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, IDC_ARROW, MSG, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_TRIGGER_TICK: usize = 1;
@@ -1757,6 +1757,7 @@ fn run_clipboard_clear_menu_deferred() {
         };
         Some((
             rt.hwnd,
+            rt.ui.dark_mode,
             ctx_name,
             current_filter,
             f_1h,
@@ -1775,6 +1776,7 @@ fn run_clipboard_clear_menu_deferred() {
 
     let Some((
         hwnd,
+        dark_mode,
         ctx_name,
         current_filter,
         f_1h,
@@ -1793,106 +1795,93 @@ fn run_clipboard_clear_menu_deferred() {
         return;
     };
 
-    let selected_cmd = unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-        let add_item = |target_menu, id: usize, label: &str, enabled: bool| {
-            let w: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-            let flags = if enabled {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-            let _ = AppendMenuW(target_menu, flags, id, PCWSTR(w.as_ptr()));
-        };
-
-        if let Some(ref pc) = p_cur {
-            let lbl = if pc.match_count > 0 {
+    let cur_lbl = format!("清理{ctx_name}");
+    let cur_meta = p_cur
+        .as_ref()
+        .map(|pc| {
+            if pc.match_count > 0 {
                 format!(
-                    "清理{}  ({} · {})",
-                    ctx_name,
+                    "{} · {}",
                     pc.match_count,
                     format_bytes(pc.estimated_bytes as usize)
                 )
             } else {
-                format!("清理{}  (0)", ctx_name)
-            };
-            add_item(menu, CMD_CLEAR_CURRENT, &lbl, pc.match_count > 0);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-
-        add_item(
-            menu,
-            CMD_CLEAR_LAST_HOUR,
-            &format!("近 1 小时  ({})", p_1h.match_count),
-            p_1h.match_count > 0,
-        );
-        add_item(
-            menu,
-            CMD_CLEAR_TODAY,
-            &format!("今天  ({})", p_today.match_count),
-            p_today.match_count > 0,
-        );
-        add_item(
-            menu,
-            CMD_CLEAR_OLDER_7D,
-            &format!("7 天前  ({})", p_7d.match_count),
-            p_7d.match_count > 0,
-        );
-        add_item(
-            menu,
-            CMD_CLEAR_IMAGES,
-            &if p_img.match_count > 0 {
-                format!(
-                    "全部图片  ({} · {})",
-                    p_img.match_count,
-                    format_bytes(p_img.estimated_bytes as usize)
-                )
-            } else {
-                "全部图片  (0)".to_string()
-            },
-            p_img.match_count > 0,
-        );
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        if p_all.match_count > 0 {
-            if let Ok(sub) = CreatePopupMenu() {
-                let confirm_lbl = format!(
-                    "确认清空  ({} · {})",
-                    p_all.match_count,
-                    format_bytes(p_all.estimated_bytes as usize)
-                );
-                add_item(sub, CMD_CLEAR_ALL_CONFIRM, &confirm_lbl, true);
-                let title: Vec<u16> = "清空全部（保留置顶/收藏）"
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(title.as_ptr()));
+                "0".to_string()
             }
-        } else {
-            add_item(menu, 0, "清空全部  (0)", false);
-        }
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add_item(menu, CMD_OPEN_PRECISION, "精准清理…", true);
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        cmd.0 as usize
+        })
+        .unwrap_or_default();
+    let m_1h = format!("{}", p_1h.match_count);
+    let m_today = format!("{}", p_today.match_count);
+    let m_7d = format!("{}", p_7d.match_count);
+    let m_img = if p_img.match_count > 0 {
+        format!(
+            "{} · {}",
+            p_img.match_count,
+            format_bytes(p_img.estimated_bytes as usize)
+        )
+    } else {
+        "0".to_string()
     };
+    let m_all = if p_all.match_count > 0 {
+        format!(
+            "{} · {}",
+            p_all.match_count,
+            format_bytes(p_all.estimated_bytes as usize)
+        )
+    } else {
+        "0".to_string()
+    };
+    let confirm_all = format!("再次点击清空 ({m_all})");
+
+    let mut entries: Vec<MenuEntry<'_>> = Vec::with_capacity(10);
+    if let Some(ref pc) = p_cur {
+        entries.push(
+            MenuEntry::action(CMD_CLEAR_CURRENT, &cur_lbl)
+                .with_icon(KubaiIcon::Trash)
+                .with_meta(&cur_meta)
+                .with_enabled(pc.match_count > 0),
+        );
+        entries.push(MenuEntry::Separator);
+    }
+    entries.push(
+        MenuEntry::action(CMD_CLEAR_LAST_HOUR, "近 1 小时")
+            .with_icon(KubaiIcon::RotateCw)
+            .with_meta(&m_1h)
+            .with_enabled(p_1h.match_count > 0),
+    );
+    entries.push(
+        MenuEntry::action(CMD_CLEAR_TODAY, "今天")
+            .with_icon(KubaiIcon::RotateCw)
+            .with_meta(&m_today)
+            .with_enabled(p_today.match_count > 0),
+    );
+    entries.push(
+        MenuEntry::action(CMD_CLEAR_OLDER_7D, "7 天前")
+            .with_icon(KubaiIcon::RotateCw)
+            .with_meta(&m_7d)
+            .with_enabled(p_7d.match_count > 0),
+    );
+    entries.push(
+        MenuEntry::action(CMD_CLEAR_IMAGES, "全部图片")
+            .with_icon(KubaiIcon::Image)
+            .with_meta(&m_img)
+            .with_enabled(p_img.match_count > 0),
+    );
+    entries.push(MenuEntry::Separator);
+    entries.push(
+        MenuEntry::action(CMD_CLEAR_ALL_CONFIRM, "清空全部（保留收藏）")
+            .with_icon(KubaiIcon::Trash)
+            .with_meta(&m_all)
+            .with_enabled(p_all.match_count > 0)
+            .danger()
+            .with_confirm(&confirm_all),
+    );
+    entries.push(MenuEntry::Separator);
+    entries.push(
+        MenuEntry::action(CMD_OPEN_PRECISION, "精准清理…").with_icon(KubaiIcon::Settings),
+    );
+
+    let selected_cmd = show_popup_menu(hwnd, None, dark_mode, false, &entries);
 
     if selected_cmd == 0 {
         return;
@@ -2390,14 +2379,23 @@ fn read_clipboard_plain_text(hwnd: HWND) -> Option<String> {
     }
 }
 
+pub(super) fn current_ui_dark_mode() -> bool {
+    APP.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|rt| rt.ui.dark_mode))
+    })
+    .unwrap_or_else(crate::platform_win::dwm::is_system_dark_mode)
+}
+
 fn run_shelf_context_menu_deferred(idx: usize) {
     let prepared = APP.with(|slot| {
         let borrow = slot.borrow();
         let rt = borrow.as_ref()?;
         let item = rt.ui.shelf_items.get(idx)?.clone();
-        Some((rt.hwnd, item))
+        Some((rt.hwnd, rt.ui.dark_mode, item))
     });
-    let Some((hwnd, item)) = prepared else {
+    let Some((hwnd, dark_mode, item)) = prepared else {
         return;
     };
 
@@ -2406,37 +2404,18 @@ fn run_shelf_context_menu_deferred(idx: usize) {
     const CMD_COPY_FILE: usize = 0x503;
     const CMD_COPY_PATH: usize = 0x504;
     const CMD_REMOVE: usize = 0x505;
-    let selected_cmd = unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-        let add = |id: usize, label: &str| {
-            let w: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
-        };
-        add(CMD_OPEN, "打开");
-        add(CMD_REVEAL, "定位文件");
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(CMD_COPY_FILE, "复制文件");
-        add(CMD_COPY_PATH, "复制路径");
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(CMD_REMOVE, "移除");
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        cmd.0 as usize
-    };
+    let entries = [
+        MenuEntry::action(CMD_OPEN, "打开").with_icon(KubaiIcon::Eye),
+        MenuEntry::action(CMD_REVEAL, "定位文件").with_icon(KubaiIcon::Folder),
+        MenuEntry::Separator,
+        MenuEntry::action(CMD_COPY_FILE, "复制文件").with_icon(KubaiIcon::Clipboard),
+        MenuEntry::action(CMD_COPY_PATH, "复制路径").with_icon(KubaiIcon::Link),
+        MenuEntry::Separator,
+        MenuEntry::action(CMD_REMOVE, "从中转站移除")
+            .with_icon(KubaiIcon::Trash)
+            .danger(),
+    ];
+    let selected_cmd = show_popup_menu(hwnd, None, dark_mode, false, &entries);
 
     if selected_cmd == 0 {
         return;
@@ -3432,6 +3411,7 @@ unsafe extern "system" fn wnd_proc(
                                     rt.engine.is_paused(),
                                     rt.engine.config().hotkey.open.clone(),
                                     rt.engine.config().desktop_widgets.hidden_count(),
+                                    rt.ui.dark_mode,
                                 ))
                             } else {
                                 None
@@ -3439,12 +3419,13 @@ unsafe extern "system" fn wnd_proc(
                         })
                     })
                 });
-                if let Some((paused, open_hotkey, hidden_widgets)) = menu_inputs {
+                if let Some((paused, open_hotkey, hidden_widgets, dark_mode)) = menu_inputs {
                     crate::platform_win::tray::show_context_menu(
                         hwnd,
                         paused,
                         &open_hotkey,
                         hidden_widgets,
+                        dark_mode,
                     );
                     APP.with(|slot| {
                         if let Ok(mut guard) = slot.try_borrow_mut() {

@@ -13,7 +13,10 @@
 //!   guaranteed auto-restore of native Windows desktop icons on disable or exit.
 
 use crate::kubai_icons::KubaiIcon;
+use crate::platform_win::d2d_kit::{self, CachedAlign, CachedFontKind};
+use crate::platform_win::d2d_menu::{self, MenuChip, MenuEntry};
 use crate::platform_win::drag_drop::{self, DragPayload, DropEvent};
+use crate::platform_win::dwm;
 use crate::platform_win::edge_trigger::{VsyncPacer, WM_ANIM_VSYNC};
 use crate::platform_win::icons as d2d_icons;
 use crate::platform_win::island_window;
@@ -38,14 +41,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, BOOL, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_DASH_STYLE_DASH, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DASH_STYLE_DASH, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
@@ -55,8 +62,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromPoint, ScreenToClient,
-    DEFAULT_GUI_FONT, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
+    InvalidateRect, MonitorFromPoint, ScreenToClient, SetBkColor, SetTextColor, HBRUSH, HDC,
+    HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
@@ -70,29 +78,30 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Controls::{SetWindowTheme, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_CONTROL,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_PublicDesktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HWND_BOTTOM, HWND_NOTOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENWSE, IsWindowVisible, LoadCursorW, LoadIconW,
-    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_WINDOWPOSCHANGING, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, HMENU, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    IDC_SIZEALL, IDC_SIZENWSE, IsWindowVisible, LoadCursorW, LoadIconW, MA_ACTIVATE,
+    MA_NOACTIVATE, PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, ES_AUTOHSCROLL,
+    GWLP_USERDATA, GWLP_WNDPROC, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPOS, WINDOW_STYLE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFONT, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 pub use crate::platform_win::messages::WM_DESKTOP_ZONES_UPDATED;
@@ -1037,16 +1046,351 @@ fn snap_zone_position(
     (x, y, (sl_g, st_g, sr_g, sb_g))
 }
 
-/// Lightweight native Win32 modal rename dialog (zero external dependencies).
+/// Theme-aware, DPI-scaled Direct2D rounded rename popover for Desktop Smart Zones.
 fn prompt_rename_zone(owner: HWND, current: &str) -> Option<String> {
-    struct RenameState {
-        edit_hwnd: HWND,
-        result: Option<String>,
-        done: bool,
-    }
+    const DLG_W_DIP: f32 = 296.0;
+    const DLG_H_DIP: f32 = 128.0;
     const ID_EDIT: isize = 1001;
     const ID_OK: isize = 1002;
     const ID_CANCEL: isize = 1003;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HoverBtn {
+        None,
+        Cancel,
+        Save,
+    }
+
+    struct RenameState {
+        dlg_hwnd: HWND,
+        edit_hwnd: HWND,
+        old_edit_proc: isize,
+        dpi: f32,
+        dark: bool,
+        rt: Option<ID2D1HwndRenderTarget>,
+        typo: Option<TypographyContext>,
+        round_stroke: Option<ID2D1StrokeStyle>,
+        edit_brush: HBRUSH,
+        edit_bg: COLORREF,
+        edit_fg: COLORREF,
+        hover: HoverBtn,
+        tracking_mouse: bool,
+        opening: bool,
+        result: Option<String>,
+        done: bool,
+    }
+
+    fn rgba_colorref(rgba: [f32; 4]) -> COLORREF {
+        let r = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let g = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let b = (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+        COLORREF(r | (g << 8) | (b << 16))
+    }
+
+    fn blend_over_bg(bg: [f32; 4], fg: [f32; 4]) -> COLORREF {
+        let a = fg[3].clamp(0.0, 1.0);
+        rgba_colorref([
+            bg[0] * (1.0 - a) + fg[0] * a,
+            bg[1] * (1.0 - a) + fg[1] * a,
+            bg[2] * (1.0 - a) + fg[2] * a,
+            1.0,
+        ])
+    }
+
+    fn cancel_rect() -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: 148.0,
+            top: 86.0,
+            right: 210.0,
+            bottom: 114.0,
+        }
+    }
+
+    fn save_rect() -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: 218.0,
+            top: 86.0,
+            right: 280.0,
+            bottom: 114.0,
+        }
+    }
+
+    fn field_rect() -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: 16.0,
+            top: 42.0,
+            right: 280.0,
+            bottom: 76.0,
+        }
+    }
+
+    fn hit_rect(r: D2D_RECT_F, x: f32, y: f32) -> bool {
+        x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+    }
+
+    unsafe fn read_edit_text(edit: HWND) -> String {
+        let len = SendMessageW(edit, 0x000E, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+        if len == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len + 1];
+        let copied = SendMessageW(
+            edit,
+            0x000D,
+            WPARAM(len + 1),
+            LPARAM(buf.as_mut_ptr() as isize),
+        )
+        .0
+        .max(0) as usize;
+        String::from_utf16_lossy(&buf[..copied.min(len)])
+    }
+
+    unsafe fn paint_popover(st: &RenameState) {
+        let (Some(rt), Some(typo)) = (st.rt.as_ref(), st.typo.as_ref()) else {
+            return;
+        };
+        let base: ID2D1RenderTarget = rt.clone().into();
+        let pal = if st.dark {
+            ThemePalette::DARK
+        } else {
+            ThemePalette::LIGHT
+        };
+        let field_bg = if st.dark {
+            [0.116, 0.124, 0.144, 1.0]
+        } else {
+            [0.95, 0.96, 0.98, 1.0]
+        };
+
+        base.BeginDraw();
+        base.Clear(Some(&D2D1_COLOR_F {
+            r: pal.island_bg[0],
+            g: pal.island_bg[1],
+            b: pal.island_bg[2],
+            a: 1.0,
+        }));
+
+        // Fallback crisp 1px outer frame for Windows 10 (Win11 also gets rounded DWM border).
+        if let Some(border_b) = d2d_kit::cached_brush(&base, pal.island_border) {
+            base.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.5,
+                        top: 0.5,
+                        right: DLG_W_DIP - 0.5,
+                        bottom: DLG_H_DIP - 0.5,
+                    },
+                    radiusX: UiRadius::CARD,
+                    radiusY: UiRadius::CARD,
+                },
+                &border_b,
+                1.0,
+                None,
+            );
+        }
+
+        // Header icon + title + shortcut hint
+        if let Some(accent_b) = d2d_kit::cached_brush(&base, pal.accent) {
+            d2d_icons::draw_kubai_icon(
+                &base,
+                KubaiIcon::Folder,
+                16.0,
+                15.0,
+                15.0,
+                &accent_b,
+                st.round_stroke.as_ref(),
+                false,
+            );
+        }
+        if let (Some(fmt), Some(fg_b)) = (
+            d2d_kit::cached_text_format(
+                typo,
+                CachedFontKind::UiSemiBold,
+                13.5,
+                CachedAlign::Leading,
+                false,
+            ),
+            d2d_kit::cached_brush(&base, pal.ink_primary),
+        ) {
+            d2d_kit::draw_text_clipped(
+                &base,
+                &fmt,
+                "重命名分区",
+                D2D_RECT_F {
+                    left: 36.0,
+                    top: 13.0,
+                    right: 176.0,
+                    bottom: 33.0,
+                },
+                &fg_b,
+            );
+        }
+        if let (Some(fmt), Some(muted_b)) = (
+            d2d_kit::cached_text_format(
+                typo,
+                CachedFontKind::UiNormal,
+                11.0,
+                CachedAlign::Trailing,
+                false,
+            ),
+            d2d_kit::cached_brush(&base, pal.ink_muted),
+        ) {
+            d2d_kit::draw_text_clipped(
+                &base,
+                &fmt,
+                "Enter 保存 · Esc 取消",
+                D2D_RECT_F {
+                    left: 170.0,
+                    top: 14.0,
+                    right: 280.0,
+                    bottom: 33.0,
+                },
+                &muted_b,
+            );
+        }
+
+        // Rounded input container + accent focus ring
+        let f_rc = field_rect();
+        if let Some(fb) = d2d_kit::cached_brush(&base, field_bg) {
+            base.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: f_rc,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
+                },
+                &fb,
+            );
+        }
+        if let Some(ring_b) = d2d_kit::cached_brush(&base, pal.accent) {
+            base.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: f_rc,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
+                },
+                &ring_b,
+                1.25,
+                None,
+            );
+        }
+
+        // Cancel button
+        let c_rc = cancel_rect();
+        let c_bg = if st.hover == HoverBtn::Cancel {
+            pal.btn_hover
+        } else {
+            pal.row_selected
+        };
+        if let Some(cb) = d2d_kit::cached_brush(&base, c_bg) {
+            base.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: c_rc,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
+                },
+                &cb,
+            );
+        }
+        if let Some(cb_border) = d2d_kit::cached_brush(&base, pal.hairline) {
+            base.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: c_rc,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
+                },
+                &cb_border,
+                1.0,
+                None,
+            );
+        }
+        if let (Some(fmt), Some(tb)) = (
+            d2d_kit::cached_text_format(
+                typo,
+                CachedFontKind::UiMedium,
+                12.5,
+                CachedAlign::CenterMiddle,
+                false,
+            ),
+            d2d_kit::cached_brush(&base, pal.ink_secondary),
+        ) {
+            d2d_kit::draw_text_clipped(&base, &fmt, "取消", c_rc, &tb);
+        }
+
+        // Primary Save button
+        let s_rc = save_rect();
+        let s_bg = if st.hover == HoverBtn::Save {
+            [
+                (pal.accent[0] + 0.07).min(1.0),
+                (pal.accent[1] + 0.07).min(1.0),
+                (pal.accent[2] + 0.07).min(1.0),
+                1.0,
+            ]
+        } else {
+            pal.accent
+        };
+        if let Some(sb) = d2d_kit::cached_brush(&base, s_bg) {
+            base.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: s_rc,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
+                },
+                &sb,
+            );
+        }
+        if let (Some(fmt), Some(wb)) = (
+            d2d_kit::cached_text_format(
+                typo,
+                CachedFontKind::UiSemiBold,
+                12.5,
+                CachedAlign::CenterMiddle,
+                false,
+            ),
+            d2d_kit::cached_brush(&base, [1.0, 1.0, 1.0, 1.0]),
+        ) {
+            d2d_kit::draw_text_clipped(&base, &fmt, "保存", s_rc, &wb);
+        }
+
+        let _ = base.EndDraw(None, None);
+    }
+
+    unsafe extern "system" fn edit_sub_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &*ptr;
+        match msg {
+            WM_KEYDOWN => {
+                if wparam.0 == VK_RETURN.0 as usize {
+                    let _ = PostMessageW(st.dlg_hwnd, WM_COMMAND, WPARAM(ID_OK as usize), LPARAM(0));
+                    return LRESULT(0);
+                }
+                if wparam.0 == VK_ESCAPE.0 as usize {
+                    let _ =
+                        PostMessageW(st.dlg_hwnd, WM_COMMAND, WPARAM(ID_CANCEL as usize), LPARAM(0));
+                    return LRESULT(0);
+                }
+            }
+            WM_CHAR => {
+                if wparam.0 == 0x0D || wparam.0 == 0x1B {
+                    return LRESULT(0);
+                }
+            }
+            _ => {}
+        }
+        let prev: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT> =
+            if st.old_edit_proc != 0 {
+                Some(std::mem::transmute(st.old_edit_proc))
+            } else {
+                None
+            };
+        CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+    }
 
     unsafe extern "system" fn rename_proc(
         hwnd: HWND,
@@ -1056,26 +1400,127 @@ fn prompt_rename_zone(owner: HWND, current: &str) -> Option<String> {
     ) -> LRESULT {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameState;
         match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                if !ptr.is_null() {
+                    paint_popover(&*ptr);
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT => {
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    let _ = SetBkColor(hdc, st.edit_bg);
+                    let _ = SetTextColor(hdc, st.edit_fg);
+                    return LRESULT(st.edit_brush.0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SETCURSOR => {
+                if !ptr.is_null() && (*ptr).hover != HoverBtn::None {
+                    if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                        SetCursor(cur);
+                        return LRESULT(1);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEMOVE => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    if !st.tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        st.tracking_mouse = true;
+                    }
+                    let lx = (lparam.0 & 0xFFFF) as i16 as f32 / st.dpi;
+                    let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.dpi;
+                    let next = if hit_rect(save_rect(), lx, ly) {
+                        HoverBtn::Save
+                    } else if hit_rect(cancel_rect(), lx, ly) {
+                        HoverBtn::Cancel
+                    } else {
+                        HoverBtn::None
+                    };
+                    if next != st.hover {
+                        st.hover = next;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    st.tracking_mouse = false;
+                    if st.hover != HoverBtn::None {
+                        st.hover = HoverBtn::None;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    let lx = (lparam.0 & 0xFFFF) as i16 as f32 / st.dpi;
+                    let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.dpi;
+                    if hit_rect(save_rect(), lx, ly) {
+                        let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(ID_OK as usize), LPARAM(0));
+                    } else if hit_rect(cancel_rect(), lx, ly) {
+                        let _ =
+                            PostMessageW(hwnd, WM_COMMAND, WPARAM(ID_CANCEL as usize), LPARAM(0));
+                    } else {
+                        let _ = SetFocus(st.edit_hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if wparam.0 == VK_RETURN.0 as usize {
+                    let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(ID_OK as usize), LPARAM(0));
+                    return LRESULT(0);
+                } else if wparam.0 == VK_ESCAPE.0 as usize {
+                    let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(ID_CANCEL as usize), LPARAM(0));
+                    return LRESULT(0);
+                }
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && !ptr.is_null() {
+                    let st = &mut *ptr;
+                    if !st.opening && !st.done {
+                        st.done = true;
+                        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                    }
+                }
+                LRESULT(0)
+            }
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as isize;
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     if id == ID_OK {
-                        let len = GetWindowTextLengthW(st.edit_hwnd);
-                        if len > 0 {
-                            let mut buf = vec![0u16; (len + 1) as usize];
-                            let n = GetWindowTextW(st.edit_hwnd, &mut buf) as usize;
-                            let txt = String::from_utf16_lossy(&buf[..n]).trim().to_string();
-                            if !txt.is_empty() {
-                                st.result = Some(txt);
-                            }
+                        let txt = read_edit_text(st.edit_hwnd).trim().to_string();
+                        if !txt.is_empty() {
+                            st.result = Some(txt);
                         }
                         st.done = true;
-                        let _ = DestroyWindow(hwnd);
+                        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
                         return LRESULT(0);
                     } else if id == ID_CANCEL {
                         st.done = true;
-                        let _ = DestroyWindow(hwnd);
+                        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
                         return LRESULT(0);
                     }
                 }
@@ -1084,8 +1529,8 @@ fn prompt_rename_zone(owner: HWND, current: &str) -> Option<String> {
             WM_CLOSE => {
                 if !ptr.is_null() {
                     (*ptr).done = true;
+                    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
                 }
-                let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1103,100 +1548,236 @@ fn prompt_rename_zone(owner: HWND, current: &str) -> Option<String> {
         };
         let _ = RegisterClassW(&wc);
 
+        let dpi = if !owner.is_invalid() {
+            GetDpiForWindow(owner).max(96) as f32 / 96.0
+        } else {
+            1.0
+        };
+        let dark = island_window::current_ui_dark_mode();
+        let pal = if dark {
+            ThemePalette::DARK
+        } else {
+            ThemePalette::LIGHT
+        };
+        let field_bg = if dark {
+            [0.116, 0.124, 0.144, 1.0]
+        } else {
+            [0.95, 0.96, 0.98, 1.0]
+        };
+
+        let w_px = (DLG_W_DIP * dpi).round() as i32;
+        let h_px = (DLG_H_DIP * dpi).round() as i32;
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let dlg = CreateWindowExW(
+        let mut pos_x = pt.x - w_px / 2;
+        let mut pos_y = pt.y - (20.0 * dpi).round() as i32;
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let margin = (8.0 * dpi).round() as i32;
+            let min_x = mi.rcWork.left + margin;
+            let max_x = (mi.rcWork.right - w_px - margin).max(min_x);
+            let min_y = mi.rcWork.top + margin;
+            let max_y = (mi.rcWork.bottom - h_px - margin).max(min_y);
+            pos_x = pos_x.clamp(min_x, max_x);
+            pos_y = pos_y.clamp(min_y, max_y);
+        }
+
+        let font: HFONT = CreateFontW(
+            -((13.5 * dpi).round().max(12.0) as i32),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w!("Microsoft YaHei UI"),
+        );
+        if font.0.is_null() {
+            return None;
+        }
+        let edit_bg = rgba_colorref(field_bg);
+        let edit_fg = rgba_colorref(pal.ink_primary);
+        let edit_brush = CreateSolidBrush(edit_bg);
+        if edit_brush.0.is_null() {
+            let _ = DeleteObject(font);
+            return None;
+        }
+
+        let dlg = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             RENAME_CLASS,
             w!("重命名桌面分区"),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            pt.x - 140,
-            pt.y - 60,
-            300,
-            132,
+            WS_POPUP | WS_CLIPCHILDREN,
+            pos_x,
+            pos_y,
+            w_px,
+            h_px,
             owner,
             None,
             hinst,
             None,
-        )
-        .ok()?;
+        ) {
+            Ok(h) if !h.is_invalid() => h,
+            _ => {
+                let _ = DeleteObject(edit_brush);
+                let _ = DeleteObject(font);
+                return None;
+            }
+        };
 
-        let font = GetStockObject(DEFAULT_GUI_FONT);
+        dwm::apply_window_material(dlg, dark, false);
+        dwm::apply_window_border_color(dlg, blend_over_bg(pal.island_bg, pal.island_border));
+
+        let d2d_factory: ID2D1Factory =
+            match D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) {
+                Ok(f) => f,
+                Err(_) => {
+                    let _ = DestroyWindow(dlg);
+                    let _ = DeleteObject(edit_brush);
+                    let _ = DeleteObject(font);
+                    return None;
+                }
+            };
+        let mut crc = RECT::default();
+        let _ = GetClientRect(dlg, &mut crc);
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            dpiX: 96.0 * dpi,
+            dpiY: 96.0 * dpi,
+            ..Default::default()
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: dlg,
+            pixelSize: D2D_SIZE_U {
+                width: (crc.right - crc.left).max(1) as u32,
+                height: (crc.bottom - crc.top).max(1) as u32,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let rt = d2d_factory
+            .CreateHwndRenderTarget(&rt_props, &hwnd_props)
+            .ok();
+        let typo = TypographyContext::shared().ok();
+        let round_stroke = d2d_icons::create_round_stroke_style(&d2d_factory);
+
         let cur_w: Vec<u16> = current.encode_utf16().chain(std::iter::once(0)).collect();
-        let edit = CreateWindowExW(
+        let edit_style = WINDOW_STYLE(
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+        );
+        let edit = match CreateWindowExW(
             Default::default(),
             w!("EDIT"),
             PCWSTR(cur_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
-            16,
-            16,
-            252,
-            26,
+            edit_style,
+            (24.0 * dpi).round() as i32,
+            (50.0 * dpi).round() as i32,
+            (248.0 * dpi).round() as i32,
+            (20.0 * dpi).round() as i32,
             dlg,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(ID_EDIT as *mut c_void),
+            HMENU(ID_EDIT as *mut c_void),
             hinst,
             None,
-        )
-        .ok()?;
+        ) {
+            Ok(h) if !h.is_invalid() => h,
+            _ => {
+                if let Some(ref r) = rt {
+                    let base: ID2D1RenderTarget = r.clone().into();
+                    d2d_kit::release_render_target_brushes(&base);
+                }
+                d2d_icons::release_factory_cache(&d2d_factory);
+                let _ = DestroyWindow(dlg);
+                let _ = DeleteObject(edit_brush);
+                let _ = DeleteObject(font);
+                return None;
+            }
+        };
         let _ = SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        let _ = SetWindowTheme(
+            edit,
+            if dark {
+                w!("DarkMode_Explorer")
+            } else {
+                w!("Explorer")
+            },
+            PCWSTR::null(),
+        );
 
-        let ok_btn = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("确定"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            106,
-            56,
-            76,
-            28,
-            dlg,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(ID_OK as *mut c_void),
-            hinst,
-            None,
-        )
-        .ok()?;
-        let _ = SendMessageW(ok_btn, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-
-        let cancel_btn = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("取消"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            192,
-            56,
-            76,
-            28,
-            dlg,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(ID_CANCEL as *mut c_void),
-            hinst,
-            None,
-        )
-        .ok()?;
-        let _ = SendMessageW(cancel_btn, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-
+        let old_edit_proc = GetWindowLongPtrW(edit, GWLP_WNDPROC);
         let mut st = Box::new(RenameState {
+            dlg_hwnd: dlg,
             edit_hwnd: edit,
+            old_edit_proc,
+            dpi,
+            dark,
+            rt,
+            typo,
+            round_stroke,
+            edit_brush,
+            edit_bg,
+            edit_fg,
+            hover: HoverBtn::None,
+            tracking_mouse: false,
+            opening: true,
             result: None,
             done: false,
         });
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, st.as_mut() as *mut RenameState as isize);
+        let raw_ptr = st.as_mut() as *mut RenameState as isize;
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, raw_ptr);
+        SetWindowLongPtrW(edit, GWLP_USERDATA, raw_ptr);
+        let sub_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = edit_sub_proc;
+        let _ = SetWindowLongPtrW(edit, GWLP_WNDPROC, sub_fn as usize as isize);
+
         let _ = ShowWindow(dlg, SW_SHOW);
+        let _ = SetWindowPos(
+            dlg,
+            HWND_TOPMOST,
+            pos_x,
+            pos_y,
+            w_px,
+            h_px,
+            SWP_NOACTIVATE,
+        );
         let _ = SetForegroundWindow(dlg);
         let _ = SetFocus(edit);
+        let _ = SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        st.opening = false;
 
+        let mut quit_code: Option<i32> = None;
         let mut msg = MSG::default();
-        while !st.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
-                if msg.wParam.0 == 0x0D {
-                    let _ = SendMessageW(dlg, WM_COMMAND, WPARAM(ID_OK as usize), LPARAM(0));
-                    continue;
-                } else if msg.wParam.0 == 0x1B {
-                    let _ = SendMessageW(dlg, WM_COMMAND, WPARAM(ID_CANCEL as usize), LPARAM(0));
-                    continue;
+        while !st.done {
+            let gm = GetMessageW(&mut msg, None, 0, 0);
+            if gm.0 <= 0 {
+                if msg.message == WM_QUIT {
+                    quit_code = Some(msg.wParam.0 as i32);
                 }
+                break;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        let _ = SetWindowLongPtrW(edit, GWLP_WNDPROC, old_edit_proc);
+        SetWindowLongPtrW(edit, GWLP_USERDATA, 0);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+        if let Some(r) = st.rt.take() {
+            let base: ID2D1RenderTarget = r.into();
+            d2d_kit::release_render_target_brushes(&base);
+        }
+        d2d_icons::release_factory_cache(&d2d_factory);
+        let _ = DestroyWindow(dlg);
+        let _ = DeleteObject(edit_brush);
+        let _ = DeleteObject(font);
+        if let Some(code) = quit_code {
+            windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(code);
         }
         st.result.take()
     }
@@ -1999,269 +2580,366 @@ impl ZoneCtx {
         }
     }
 
-    fn show_context_menu(&mut self, screen_pt: POINT, hit: ZoneHover) {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let add_item = |id: usize, label: &str, checked: bool| {
-                let w: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-                let flags = if checked {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
-            };
+}
 
-            let all_zones: Vec<(String, String)> = MANAGER.with(|cell| {
-                cell.try_borrow()
-                    .map(|m| {
-                        m.last_cfg
-                            .zones
+fn show_zone_context_menu(hwnd: HWND, screen_pt: POINT, hit: ZoneHover) {
+    let snapshot = unsafe { ctx_mut(hwnd) }.map(|ctx| {
+        let targets = if let ZoneHover::Item(idx) = hit {
+            ctx.selected_or_single_entries(idx)
+        } else {
+            Vec::new()
+        };
+        (
+            ctx.id.clone(),
+            targets,
+            ctx.cfg.rolled_up,
+            ctx.cfg.title.clone(),
+            ctx.cfg.sort_order,
+            ctx.cfg.opacity,
+            ctx.cfg.minimal_bg,
+        )
+    });
+    let Some((zone_id, targets, rolled_up, cur_title, sort_order, opacity, minimal_bg)) = snapshot
+    else {
+        return;
+    };
+
+    let all_zones: Vec<(String, String)> = MANAGER.with(|cell| {
+        cell.try_borrow()
+            .map(|m| {
+                m.last_cfg
+                    .zones
+                    .iter()
+                    .filter(|z| z.visible && z.id != zone_id)
+                    .map(|z| (z.id.clone(), z.title.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    let dark = island_window::current_ui_dark_mode();
+
+    if !targets.is_empty() {
+        let multi = targets.len() > 1;
+        let count_meta = if multi {
+            format!("{} 项", targets.len())
+        } else {
+            String::new()
+        };
+        let move_labels: Vec<String> = all_zones
+            .iter()
+            .map(|(_, title)| format!("移至「{title}」"))
+            .collect();
+
+        let mut entries = Vec::with_capacity(8 + move_labels.len());
+        if !multi {
+            entries.push(
+                MenuEntry::action(MENU_ITEM_OPEN, "打开")
+                    .with_icon(KubaiIcon::Play)
+                    .with_meta("双击"),
+            );
+        }
+        entries.push(
+            MenuEntry::action(MENU_ITEM_SEND_SHELF, "放入顶部文件中转站")
+                .with_icon(KubaiIcon::Inbox)
+                .with_meta(&count_meta),
+        );
+        if !multi {
+            entries.push(
+                MenuEntry::action(MENU_ITEM_REVEAL, "在资源管理器中显示")
+                    .with_icon(KubaiIcon::Folder),
+            );
+        }
+        if !move_labels.is_empty() {
+            entries.push(MenuEntry::Separator);
+            for (zi, label) in move_labels.iter().enumerate() {
+                entries.push(
+                    MenuEntry::action(MENU_MOVE_ZONE_BASE + zi, label)
+                        .with_icon(KubaiIcon::Folder)
+                        .with_meta(&count_meta),
+                );
+            }
+            entries.push(
+                MenuEntry::action(MENU_ITEM_CLEAR_OVERRIDE, "恢复自动分类")
+                    .with_icon(KubaiIcon::RotateCw),
+            );
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::action(MENU_ITEM_RECYCLE, "移入回收站")
+                .with_icon(KubaiIcon::Trash)
+                .with_meta(&count_meta)
+                .danger()
+                .with_confirm("再次点击移入回收站"),
+        );
+
+        let cmd = d2d_menu::show_popup_menu(hwnd, Some(screen_pt), dark, false, &entries);
+        if cmd != 0 {
+            match cmd {
+                MENU_ITEM_OPEN => {
+                    if let Some(first) = targets.first() {
+                        let _ = drag_drop::open_shell_path(&first.path);
+                    }
+                }
+                MENU_ITEM_SEND_SHELF => {
+                    let paths: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
+                    island_window::add_files_to_shelf_from_external(paths);
+                }
+                MENU_ITEM_REVEAL => {
+                    if let Some(first) = targets.first() {
+                        let _ = drag_drop::reveal_in_explorer(&first.path);
+                    }
+                }
+                MENU_ITEM_RECYCLE => {
+                    let mut any = false;
+                    for e in &targets {
+                        any |= drag_drop::recycle_path(&e.path);
+                    }
+                    if any {
+                        if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                            ctx.selected.clear();
+                        }
+                        refresh_now();
+                    }
+                }
+                MENU_ITEM_CLEAR_OVERRIDE => {
+                    for e in &targets {
+                        island_window::clear_desktop_zone_override(&e.override_key());
+                    }
+                    refresh_now();
+                }
+                x if x >= MENU_MOVE_ZONE_BASE => {
+                    let zi = x - MENU_MOVE_ZONE_BASE;
+                    if let Some((target_id, _)) = all_zones.get(zi) {
+                        let pairs = targets
                             .iter()
-                            .filter(|z| z.visible && z.id != self.id)
-                            .map(|z| (z.id.clone(), z.title.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            });
-
-            if let ZoneHover::Item(idx) = hit {
-                let targets = self.selected_or_single_entries(idx);
-                if !targets.is_empty() {
-                    let multi = targets.len() > 1;
-                    let suffix = if multi {
-                        format!(" ({} 项)", targets.len())
-                    } else {
-                        String::new()
-                    };
-                    if !multi {
-                        add_item(MENU_ITEM_OPEN, "打开", false);
-                    }
-                    add_item(
-                        MENU_ITEM_SEND_SHELF,
-                        &format!("放入顶部文件中转站{suffix}"),
-                        false,
-                    );
-                    if !multi {
-                        add_item(MENU_ITEM_REVEAL, "在资源管理器中显示", false);
-                    }
-                    if !all_zones.is_empty() {
-                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                        for (zi, (_, title)) in all_zones.iter().enumerate() {
-                            add_item(
-                                MENU_MOVE_ZONE_BASE + zi,
-                                &format!("移至分区：{title}{suffix}"),
-                                false,
-                            );
+                            .map(|e| (e.override_key(), target_id.clone()))
+                            .collect();
+                        island_window::set_desktop_zone_overrides(pairs);
+                        if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                            ctx.selected.clear();
                         }
-                        add_item(MENU_ITEM_CLEAR_OVERRIDE, "恢复自动分类", false);
-                    }
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    add_item(MENU_ITEM_RECYCLE, &format!("移入回收站{suffix}"), false);
-
-                    let _ = SetForegroundWindow(self.hwnd);
-                    let cmd = TrackPopupMenu(
-                        menu,
-                        TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                        screen_pt.x,
-                        screen_pt.y,
-                        0,
-                        self.hwnd,
-                        None,
-                    );
-                    let _ = DestroyMenu(menu);
-                    let id = cmd.0 as usize;
-                    match id {
-                        MENU_ITEM_OPEN => {
-                            if let Some(first) = targets.first() {
-                                let _ = drag_drop::open_shell_path(&first.path);
-                            }
-                        }
-                        MENU_ITEM_SEND_SHELF => {
-                            let paths: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
-                            island_window::add_files_to_shelf_from_external(paths);
-                        }
-                        MENU_ITEM_REVEAL => {
-                            if let Some(first) = targets.first() {
-                                let _ = drag_drop::reveal_in_explorer(&first.path);
-                            }
-                        }
-                        MENU_ITEM_RECYCLE => {
-                            let mut any = false;
-                            for e in &targets {
-                                any |= drag_drop::recycle_path(&e.path);
-                            }
-                            if any {
-                                self.selected.clear();
-                                refresh_now();
-                            }
-                        }
-                        MENU_ITEM_CLEAR_OVERRIDE => {
-                            for e in &targets {
-                                island_window::clear_desktop_zone_override(&e.override_key());
-                            }
-                            refresh_now();
-                        }
-                        x if x >= MENU_MOVE_ZONE_BASE => {
-                            let zi = x - MENU_MOVE_ZONE_BASE;
-                            if let Some((target_id, _)) = all_zones.get(zi) {
-                                let pairs = targets
-                                    .iter()
-                                    .map(|e| (e.override_key(), target_id.clone()))
-                                    .collect();
-                                island_window::set_desktop_zone_overrides(pairs);
-                                self.selected.clear();
-                                refresh_now();
-                            }
-                        }
-                        _ => {}
-                    }
-                    return;
-                }
-            }
-
-            let zone_count = all_zones.len() + 1;
-            add_item(
-                MENU_ZONE_TOGGLE_ROLLUP,
-                if self.cfg.rolled_up {
-                    "展开此分区"
-                } else {
-                    "卷帘折叠此分区"
-                },
-                false,
-            );
-            add_item(MENU_ZONE_RENAME, "重命名此分区...", false);
-            add_item(MENU_ZONE_HIDE, "在桌面隐藏此分区", false);
-            add_item(MENU_ZONE_ADD_CUSTOM, "新建自定义分区", false);
-            if zone_count > 1 {
-                add_item(MENU_ZONE_DELETE, "删除此分区", false);
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            add_item(
-                MENU_ZONE_SORT_NAME,
-                "排序：按名称",
-                self.cfg.sort_order == ZoneSortOrder::Name,
-            );
-            add_item(
-                MENU_ZONE_SORT_MODIFIED,
-                "排序：按修改时间",
-                self.cfg.sort_order == ZoneSortOrder::ModifiedDesc,
-            );
-            add_item(
-                MENU_ZONE_SORT_SIZE,
-                "排序：按大小",
-                self.cfg.sort_order == ZoneSortOrder::SizeDesc,
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let op_pct = (self.cfg.opacity * 100.0).round() as i32;
-            add_item(MENU_ZONE_OPACITY_70, "透明度：70%", (op_pct - 70).abs() <= 4);
-            add_item(MENU_ZONE_OPACITY_85, "透明度：85%", (op_pct - 85).abs() <= 4);
-            add_item(MENU_ZONE_OPACITY_92, "透明度：92%", (op_pct - 92).abs() <= 4);
-            add_item(MENU_ZONE_OPACITY_100, "透明度：100%", op_pct >= 98);
-            add_item(
-                MENU_ZONE_TOGGLE_MINIMAL,
-                "极简隐藏背景（悬停显形）",
-                self.cfg.minimal_bg,
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            add_item(MENU_ZONE_ROLLUP_ALL, "一键全部卷帘折叠", false);
-            add_item(MENU_ZONE_EXPAND_ALL, "一键全部展开", false);
-            add_item(MENU_ZONE_REFRESH, "立即刷新桌面文件", false);
-            add_item(MENU_ZONE_RESET_LAYOUT, "重置默认 4 分区布局", false);
-            add_item(MENU_ZONE_RESTORE_ICONS, "恢复系统原生桌面图标", false);
-            add_item(MENU_ZONE_SETTINGS, "分区与规则设置...", false);
-
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                screen_pt.x,
-                screen_pt.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-
-            match cmd.0 as usize {
-                MENU_ZONE_TOGGLE_ROLLUP => {
-                    self.cfg.rolled_up = !self.cfg.rolled_up;
-                    self.peek_open = false;
-                    self.set_rollup_target(self.want_expanded());
-                    island_window::update_desktop_zone_config(self.cfg.clone());
-                }
-                MENU_ZONE_ROLLUP_ALL => island_window::set_all_desktop_zones_rolled_up(true),
-                MENU_ZONE_EXPAND_ALL => island_window::set_all_desktop_zones_rolled_up(false),
-                MENU_ZONE_RENAME => {
-                    if let Some(new_title) = prompt_rename_zone(self.hwnd, &self.cfg.title) {
-                        self.cfg.title = new_title;
-                        island_window::update_desktop_zone_config(self.cfg.clone());
-                        self.render();
+                        refresh_now();
                     }
                 }
-                MENU_ZONE_HIDE => {
-                    self.cfg.visible = false;
-                    island_window::update_desktop_zone_config(self.cfg.clone());
-                }
-                MENU_ZONE_ADD_CUSTOM => {
-                    island_window::add_custom_desktop_zone("自定义分区".into());
-                }
-                MENU_ZONE_DELETE => {
-                    let id = self.id.clone();
-                    island_window::remove_desktop_zone(&id);
-                }
-                MENU_ZONE_SORT_NAME => {
-                    self.cfg.sort_order = ZoneSortOrder::Name;
-                    island_window::update_desktop_zone_config(self.cfg.clone());
-                    refresh_now();
-                }
-                MENU_ZONE_SORT_MODIFIED => {
-                    self.cfg.sort_order = ZoneSortOrder::ModifiedDesc;
-                    island_window::update_desktop_zone_config(self.cfg.clone());
-                    refresh_now();
-                }
-                MENU_ZONE_SORT_SIZE => {
-                    self.cfg.sort_order = ZoneSortOrder::SizeDesc;
-                    island_window::update_desktop_zone_config(self.cfg.clone());
-                    refresh_now();
-                }
-                MENU_ZONE_OPACITY_70 => {
-                    self.cfg.opacity = 0.70;
-                    island_window::update_desktop_zone_config(self.cfg.clone());
-                    self.render();
-                }
-                MENU_ZONE_OPACITY_85 => {
-                    self.cfg.opacity = 0.85;
-                    island_window::update_desktop_zone_config(self.cfg.clone());
-                    self.render();
-                }
-                MENU_ZONE_OPACITY_92 => {
-                    self.cfg.opacity = 0.92;
-                    island_window::update_desktop_zone_config(self.cfg.clone());
-                    self.render();
-                }
-                MENU_ZONE_OPACITY_100 => {
-                    self.cfg.opacity = 1.00;
-                    island_window::update_desktop_zone_config(self.cfg.clone());
-                    self.render();
-                }
-                MENU_ZONE_TOGGLE_MINIMAL => {
-                    self.cfg.minimal_bg = !self.cfg.minimal_bg;
-                    island_window::update_desktop_zone_config(self.cfg.clone());
-                    self.render();
-                }
-                MENU_ZONE_REFRESH => refresh_now(),
-                MENU_ZONE_RESET_LAYOUT => island_window::reset_desktop_zones_layout(),
-                MENU_ZONE_RESTORE_ICONS => {
-                    force_restore_native_desktop_icons();
-                    island_window::disable_hide_native_desktop_icons();
-                }
-                MENU_ZONE_SETTINGS => island_window::open_desktop_zones_settings(),
                 _ => {}
             }
         }
+        return;
+    }
+
+    let zone_count = all_zones.len() + 1;
+    let sort_chips = [
+        MenuChip {
+            id: MENU_ZONE_SORT_NAME,
+            label: "名称",
+            active: sort_order == ZoneSortOrder::Name,
+        },
+        MenuChip {
+            id: MENU_ZONE_SORT_MODIFIED,
+            label: "时间",
+            active: sort_order == ZoneSortOrder::ModifiedDesc,
+        },
+        MenuChip {
+            id: MENU_ZONE_SORT_SIZE,
+            label: "大小",
+            active: sort_order == ZoneSortOrder::SizeDesc,
+        },
+    ];
+    let op_pct = (opacity * 100.0).round() as i32;
+    let opacity_chips = [
+        MenuChip {
+            id: MENU_ZONE_OPACITY_70,
+            label: "70%",
+            active: (op_pct - 70).abs() <= 4,
+        },
+        MenuChip {
+            id: MENU_ZONE_OPACITY_85,
+            label: "85%",
+            active: (op_pct - 85).abs() <= 4,
+        },
+        MenuChip {
+            id: MENU_ZONE_OPACITY_92,
+            label: "92%",
+            active: (op_pct - 92).abs() <= 4,
+        },
+        MenuChip {
+            id: MENU_ZONE_OPACITY_100,
+            label: "100%",
+            active: op_pct >= 98,
+        },
+    ];
+    let fold_all_chips = [
+        MenuChip {
+            id: MENU_ZONE_ROLLUP_ALL,
+            label: "全部折叠",
+            active: false,
+        },
+        MenuChip {
+            id: MENU_ZONE_EXPAND_ALL,
+            label: "全部展开",
+            active: false,
+        },
+    ];
+
+    let mut entries = Vec::with_capacity(18);
+    entries.push(
+        MenuEntry::action(
+            MENU_ZONE_TOGGLE_ROLLUP,
+            if rolled_up {
+                "展开此分区"
+            } else {
+                "卷帘折叠此分区"
+            },
+        )
+        .with_icon(if rolled_up {
+            KubaiIcon::ChevronDown
+        } else {
+            KubaiIcon::ChevronUp
+        })
+        .with_meta("双击标题栏"),
+    );
+    entries.push(
+        MenuEntry::action(MENU_ZONE_RENAME, "重命名此分区…").with_icon(KubaiIcon::FileText),
+    );
+    entries.push(MenuEntry::action(MENU_ZONE_HIDE, "隐藏此分区").with_icon(KubaiIcon::Eye));
+    entries.push(
+        MenuEntry::action(MENU_ZONE_ADD_CUSTOM, "新建自定义分区").with_icon(KubaiIcon::Folder),
+    );
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::chips("排序", &sort_chips));
+    entries.push(MenuEntry::chips("不透明度", &opacity_chips));
+    entries.push(
+        MenuEntry::action(MENU_ZONE_TOGGLE_MINIMAL, "极简隐藏背景（悬停显形）")
+            .with_icon(KubaiIcon::Palette)
+            .with_checked(minimal_bg),
+    );
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::chips("全部分区", &fold_all_chips));
+    entries.push(
+        MenuEntry::action(MENU_ZONE_REFRESH, "立即刷新桌面文件").with_icon(KubaiIcon::RotateCw),
+    );
+    entries.push(
+        MenuEntry::action(MENU_ZONE_RESET_LAYOUT, "重置默认 4 分区布局")
+            .with_icon(KubaiIcon::LayoutPanelTop),
+    );
+    entries.push(
+        MenuEntry::action(MENU_ZONE_RESTORE_ICONS, "恢复系统原生桌面图标")
+            .with_icon(KubaiIcon::HardDrive),
+    );
+    entries.push(
+        MenuEntry::action(MENU_ZONE_SETTINGS, "分区与规则设置…").with_icon(KubaiIcon::Settings),
+    );
+    if zone_count > 1 {
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::action(MENU_ZONE_DELETE, "删除此分区")
+                .with_icon(KubaiIcon::Trash)
+                .danger()
+                .with_confirm("再次点击确认删除"),
+        );
+    }
+
+    let cmd = d2d_menu::show_popup_menu(hwnd, Some(screen_pt), dark, false, &entries);
+    if cmd == 0 {
+        return;
+    }
+
+    match cmd {
+        MENU_ZONE_TOGGLE_ROLLUP => {
+            if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                ctx.cfg.rolled_up = !ctx.cfg.rolled_up;
+                ctx.peek_open = false;
+                ctx.set_rollup_target(ctx.want_expanded());
+                island_window::update_desktop_zone_config(ctx.cfg.clone());
+            }
+        }
+        MENU_ZONE_ROLLUP_ALL => island_window::set_all_desktop_zones_rolled_up(true),
+        MENU_ZONE_EXPAND_ALL => island_window::set_all_desktop_zones_rolled_up(false),
+        MENU_ZONE_RENAME => {
+            if let Some(new_title) = prompt_rename_zone(hwnd, &cur_title) {
+                if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                    ctx.cfg.title = new_title;
+                    island_window::update_desktop_zone_config(ctx.cfg.clone());
+                    ctx.render();
+                }
+            }
+        }
+        MENU_ZONE_HIDE => {
+            if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                ctx.cfg.visible = false;
+                island_window::update_desktop_zone_config(ctx.cfg.clone());
+            }
+        }
+        MENU_ZONE_ADD_CUSTOM => {
+            island_window::add_custom_desktop_zone("自定义分区".into());
+        }
+        MENU_ZONE_DELETE => {
+            island_window::remove_desktop_zone(&zone_id);
+        }
+        MENU_ZONE_SORT_NAME => {
+            if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                ctx.cfg.sort_order = ZoneSortOrder::Name;
+                island_window::update_desktop_zone_config(ctx.cfg.clone());
+            }
+            refresh_now();
+        }
+        MENU_ZONE_SORT_MODIFIED => {
+            if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                ctx.cfg.sort_order = ZoneSortOrder::ModifiedDesc;
+                island_window::update_desktop_zone_config(ctx.cfg.clone());
+            }
+            refresh_now();
+        }
+        MENU_ZONE_SORT_SIZE => {
+            if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                ctx.cfg.sort_order = ZoneSortOrder::SizeDesc;
+                island_window::update_desktop_zone_config(ctx.cfg.clone());
+            }
+            refresh_now();
+        }
+        MENU_ZONE_OPACITY_70 => {
+            if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                ctx.cfg.opacity = 0.70;
+                island_window::update_desktop_zone_config(ctx.cfg.clone());
+                ctx.render();
+            }
+        }
+        MENU_ZONE_OPACITY_85 => {
+            if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                ctx.cfg.opacity = 0.85;
+                island_window::update_desktop_zone_config(ctx.cfg.clone());
+                ctx.render();
+            }
+        }
+        MENU_ZONE_OPACITY_92 => {
+            if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                ctx.cfg.opacity = 0.92;
+                island_window::update_desktop_zone_config(ctx.cfg.clone());
+                ctx.render();
+            }
+        }
+        MENU_ZONE_OPACITY_100 => {
+            if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                ctx.cfg.opacity = 1.00;
+                island_window::update_desktop_zone_config(ctx.cfg.clone());
+                ctx.render();
+            }
+        }
+        MENU_ZONE_TOGGLE_MINIMAL => {
+            if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+                ctx.cfg.minimal_bg = !ctx.cfg.minimal_bg;
+                island_window::update_desktop_zone_config(ctx.cfg.clone());
+                ctx.render();
+            }
+        }
+        MENU_ZONE_REFRESH => refresh_now(),
+        MENU_ZONE_RESET_LAYOUT => island_window::reset_desktop_zones_layout(),
+        MENU_ZONE_RESTORE_ICONS => {
+            force_restore_native_desktop_icons();
+            island_window::disable_hide_native_desktop_icons();
+        }
+        MENU_ZONE_SETTINGS => island_window::open_desktop_zones_settings(),
+        _ => {}
     }
 }
 
@@ -2751,14 +3429,15 @@ unsafe extern "system" fn zone_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            if let Some(ctx) = ctx_mut(hwnd) {
+            let hit_and_pt = ctx_mut(hwnd).and_then(|ctx| {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let hit = ctx.hit_test(x, y);
                 let mut screen_pt = POINT::default();
-                if GetCursorPos(&mut screen_pt).is_ok() {
-                    ctx.show_context_menu(screen_pt, hit);
-                }
+                GetCursorPos(&mut screen_pt).ok().map(|_| (screen_pt, hit))
+            });
+            if let Some((screen_pt, hit)) = hit_and_pt {
+                show_zone_context_menu(hwnd, screen_pt, hit);
             }
             LRESULT(0)
         }

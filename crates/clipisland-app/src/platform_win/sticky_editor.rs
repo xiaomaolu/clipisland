@@ -5,6 +5,7 @@
 //! layered card window (child controls are unreliable inside UpdateLayeredWindow surfaces):
 //! the host becomes foreground while editing and commits on Esc / Ctrl+Enter / focus loss.
 
+use crate::platform_win::dwm;
 use crate::platform_win::island_window;
 use clipisland_core::widgets::{
     hex_to_rgba, network_content_top, ChecklistEnterOp, DesktopWidgetConfig, DesktopWidgetsConfig,
@@ -55,6 +56,8 @@ struct EditorState {
     font: HFONT,
     hint_font: HFONT,
     brush: HBRUSH,
+    accent_brush: HBRUSH,
+    divider_brush: HBRUSH,
     bg: COLORREF,
     fg: COLORREF,
     hint: COLORREF,
@@ -65,15 +68,23 @@ thread_local! {
     static EDITOR: RefCell<Option<EditorState>> = RefCell::new(None);
 }
 
-unsafe fn delete_gdi_resources(font: HFONT, hint_font: HFONT, brush: HBRUSH) {
-    if !font.0.is_null() {
-        let _ = DeleteObject(font);
-    }
-    if !hint_font.0.is_null() {
-        let _ = DeleteObject(hint_font);
-    }
-    if !brush.0.is_null() {
-        let _ = DeleteObject(brush);
+unsafe fn delete_gdi_resources(
+    font: HFONT,
+    hint_font: HFONT,
+    brush: HBRUSH,
+    accent_brush: HBRUSH,
+    divider_brush: HBRUSH,
+) {
+    for obj in [
+        font.0,
+        hint_font.0,
+        brush.0,
+        accent_brush.0,
+        divider_brush.0,
+    ] {
+        if !obj.is_null() {
+            let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(obj));
+        }
     }
 }
 
@@ -127,8 +138,8 @@ pub fn sync_before_widgets(widgets: &DesktopWidgetsConfig) -> bool {
     if next_geom != prev_geom {
         unsafe {
             let (dpi, x, y, w, h) = compute_overlay_bounds(card, cfg);
-            let hint_h = (20.0 * dpi).round() as i32;
-            let pad = (4.0 * dpi).round() as i32;
+            let hint_h = (22.0 * dpi).round() as i32;
+            let pad = (6.0 * dpi).round() as i32;
             let _ = SetWindowPos(
                 host,
                 HWND_TOPMOST,
@@ -181,7 +192,13 @@ pub fn discard_for_card(card: HWND) {
         unsafe {
             let _ = SetWindowLongPtrW(state.edit, GWLP_WNDPROC, state.old_edit_proc);
             let _ = DestroyWindow(state.host);
-            delete_gdi_resources(state.font, state.hint_font, state.brush);
+            delete_gdi_resources(
+                state.font,
+                state.hint_font,
+                state.brush,
+                state.accent_brush,
+                state.divider_brush,
+            );
         }
     }
 }
@@ -210,7 +227,13 @@ fn commit_state(state: EditorState) -> bool {
     let cleaned = DesktopWidgetConfig::clean_edited_body(&text);
     unsafe {
         let _ = DestroyWindow(state.host);
-        delete_gdi_resources(state.font, state.hint_font, state.brush);
+        delete_gdi_resources(
+            state.font,
+            state.hint_font,
+            state.brush,
+            state.accent_brush,
+            state.divider_brush,
+        );
     }
     let card_alive = unsafe { IsWindow(state.card).as_bool() };
     if !card_alive {
@@ -306,12 +329,23 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
 
         let bg_f = hex_to_rgba(&cfg.bg_color, [0.96, 0.95, 0.92], 1.0);
         let fg_f = hex_to_rgba(&cfg.text_color, [0.10, 0.11, 0.13], 1.0);
+        let acc_f = hex_to_rgba(&cfg.accent_color, [0.239, 0.569, 1.0], 1.0);
         let bg = rgb_to_colorref([bg_f[0], bg_f[1], bg_f[2]]);
         let fg = rgb_to_colorref([fg_f[0], fg_f[1], fg_f[2]]);
         let hint = rgb_to_colorref([
-            bg_f[0] * 0.50 + fg_f[0] * 0.50,
-            bg_f[1] * 0.50 + fg_f[1] * 0.50,
-            bg_f[2] * 0.50 + fg_f[2] * 0.50,
+            bg_f[0] * 0.52 + fg_f[0] * 0.48,
+            bg_f[1] * 0.52 + fg_f[1] * 0.48,
+            bg_f[2] * 0.52 + fg_f[2] * 0.48,
+        ]);
+        let accent_border = rgb_to_colorref([
+            bg_f[0] * 0.32 + acc_f[0] * 0.68,
+            bg_f[1] * 0.32 + acc_f[1] * 0.68,
+            bg_f[2] * 0.32 + acc_f[2] * 0.68,
+        ]);
+        let divider_col = rgb_to_colorref([
+            bg_f[0] * 0.87 + fg_f[0] * 0.13,
+            bg_f[1] * 0.87 + fg_f[1] * 0.13,
+            bg_f[2] * 0.87 + fg_f[2] * 0.13,
         ]);
         let dark = 0.299 * bg_f[0] + 0.587 * bg_f[1] + 0.114 * bg_f[2] < 0.56;
 
@@ -355,8 +389,10 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
             return false;
         }
         let brush = CreateSolidBrush(bg);
-        if brush.0.is_null() {
-            delete_gdi_resources(font, hint_font, HBRUSH::default());
+        let accent_brush = CreateSolidBrush(accent_border);
+        let divider_brush = CreateSolidBrush(divider_col);
+        if brush.0.is_null() || accent_brush.0.is_null() || divider_brush.0.is_null() {
+            delete_gdi_resources(font, hint_font, brush, accent_brush, divider_brush);
             return false;
         }
 
@@ -379,10 +415,12 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         ) {
             Ok(hwnd) if !hwnd.is_invalid() => hwnd,
             _ => {
-                delete_gdi_resources(font, hint_font, brush);
+                delete_gdi_resources(font, hint_font, brush, accent_brush, divider_brush);
                 return false;
             }
         };
+        dwm::apply_window_material(host, dark, false);
+        dwm::apply_window_border_color(host, accent_border);
 
         // EDIT controls use CRLF line breaks; the card body stores LF.
         let text: String = DesktopWidgetConfig::normalize_body_newlines(&cfg.body)
@@ -414,7 +452,7 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         .unwrap_or_default();
         if edit.is_invalid() {
             let _ = DestroyWindow(host);
-            delete_gdi_resources(font, hint_font, brush);
+            delete_gdi_resources(font, hint_font, brush, accent_brush, divider_brush);
             return false;
         }
         let _ = SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
@@ -426,8 +464,8 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         );
         let _ = SetWindowTextW(edit, PCWSTR(wide.as_ptr()));
         let old_edit_proc = GetWindowLongPtrW(edit, GWLP_WNDPROC);
-        let hint_h = (20.0 * dpi).round() as i32;
-        let pad = (4.0 * dpi).round() as i32;
+        let hint_h = (22.0 * dpi).round() as i32;
+        let pad = (6.0 * dpi).round() as i32;
 
         // Publish the state BEFORE subclassing or moving the EDIT control: MoveWindow with
         // repaint can dispatch WM_PAINT immediately, and any message handled while our subclass
@@ -444,6 +482,8 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
                 font,
                 hint_font,
                 brush,
+                accent_brush,
+                divider_brush,
                 bg,
                 fg,
                 hint,
@@ -544,7 +584,13 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_NCDESTROY => {
             let state = take_matching(|s| s.host == hwnd);
             if let Some(state) = state {
-                delete_gdi_resources(state.font, state.hint_font, state.brush);
+                delete_gdi_resources(
+                    state.font,
+                    state.hint_font,
+                    state.brush,
+                    state.accent_brush,
+                    state.divider_brush,
+                );
             }
             LRESULT(0)
         }
@@ -566,9 +612,18 @@ unsafe fn paint_host(hwnd: HWND) {
         cell.borrow()
             .as_ref()
             .filter(|s| s.host == hwnd)
-            .map(|s| (s.brush, s.hint, s.hint_font, s.edit))
+            .map(|s| {
+                (
+                    s.brush,
+                    s.accent_brush,
+                    s.divider_brush,
+                    s.hint,
+                    s.hint_font,
+                    s.edit,
+                )
+            })
     });
-    if let Some((brush, hint, hint_font, edit)) = info {
+    if let Some((brush, accent_brush, divider_brush, hint, hint_font, edit)) = info {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         // Paint only the host's border and the hint strip, never the child EDIT rectangle.
@@ -602,15 +657,43 @@ unsafe fn paint_host(hwnd: HWND) {
                 let _ = FillRect(hdc, &strip, brush);
             }
         }
+
+        // Crisp 1px outer accent border (outside edit_rc because pad >= 6px).
+        if !accent_brush.0.is_null() && rc.right > rc.left + 2 && rc.bottom > rc.top + 2 {
+            let border_edges = [
+                RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.top + 1 },
+                RECT { left: rc.left, top: rc.bottom - 1, right: rc.right, bottom: rc.bottom },
+                RECT { left: rc.left, top: rc.top, right: rc.left + 1, bottom: rc.bottom },
+                RECT { left: rc.right - 1, top: rc.top, right: rc.right, bottom: rc.bottom },
+            ];
+            for edge in border_edges {
+                let _ = FillRect(hdc, &edge, accent_brush);
+            }
+        }
+
         let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let hint_h = (20.0 * dpi).round() as i32;
+        let hint_h = (22.0 * dpi).round() as i32;
+        let hint_top = (rc.bottom - hint_h).max(rc.top);
+        if !divider_brush.0.is_null() && hint_top > edit_rc.bottom {
+            let inset = (8.0 * dpi).round() as i32;
+            let sep = RECT {
+                left: (rc.left + inset).min(rc.right),
+                top: hint_top,
+                right: (rc.right - inset).max(rc.left),
+                bottom: (hint_top + 1).min(rc.bottom),
+            };
+            if sep.right > sep.left {
+                let _ = FillRect(hdc, &sep, divider_brush);
+            }
+        }
+
         let mut hint_rc = RECT {
             left: rc.left + (10.0 * dpi) as i32,
-            top: (rc.bottom - hint_h).max(rc.top),
+            top: hint_top + 1,
             right: rc.right - (8.0 * dpi) as i32,
             bottom: rc.bottom - 1,
         };
-        let mut text: Vec<u16> = "Esc 或点击外部保存 · Ctrl+Enter 完成"
+        let mut text: Vec<u16> = "Esc / 点击外部保存 · Ctrl+Enter 完成"
             .encode_utf16()
             .collect();
         let old_font = SelectObject(hdc, hint_font);

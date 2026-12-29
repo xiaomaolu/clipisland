@@ -2,6 +2,7 @@ pub mod autostart;
 pub mod bitmap_cache;
 pub mod clipboard;
 pub mod d2d_kit;
+pub mod d2d_menu;
 pub mod desktop_widgets;
 pub mod desktop_widget_snap;
 pub mod desktop_zones;

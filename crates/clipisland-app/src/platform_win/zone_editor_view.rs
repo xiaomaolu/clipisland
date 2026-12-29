@@ -36,17 +36,19 @@ use windows::Win32::Graphics::Gdi::{
     SetTextColor, HBRUSH, HDC, HFONT, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{SetWindowTheme, EM_SETLIMITTEXT};
+use windows::Win32::UI::Controls::{SetWindowTheme, EM_SETLIMITTEXT, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PostMessageW, RegisterClassW,
-    SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, GWLP_USERDATA,
-    HMENU, IDC_ARROW, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT,
-    WM_SETFONT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP,
-    WS_VISIBLE,
+    SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL,
+    GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WNDCLASSW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
 };
 
 pub use crate::platform_win::messages::WM_ZONE_EDITOR_ACTION;
@@ -87,6 +89,8 @@ fn b(l: f32, t: f32, r: f32, bot: f32) -> BoxD {
 
 #[derive(Debug, Clone)]
 pub struct ZoneEditorLayout {
+    pub pad_x: f32,
+    pub divider_x: f32,
     pub back: BoxD,
     pub list_label: BoxD,
     pub rows: Vec<BoxD>,
@@ -112,52 +116,72 @@ pub struct ZoneEditorLayout {
     pub save_btn: BoxD,
 }
 
-/// Pure layout for the embedded zone manager. Coordinates are content-area DIPs.
+/// Pure responsive layout for the embedded zone manager. Coordinates are content-area DIPs.
 pub fn editor_layout(draft: &DesktopZonesConfig, content_w: f32, content_h: f32) -> ZoneEditorLayout {
-    let right = (content_w - 20.0).max(506.0);
-    let footer_y = (content_h - 50.0).max(560.0);
+    let pad_x = if content_w < 460.0 { 12.0 } else { 20.0 };
+    let right = (content_w - pad_x).max(300.0);
+    let total_w = (right - pad_x).max(260.0);
+    let left_w = (total_w * 0.40).clamp(124.0, 250.0);
+    let left_r = pad_x + left_w;
+    let divider_x = (left_r + 8.0).round();
+    let rx = divider_x + 8.0;
+    let rw = (right - rx).max(120.0);
+
+    let footer_y = (content_h - 46.0).max(546.0);
     let rows: Vec<BoxD> = (0..draft.zones.len().min(MAX_DESKTOP_ZONES))
         .map(|i| {
             let top = 76.0 + i as f32 * 36.0;
-            b(20.0, top, 270.0, top + 32.0)
+            b(pad_x, top, left_r, top + 32.0)
         })
         .collect();
-    let left_btn_y = (footer_y - 48.0).max(520.0);
-    let mid = 286.0 + (right - 286.0) * 0.5;
-    let chip_col_w = ((right - 286.0 - 8.0) / 2.0).max(84.0);
+    let left_btn_y = (footer_y - 44.0).max(512.0);
+    let left_btn_gap = 6.0;
+    let left_half = ((left_w - left_btn_gap) * 0.5).max(48.0);
+
+    let mid = rx + rw * 0.5;
+    let chip_gap = if rw < 210.0 { 6.0 } else { 8.0 };
+    let chip_col_w = ((rw - chip_gap) * 0.5).max(52.0);
     let mut presets = Vec::new();
     for i in 0..RULE_PRESETS_COUNT {
         let col = i % 2;
         let row = i / 2;
-        let l = 286.0 + col as f32 * (chip_col_w + 8.0);
+        let l = rx + col as f32 * (chip_col_w + chip_gap);
         let t = 164.0 + row as f32 * 27.0;
-        presets.push((i, b(l, t, l + chip_col_w, t + 22.0)));
+        presets.push((i, b(l, t, (l + chip_col_w).min(right), t + 22.0)));
     }
-    let action_w = ((right - 286.0 - 12.0) / 3.0).max(56.0);
+    let action_gap = 6.0;
+    let action_w = ((rw - action_gap * 2.0) / 3.0).max(36.0);
     let action_y = 506.0;
-    let btn_w = 92.0f32;
+    let btn_w = (rw * 0.42).clamp(64.0, 92.0);
     ZoneEditorLayout {
-        back: b(20.0, 12.0, 96.0, 38.0),
-        list_label: b(20.0, 50.0, 270.0, 70.0),
+        pad_x,
+        divider_x,
+        back: b(pad_x, 12.0, pad_x + 76.0, 38.0),
+        list_label: b(pad_x, 50.0, left_r, 70.0),
         rows,
-        add_btn: b(20.0, left_btn_y, 142.0, left_btn_y + 28.0),
-        restore_btn: b(150.0, left_btn_y, 270.0, left_btn_y + 28.0),
-        name_label: b(286.0, 48.0, right, 68.0),
-        title_edit: b(286.0, 70.0, right, 98.0),
-        visible_toggle: b(286.0, 106.0, mid - 4.0, 130.0),
+        add_btn: b(pad_x, left_btn_y, pad_x + left_half, left_btn_y + 28.0),
+        restore_btn: b(left_r - left_half, left_btn_y, left_r, left_btn_y + 28.0),
+        name_label: b(rx, 48.0, right, 68.0),
+        title_edit: b(rx, 70.0, right, 98.0),
+        visible_toggle: b(rx, 106.0, mid - 4.0, 130.0),
         include_toggle: b(mid + 4.0, 106.0, right, 130.0),
-        rule_label: b(286.0, 140.0, right, 160.0),
+        rule_label: b(rx, 140.0, right, 160.0),
         presets,
-        desc: b(286.0, 326.0, right, 358.0),
-        ext_label: b(286.0, 362.0, right, 378.0),
-        ext_edit: b(286.0, 378.0, right, 402.0),
-        kw_label: b(286.0, 406.0, right, 422.0),
-        kw_edit: b(286.0, 422.0, right, 446.0),
-        sort_label: b(286.0, 454.0, right, 472.0),
-        sort_seg: b(286.0, 476.0, right, 498.0),
-        up_btn: b(286.0, action_y, 286.0 + action_w, action_y + 26.0),
-        down_btn: b(286.0 + action_w + 6.0, action_y, 286.0 + action_w * 2.0 + 6.0, action_y + 26.0),
-        delete_btn: b(286.0 + action_w * 2.0 + 12.0, action_y, right, action_y + 26.0),
+        desc: b(rx, 326.0, right, 356.0),
+        ext_label: b(rx, 360.0, right, 376.0),
+        ext_edit: b(rx, 376.0, right, 400.0),
+        kw_label: b(rx, 404.0, right, 420.0),
+        kw_edit: b(rx, 420.0, right, 444.0),
+        sort_label: b(rx, 452.0, right, 470.0),
+        sort_seg: b(rx, 474.0, right, 498.0),
+        up_btn: b(rx, action_y, rx + action_w, action_y + 26.0),
+        down_btn: b(
+            rx + action_w + action_gap,
+            action_y,
+            rx + action_w * 2.0 + action_gap,
+            action_y + 26.0,
+        ),
+        delete_btn: b(rx + action_w * 2.0 + action_gap * 2.0, action_y, right, action_y + 26.0),
         cancel_btn: b(right - btn_w * 2.0 - 8.0, footer_y, right - btn_w - 8.0, footer_y + 28.0),
         save_btn: b(right - btn_w, footer_y, right, footer_y + 28.0),
     }
@@ -166,6 +190,7 @@ pub fn editor_layout(draft: &DesktopZonesConfig, content_w: f32, content_h: f32)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoneEditorClick {
     Back,
+    Cancel,
     Save,
     AddZone,
     RestoreDefaults,
@@ -196,8 +221,11 @@ pub fn classify_click(
     x: f32,
     y: f32,
 ) -> ZoneEditorClick {
-    if layout.back.contains(x, y) || layout.cancel_btn.contains(x, y) {
+    if layout.back.contains(x, y) {
         return ZoneEditorClick::Back;
+    }
+    if layout.cancel_btn.contains(x, y) {
+        return ZoneEditorClick::Cancel;
     }
     if layout.save_btn.contains(x, y) {
         return ZoneEditorClick::Save;
@@ -325,6 +353,8 @@ struct ZoneEditorState {
     parent: HWND,
     draft: DesktopZonesConfig,
     selected: usize,
+    hover: ZoneEditorClick,
+    tracking_mouse: bool,
     dark: bool,
     scale: f32,
     refreshing: bool,
@@ -417,6 +447,8 @@ pub fn open(settings_hwnd: HWND, draft: DesktopZonesConfig, dark: bool, sidebar_
             parent: settings_hwnd,
             draft: draft_norm,
             selected: 0,
+            hover: ZoneEditorClick::None,
+            tracking_mouse: false,
             dark,
             scale,
             refreshing: false,
@@ -600,10 +632,29 @@ unsafe fn draw_button(
     primary: bool,
     danger: bool,
     enabled: bool,
+    hovered: bool,
     pal: &ThemePalette,
 ) {
     let bg = if primary && enabled {
-        pal.accent
+        if hovered {
+            [
+                (pal.accent[0] + 0.07).min(1.0),
+                (pal.accent[1] + 0.07).min(1.0),
+                (pal.accent[2] + 0.07).min(1.0),
+                1.0,
+            ]
+        } else {
+            pal.accent
+        }
+    } else if danger && enabled && hovered {
+        [
+            pal.status_danger[0],
+            pal.status_danger[1],
+            pal.status_danger[2],
+            0.16,
+        ]
+    } else if enabled && hovered {
+        pal.btn_hover
     } else {
         pal.row_selected
     };
@@ -630,6 +681,7 @@ unsafe fn draw_segmented(
     r: BoxD,
     labels: &[&str],
     selected: usize,
+    hovered_idx: Option<usize>,
     pal: &ThemePalette,
 ) {
     if let Some(b) = mk_brush(rt, pal.row_selected) {
@@ -642,7 +694,21 @@ unsafe fn draw_segmented(
         let on = i == selected;
         if on {
             if let Some(br) = mk_brush(rt, pal.accent) {
-                fill_box(rt, b(cell.l + 1.5, cell.t + 1.5, cell.r - 1.5, cell.b - 1.5), 4.5, &br);
+                fill_box(
+                    rt,
+                    b(cell.l + 1.5, cell.t + 1.5, cell.r - 1.5, cell.b - 1.5),
+                    UiRadius::CONTROL_INNER,
+                    &br,
+                );
+            }
+        } else if hovered_idx == Some(i) {
+            if let Some(br) = mk_brush(rt, pal.row_hover) {
+                fill_box(
+                    rt,
+                    b(cell.l + 1.5, cell.t + 1.5, cell.r - 1.5, cell.b - 1.5),
+                    UiRadius::CONTROL_INNER,
+                    &br,
+                );
             }
         }
         if let Some(b) = mk_brush(rt, if on { [1.0, 1.0, 1.0, 1.0] } else { pal.ink_secondary }) {
@@ -676,6 +742,7 @@ unsafe fn init_zone_d2d(hwnd: HWND) -> windows::core::Result<ZoneD2d> {
         let _ = f.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
         let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        typo.apply_ellipsis_trimming(&f);
         Ok(f)
     };
     let font_body = mk(12.0, DWRITE_FONT_WEIGHT_NORMAL, false)?;
@@ -863,12 +930,27 @@ unsafe fn paint_editor(st: &ZoneEditorState) {
     };
 
     // Header
-    draw_button(rt, d2d, l.back, "← 返回", false, false, true, &pal);
+    draw_button(
+        rt,
+        d2d,
+        l.back,
+        "← 返回",
+        false,
+        false,
+        true,
+        st.hover == ZoneEditorClick::Back,
+        &pal,
+    );
     draw_str(
         rt,
         &d2d.font_bold,
-        "分区与纳入规则",
-        D2D_RECT_F { left: 112.0, top: 8.0, right: right, bottom: 38.0 },
+        "分区与规则",
+        D2D_RECT_F {
+            left: l.back.r + 14.0,
+            top: 8.0,
+            right,
+            bottom: 38.0,
+        },
         &b_ink1,
         0,
     );
@@ -878,7 +960,7 @@ unsafe fn paint_editor(st: &ZoneEditorState) {
     draw_str(
         rt,
         &d2d.font_small,
-        &format!("桌面分区（{} / {} 显示）", visible_count, st.draft.zones.len()),
+        &format!("分区 ({}/{})", visible_count, st.draft.zones.len()),
         l.list_label.d2d(),
         &b_ink3,
         0,
@@ -888,16 +970,35 @@ unsafe fn paint_editor(st: &ZoneEditorState) {
             continue;
         };
         let selected = i == st.selected;
+        let hovered = matches!(
+            st.hover,
+            ZoneEditorClick::SelectRow(hi) | ZoneEditorClick::ToggleRowVisible(hi) if hi == i
+        );
         if selected {
             if let Some(b) = mk_brush(rt, pal.accent_soft) {
                 fill_box(rt, *row, UiRadius::ITEM, &b);
             }
-        } else if let Some(b) = mk_brush(rt, pal.row_hover) {
-            fill_box(rt, *row, UiRadius::ITEM, &b);
+            if let Some(b_acc) = mk_brush(rt, pal.accent) {
+                fill_box(
+                    rt,
+                    b(row.l + 2.5, row.t + 7.0, row.l + 5.5, row.b - 7.0),
+                    1.5,
+                    &b_acc,
+                );
+            }
+        } else if hovered {
+            if let Some(b) = mk_brush(rt, pal.row_hover) {
+                fill_box(rt, *row, UiRadius::ITEM, &b);
+            }
         }
         let title_col = if zone.visible { pal.ink_primary } else { pal.ink_muted };
         if let Some(b) = mk_brush(rt, title_col) {
-            let rect = D2D_RECT_F { left: row.l + 10.0, top: row.t + 1.0, right: row.r - 48.0, bottom: row.t + 18.0 };
+            let rect = D2D_RECT_F {
+                left: row.l + 11.0,
+                top: row.t + 1.0,
+                right: (row.r - 44.0).max(row.l + 20.0),
+                bottom: row.t + 18.0,
+            };
             draw_str(rt, &d2d.font_body, &zone.title, rect, &b, 0);
         }
         let summary = zone.rule.summary();
@@ -905,22 +1006,54 @@ unsafe fn paint_editor(st: &ZoneEditorState) {
             rt,
             &d2d.font_tiny,
             &summary,
-            D2D_RECT_F { left: row.l + 10.0, top: row.t + 16.0, right: row.r - 48.0, bottom: row.b },
+            D2D_RECT_F {
+                left: row.l + 11.0,
+                top: row.t + 16.0,
+                right: (row.r - 44.0).max(row.l + 20.0),
+                bottom: row.b,
+            },
             &b_ink3,
             0,
         );
-        draw_switch(rt, row.r - 40.0, row.t + 8.0, zone.visible, true, &pal);
+        draw_switch(rt, row.r - 38.0, row.t + 8.0, zone.visible, true, &pal);
     }
-    draw_button(rt, d2d, l.add_btn, "＋ 新增分区", false, false, st.draft.zones.len() < MAX_DESKTOP_ZONES, &pal);
-    draw_button(rt, d2d, l.restore_btn, "恢复默认", false, false, true, &pal);
+    let compact_left = l.add_btn.w() < 86.0;
+    draw_button(
+        rt,
+        d2d,
+        l.add_btn,
+        if compact_left { "＋ 新增" } else { "＋ 新增分区" },
+        false,
+        false,
+        st.draft.zones.len() < MAX_DESKTOP_ZONES,
+        st.hover == ZoneEditorClick::AddZone,
+        &pal,
+    );
+    draw_button(
+        rt,
+        d2d,
+        l.restore_btn,
+        if compact_left { "重置" } else { "恢复默认" },
+        false,
+        false,
+        true,
+        st.hover == ZoneEditorClick::RestoreDefaults,
+        &pal,
+    );
 
-    // Divider
-    rt.DrawLine(pt(278.0, 46.0), pt(278.0, footer_y - 10.0), &b_hair, 1.0, None);
+    // Responsive Divider
+    rt.DrawLine(
+        pt(l.divider_x, 46.0),
+        pt(l.divider_x, footer_y - 10.0),
+        &b_hair,
+        1.0,
+        None,
+    );
 
     // Right editor
     if let Some(zone) = st.draft.zones.get(st.selected) {
         let is_custom = matches!(zone.rule, ZoneRule::Custom { .. });
-        draw_str(rt, &d2d.font_small, "分区名称", l.name_label.d2d(), &b_ink3, 0);
+        draw_str(rt, &d2d.font_small, "名称", l.name_label.d2d(), &b_ink3, 0);
         if let Some(b_bg) = mk_brush(rt, {
             let [r, g, bl] = field_rgb(st.dark);
             [r, g, bl, 1.0]
@@ -929,7 +1062,11 @@ unsafe fn paint_editor(st: &ZoneEditorState) {
         }
         if let Some(b_bd) = mk_brush(rt, input_border(st.dark)) {
             rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: l.title_edit.d2d(), radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                &D2D1_ROUNDED_RECT {
+                    rect: l.title_edit.d2d(),
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
+                },
                 &b_bd,
                 1.0,
                 None,
@@ -939,26 +1076,50 @@ unsafe fn paint_editor(st: &ZoneEditorState) {
         draw_str(
             rt,
             &d2d.font_small,
-            "在桌面显示",
-            D2D_RECT_F { left: l.visible_toggle.l, top: l.visible_toggle.t, right: l.visible_toggle.r - 38.0, bottom: l.visible_toggle.b },
+            "桌面显示",
+            D2D_RECT_F {
+                left: l.visible_toggle.l,
+                top: l.visible_toggle.t,
+                right: (l.visible_toggle.r - 36.0).max(l.visible_toggle.l),
+                bottom: l.visible_toggle.b,
+            },
             &b_ink1,
             0,
         );
-        draw_switch(rt, l.visible_toggle.r - 32.0, l.visible_toggle.t + 4.0, zone.visible, true, &pal);
+        draw_switch(
+            rt,
+            l.visible_toggle.r - 32.0,
+            l.visible_toggle.t + 4.0,
+            zone.visible,
+            true,
+            &pal,
+        );
         if let Some(b) = mk_brush(rt, if is_custom { pal.ink_primary } else { pal.ink_muted }) {
             draw_str(
                 rt,
                 &d2d.font_small,
-                "包含文件夹",
-                D2D_RECT_F { left: l.include_toggle.l, top: l.include_toggle.t, right: l.include_toggle.r - 38.0, bottom: l.include_toggle.b },
+                "含文件夹",
+                D2D_RECT_F {
+                    left: l.include_toggle.l,
+                    top: l.include_toggle.t,
+                    right: (l.include_toggle.r - 36.0).max(l.include_toggle.l),
+                    bottom: l.include_toggle.b,
+                },
                 &b,
                 0,
             );
         }
         let include_dirs = matches!(zone.rule, ZoneRule::Custom { include_dirs: true, .. });
-        draw_switch(rt, l.include_toggle.r - 32.0, l.include_toggle.t + 4.0, include_dirs, is_custom, &pal);
+        draw_switch(
+            rt,
+            l.include_toggle.r - 32.0,
+            l.include_toggle.t + 4.0,
+            include_dirs,
+            is_custom,
+            &pal,
+        );
 
-        draw_str(rt, &d2d.font_small, "纳入规则（点击选择预设）", l.rule_label.d2d(), &b_ink3, 0);
+        draw_str(rt, &d2d.font_small, "归类规则", l.rule_label.d2d(), &b_ink3, 0);
         let presets = ZoneRule::presets();
         let active_kind = zone.rule.kind_id();
         for (idx, rect) in &l.presets {
@@ -966,10 +1127,25 @@ unsafe fn paint_editor(st: &ZoneEditorState) {
                 continue;
             };
             let active = preset.kind_id() == active_kind;
-            if let Some(b) = mk_brush(rt, if active { pal.accent } else { pal.row_selected }) {
+            let hovered = !active && st.hover == ZoneEditorClick::SetPreset(*idx);
+            let chip_bg = if active {
+                pal.accent
+            } else if hovered {
+                pal.btn_hover
+            } else {
+                pal.row_selected
+            };
+            if let Some(b) = mk_brush(rt, chip_bg) {
                 fill_box(rt, *rect, UiRadius::CONTROL, &b);
             }
-            if let Some(b) = mk_brush(rt, if active { [1.0, 1.0, 1.0, 1.0] } else { pal.ink_primary }) {
+            if let Some(b) = mk_brush(
+                rt,
+                if active {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else {
+                    pal.ink_primary
+                },
+            ) {
                 draw_str(rt, &d2d.font_small, preset.label(), rect.d2d(), &b, 2);
             }
         }
@@ -978,21 +1154,26 @@ unsafe fn paint_editor(st: &ZoneEditorState) {
             fill_box(rt, l.desc, UiRadius::ITEM, &b);
         }
         let desc_text = if is_custom {
-            "自定义规则：扩展名（留空不限）与文件名关键词（留空不限）同时生效；勾选「包含文件夹」后也会收纳目录。".to_string()
+            "扩展名与关键词共同生效，留空不限。".to_string()
         } else {
-            format!("{}。\n选择「自定义规则」可基于当前预设修改扩展名或关键词。", zone.rule.description())
+            format!("{} · 切至「自定义」可微调", zone.rule.description())
         };
         draw_str(
             rt,
             &d2d.font_wrap,
             &desc_text,
-            D2D_RECT_F { left: l.desc.l + 8.0, top: l.desc.t + 3.0, right: l.desc.r - 8.0, bottom: l.desc.b - 2.0 },
+            D2D_RECT_F {
+                left: l.desc.l + 8.0,
+                top: l.desc.t + 5.0,
+                right: l.desc.r - 8.0,
+                bottom: l.desc.b - 3.0,
+            },
             &b_ink2,
             0,
         );
         if is_custom {
-            draw_str(rt, &d2d.font_small, "扩展名（逗号或空格分隔）", l.ext_label.d2d(), &b_ink2, 0);
-            draw_str(rt, &d2d.font_small, "文件名包含关键词（逗号分隔，留空不限）", l.kw_label.d2d(), &b_ink2, 0);
+            draw_str(rt, &d2d.font_small, "扩展名（逗号/空格分隔）", l.ext_label.d2d(), &b_ink2, 0);
+            draw_str(rt, &d2d.font_small, "文件名关键词（逗号分隔）", l.kw_label.d2d(), &b_ink2, 0);
             for r in [l.ext_edit, l.kw_edit] {
                 if let Some(b_bg) = mk_brush(rt, {
                     let [r_, g_, bl] = field_rgb(st.dark);
@@ -1002,7 +1183,11 @@ unsafe fn paint_editor(st: &ZoneEditorState) {
                 }
                 if let Some(b_bd) = mk_brush(rt, input_border(st.dark)) {
                     rt.DrawRoundedRectangle(
-                        &D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                        &D2D1_ROUNDED_RECT {
+                            rect: r.d2d(),
+                            radiusX: UiRadius::CONTROL,
+                            radiusY: UiRadius::CONTROL,
+                        },
                         &b_bd,
                         1.0,
                         None,
@@ -1011,24 +1196,92 @@ unsafe fn paint_editor(st: &ZoneEditorState) {
             }
         }
 
-        draw_str(rt, &d2d.font_small, "分区内排序", l.sort_label.d2d(), &b_ink3, 0);
+        draw_str(rt, &d2d.font_small, "排序", l.sort_label.d2d(), &b_ink3, 0);
         let sort_idx = match zone.sort_order {
             ZoneSortOrder::Name => 0,
             ZoneSortOrder::ModifiedDesc => 1,
             ZoneSortOrder::SizeDesc => 2,
         };
-        draw_segmented(rt, d2d, l.sort_seg, &["名称", "修改时间", "大小"], sort_idx, &pal);
+        let hovered_sort = match st.hover {
+            ZoneEditorClick::SetSort(i) => Some(i),
+            _ => None,
+        };
+        draw_segmented(
+            rt,
+            d2d,
+            l.sort_seg,
+            &["名称", "时间", "大小"],
+            sort_idx,
+            hovered_sort,
+            &pal,
+        );
 
         let len = st.draft.zones.len();
-        draw_button(rt, d2d, l.up_btn, "上移", false, false, st.selected > 0, &pal);
-        draw_button(rt, d2d, l.down_btn, "下移", false, false, st.selected + 1 < len, &pal);
-        draw_button(rt, d2d, l.delete_btn, "删除", false, true, len > 1, &pal);
+        draw_button(
+            rt,
+            d2d,
+            l.up_btn,
+            "上移",
+            false,
+            false,
+            st.selected > 0,
+            st.hover == ZoneEditorClick::MoveUp,
+            &pal,
+        );
+        draw_button(
+            rt,
+            d2d,
+            l.down_btn,
+            "下移",
+            false,
+            false,
+            st.selected + 1 < len,
+            st.hover == ZoneEditorClick::MoveDown,
+            &pal,
+        );
+        draw_button(
+            rt,
+            d2d,
+            l.delete_btn,
+            "删除",
+            false,
+            true,
+            len > 1,
+            st.hover == ZoneEditorClick::DeleteZone,
+            &pal,
+        );
     }
 
     // Footer
-    rt.DrawLine(pt(20.0, footer_y - 10.0), pt(right, footer_y - 10.0), &b_hair, 1.0, None);
-    draw_button(rt, d2d, l.cancel_btn, "取消", false, false, true, &pal);
-    draw_button(rt, d2d, l.save_btn, "保存", true, false, true, &pal);
+    rt.DrawLine(
+        pt(l.pad_x, footer_y - 10.0),
+        pt(right, footer_y - 10.0),
+        &b_hair,
+        1.0,
+        None,
+    );
+    draw_button(
+        rt,
+        d2d,
+        l.cancel_btn,
+        "取消",
+        false,
+        false,
+        true,
+        st.hover == ZoneEditorClick::Cancel,
+        &pal,
+    );
+    draw_button(
+        rt,
+        d2d,
+        l.save_btn,
+        "保存",
+        true,
+        false,
+        true,
+        st.hover == ZoneEditorClick::Save,
+        &pal,
+    );
     let _ = b_ink3;
     let _ = rt.EndDraw(None, None);
 }
@@ -1042,7 +1295,7 @@ unsafe fn apply_click(hwnd: HWND, click: ZoneEditorClick) {
         return;
     };
     match click {
-        ZoneEditorClick::Back => {
+        ZoneEditorClick::Back | ZoneEditorClick::Cancel => {
             let parent = st.parent;
             let _ = PostMessageW(parent, WM_ZONE_EDITOR_ACTION, WPARAM(0), LPARAM(0));
             return;
@@ -1135,6 +1388,58 @@ unsafe extern "system" fn zone_editor_wnd_proc(
                 paint_editor(st);
             }
             let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if state(hwnd)
+                .map(|st| st.hover != ZoneEditorClick::None)
+                .unwrap_or(false)
+            {
+                if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(cur);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            let (cw, ch) = content_size_dip(hwnd);
+            if let Some(st) = state_mut(hwnd) {
+                if !st.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    st.tracking_mouse = true;
+                }
+                let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
+                let is_custom = st
+                    .draft
+                    .zones
+                    .get(st.selected)
+                    .map(|z| matches!(z.rule, ZoneRule::Custom { .. }))
+                    .unwrap_or(false);
+                let layout = editor_layout(&st.draft, cw, ch);
+                let next_hover = classify_click(&layout, st.draft.zones.len(), is_custom, x, y);
+                if next_hover != st.hover {
+                    st.hover = next_hover;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if let Some(st) = state_mut(hwnd) {
+                st.tracking_mouse = false;
+                if st.hover != ZoneEditorClick::None {
+                    st.hover = ZoneEditorClick::None;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
             LRESULT(0)
         }
         WM_SIZE => {
@@ -1236,25 +1541,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_fits_minimum_and_default_window_sizes() {
+    fn layout_fits_narrow_compact_and_wide_window_sizes() {
         let mut draft = DesktopZonesConfig::default();
         while draft.zones.len() < 12 {
             let _ = draft.add_custom_zone(format!("自定义 {}", draft.zones.len()));
         }
-        for (cw, ch) in [(534.0f32, 620.0f32), (594.0, 640.0), (900.0, 700.0)] {
+        for (cw, ch) in [
+            (360.0f32, 600.0f32),
+            (440.0, 600.0),
+            (534.0, 620.0),
+            (594.0, 640.0),
+            (900.0, 700.0),
+        ] {
             let l = editor_layout(&draft, cw, ch);
             assert_eq!(l.rows.len(), 12);
             assert_eq!(l.presets.len(), RULE_PRESETS_COUNT);
             let all: Vec<BoxD> = std::iter::once(l.back)
-                .chain([l.add_btn, l.restore_btn, l.title_edit, l.visible_toggle, l.include_toggle, l.desc, l.sort_seg, l.up_btn, l.down_btn, l.delete_btn, l.cancel_btn, l.save_btn])
+                .chain([
+                    l.add_btn,
+                    l.restore_btn,
+                    l.title_edit,
+                    l.visible_toggle,
+                    l.include_toggle,
+                    l.desc,
+                    l.sort_seg,
+                    l.up_btn,
+                    l.down_btn,
+                    l.delete_btn,
+                    l.cancel_btn,
+                    l.save_btn,
+                ])
                 .chain(l.rows.iter().copied())
                 .chain(l.presets.iter().map(|(_, r)| *r))
                 .collect();
             for r in all {
                 assert!(r.l >= 0.0 && r.t >= 0.0, "negative rect {r:?} at {cw}x{ch}");
-                assert!(r.r <= cw - 19.5, "right overflow {r:?} at {cw}x{ch}");
+                assert!(r.r <= cw - l.pad_x + 0.5, "right overflow {r:?} at {cw}x{ch}");
                 assert!(r.b <= ch + 0.5, "bottom overflow {r:?} at {cw}x{ch}");
             }
+            assert!(l.rows[0].r < l.divider_x && l.divider_x < l.title_edit.l);
             assert!(l.save_btn.t > l.delete_btn.b, "footer below actions");
             assert!(l.delete_btn.b < l.save_btn.t - 8.0, "no action/footer overlap");
             for pair in l.presets.windows(2) {
