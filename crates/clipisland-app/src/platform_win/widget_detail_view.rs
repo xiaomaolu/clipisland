@@ -48,7 +48,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::Controls::{SetWindowTheme, EM_SETLIMITTEXT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetDlgItem,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MoveWindow,
@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
     GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
     WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
 };
@@ -192,8 +192,8 @@ pub struct DetailLayout {
     pub radius: Option<BoxD>,
     pub body_size: Option<BoxD>,
 
-    // Content tab: theme color dots & shortcut to Style tab
-    pub theme_dots: [Option<BoxD>; 6],
+    // Content tab: theme color swatches & shortcut to Style tab
+    pub theme_dots: [Option<BoxD>; 8],
     pub theme_section_y: Option<f32>,
     pub custom_color_link: Option<BoxD>,
 
@@ -264,7 +264,7 @@ fn empty_layout(content_w: f32, content_h: f32, kind: WidgetKind) -> DetailLayou
         height: None,
         radius: None,
         body_size: None,
-        theme_dots: [None; 6],
+        theme_dots: [None; 8],
         theme_section_y: None,
         custom_color_link: None,
         sticker_header_y: None,
@@ -299,13 +299,14 @@ fn empty_layout(content_w: f32, content_h: f32, kind: WidgetKind) -> DetailLayou
     }
 }
 
-fn place_theme_dots(l: &mut DetailLayout, left: f32, right: f32, y_label: f32) {
+fn place_theme_dots(l: &mut DetailLayout, kind: WidgetKind, left: f32, right: f32, y_label: f32) {
     l.theme_section_y = Some(y_label);
     l.custom_color_link = Some(b(right - 78.0, y_label - 1.0, right, y_label + 17.0));
+    let count = theme_presets_for(kind).len().min(8);
     let dot_d = 24.0;
-    let gap = 11.0;
+    let gap = if count > 6 { 10.0 } else { 11.0 };
     let y = y_label + 24.0;
-    for i in 0..6 {
+    for i in 0..count {
         let dl = left + i as f32 * (dot_d + gap);
         l.theme_dots[i] = Some(b(dl, y, dl + dot_d, y + dot_d));
     }
@@ -328,7 +329,7 @@ pub fn detail_layout_w(
             WidgetKind::Text => {
                 l.title = Some(b(left, 76.0, right, 106.0));
                 l.body = Some(b(left, 134.0, right, 274.0));
-                place_theme_dots(&mut l, left, right, 292.0);
+                place_theme_dots(&mut l, cfg.kind, left, right, 292.0);
                 let sy = 358.0;
                 l.sticker_header_y = Some(sy);
                 if !cfg.elements.is_empty() {
@@ -351,7 +352,7 @@ pub fn detail_layout_w(
             WidgetKind::StickyNote => {
                 l.title = Some(b(left, 76.0, right, 106.0));
                 l.body = Some(b(left, 134.0, right, 364.0));
-                place_theme_dots(&mut l, left, right, 384.0);
+                place_theme_dots(&mut l, cfg.kind, left, right, 384.0);
             }
             WidgetKind::Weather => {
                 l.weather_city = Some(b(left, 76.0, right - 64.0, 106.0));
@@ -363,7 +364,7 @@ pub fn detail_layout_w(
                 l.weather_details = Some(b(left + 12.0, card_t, right - 12.0, card_t + row_h));
                 l.weather_forecast =
                     Some(b(left + 12.0, card_t + row_h, right - 12.0, card_t + row_h * 2.0));
-                place_theme_dots(&mut l, left, right, card_t + row_h * 2.0 + 22.0);
+                place_theme_dots(&mut l, cfg.kind, left, right, card_t + row_h * 2.0 + 22.0);
             }
             WidgetKind::SystemMonitor => {
                 l.title = Some(b(left, 76.0, right, 106.0));
@@ -374,7 +375,7 @@ pub fn detail_layout_w(
                     let y = card_t + i as f32 * row_h;
                     l.sys_switches[i] = Some(b(left + 12.0, y, right - 12.0, y + row_h));
                 }
-                place_theme_dots(&mut l, left, right, card_t + row_h * 5.0 + 20.0);
+                place_theme_dots(&mut l, cfg.kind, left, right, card_t + row_h * 5.0 + 20.0);
             }
             WidgetKind::Network => {
                 // 3x3 clean clickable pill chips
@@ -430,7 +431,7 @@ pub fn detail_layout_w(
                 }
                 let card_b = cur + 6.0;
                 l.net_group_card = Some(b(left, card_t, right, card_b));
-                place_theme_dots(&mut l, left, right, card_b + 14.0);
+                place_theme_dots(&mut l, cfg.kind, left, right, card_b + 14.0);
             }
         },
         DetailSubTab::Style => {
@@ -980,7 +981,7 @@ pub fn toggle_element_flag(draft: &mut DesktopWidgetConfig, which: usize) -> boo
     true
 }
 
-fn theme_presets_for(kind: WidgetKind) -> &'static [(&'static str, &'static str, &'static str, &'static str, &'static str); 6] {
+fn theme_presets_for(kind: WidgetKind) -> &'static [(&'static str, &'static str, &'static str, &'static str, &'static str)] {
     if kind.is_sticky_note() {
         &STICKY_NOTE_PRESETS
     } else {
@@ -1237,53 +1238,47 @@ unsafe fn draw_theme_dots(
     let b_ring_acc = mk_brush(rt, pal.accent);
     let b_dot_bd = mk_brush(rt, [0.50, 0.50, 0.50, 0.34]);
 
-    for (i, &(_, bg_hex, _, _, ac_hex)) in presets.iter().enumerate() {
+    for (i, &(_, bg_hex, _, _, _)) in presets.iter().enumerate() {
         let Some(dr) = l.theme_dots[i] else { continue };
-        let cx = (dr.l + dr.r) * 0.5;
-        let cy = (dr.t + dr.b) * 0.5;
-        let rad = dr.w().min(dr.h()) * 0.5;
         let active = cur_bg == bg_hex.to_ascii_uppercase();
+        let rad = 6.0;
 
         if active {
+            let outer = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: dr.l - 2.5,
+                    top: dr.t - 2.5,
+                    right: dr.r + 2.5,
+                    bottom: dr.b + 2.5,
+                },
+                radiusX: rad + 2.0,
+                radiusY: rad + 2.0,
+            };
             if let Some(ref b_acc) = b_ring_acc {
-                rt.DrawEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rad + 3.0, radiusY: rad + 3.0 },
-                    b_acc,
-                    1.8,
-                    None,
-                );
+                rt.DrawRoundedRectangle(&outer, b_acc, 1.8, None);
             }
+            let gap = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: dr.l - 1.0,
+                    top: dr.t - 1.0,
+                    right: dr.r + 1.0,
+                    bottom: dr.b + 1.0,
+                },
+                radiusX: rad + 0.8,
+                radiusY: rad + 0.8,
+            };
             if let Some(ref b_gap) = b_ring_gap {
-                rt.DrawEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rad + 1.2, radiusY: rad + 1.2 },
-                    b_gap,
-                    1.6,
-                    None,
-                );
+                rt.DrawRoundedRectangle(&gap, b_gap, 1.4, None);
             }
         }
 
-        let bg_rgb = parse_hex_color(bg_hex).unwrap_or([0.2, 0.22, 0.25]);
-        let el = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rad, radiusY: rad };
+        let bg_rgb = parse_hex_color(bg_hex).unwrap_or([0.14, 0.15, 0.18]);
+        let rr = D2D1_ROUNDED_RECT { rect: dr.d2d(), radiusX: rad, radiusY: rad };
         if let Some(b_bg) = mk_brush(rt, [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0]) {
-            rt.FillEllipse(&el, &b_bg);
+            rt.FillRoundedRectangle(&rr, &b_bg);
         }
         if let Some(ref b_bd) = b_dot_bd {
-            rt.DrawEllipse(&el, b_bd, 1.0, None);
-        }
-
-        // Tiny accent indicator dot at bottom-right
-        let ac_rgb = parse_hex_color(ac_hex).unwrap_or([0.22, 0.65, 0.98]);
-        let sub = D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: cx + rad * 0.62, y: cy + rad * 0.62 },
-            radiusX: 3.4,
-            radiusY: 3.4,
-        };
-        if let Some(b_ac) = mk_brush(rt, [ac_rgb[0], ac_rgb[1], ac_rgb[2], 1.0]) {
-            rt.FillEllipse(&sub, &b_ac);
-        }
-        if let Some(b_ac_bd) = mk_brush(rt, [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0]) {
-            rt.DrawEllipse(&sub, &b_ac_bd, 1.0, None);
+            rt.DrawRoundedRectangle(&rr, b_bd, 1.0, None);
         }
     }
 }
@@ -2753,6 +2748,18 @@ unsafe extern "system" fn detail_wnd_proc(
             }
             apply_click(hwnd, click);
             LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if (wparam.0 & 0xFFFF) as u32 == VK_ESCAPE.0 as u32 {
+                let open_dd = state(hwnd).and_then(|st| st.open_dropdown);
+                if open_dd.is_some() {
+                    apply_click(hwnd, DetailClick::CloseDropdown);
+                } else {
+                    apply_click(hwnd, DetailClick::Back);
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;

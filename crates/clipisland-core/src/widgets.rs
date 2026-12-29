@@ -30,16 +30,16 @@ pub const WIDGET_MAX_TITLE_CHARS: usize = 80;
 pub const WIDGET_MAX_BODY_CHARS: usize = 4000;
 pub const MAX_WIDGET_ELEMENTS: usize = 24;
 
-pub const WIDGET_DEFAULT_BG: &str = "#2B2D31";
-pub const WIDGET_DEFAULT_TITLE_COLOR: &str = "#C3C8D0";
-pub const WIDGET_DEFAULT_TEXT_COLOR: &str = "#F5F6F7";
-pub const WIDGET_DEFAULT_ACCENT_COLOR: &str = "#5FE3A1";
+pub const WIDGET_DEFAULT_BG: &str = "#141518";
+pub const WIDGET_DEFAULT_TITLE_COLOR: &str = "#8B919E";
+pub const WIDGET_DEFAULT_TEXT_COLOR: &str = "#F4F5F7";
+pub const WIDGET_DEFAULT_ACCENT_COLOR: &str = "#5B9BF8";
 pub const WIDGET_DEFAULT_OPACITY: f32 = 1.0;
 pub const WIDGET_DEFAULT_TITLE_SIZE: f32 = 13.0;
 pub const WIDGET_DEFAULT_BODY_SIZE: f32 = 28.0;
 pub const WIDGET_DEFAULT_WIDTH: i32 = 360;
 pub const WIDGET_DEFAULT_HEIGHT: i32 = 160;
-pub const WIDGET_DEFAULT_CORNER: i32 = 14;
+pub const WIDGET_DEFAULT_CORNER: i32 = 16;
 pub const WIDGET_DEFAULT_TITLE: &str = "自定义文本";
 pub const WIDGET_DEFAULT_BODY: &str = "在这里输入你想放在桌面上的文字";
 
@@ -341,25 +341,27 @@ fn default_true_widget() -> bool {
     true
 }
 
-/// Curated paper color presets for Sticky Note desktop cards: `(label, bg, title, text, accent)`.
+/// Curated pure flat matte paper presets for Sticky Note desktop cards: `(label, bg, title, text, accent)`.
 pub const STICKY_NOTE_PRESETS: [(&str, &str, &str, &str, &str); 6] = [
-    ("暖黄", "#FFF6C8", "#7A5B14", "#2D2512", "#E59A1A"),
-    ("薄荷", "#DCFCE7", "#166534", "#142E1F", "#10B981"),
-    ("晴空", "#DBEAFE", "#1E40AF", "#16243E", "#3B82F6"),
-    ("薰衣草", "#EDE9FE", "#5B21B6", "#231942", "#8B5CF6"),
-    ("樱粉", "#FCE7F3", "#9D174D", "#3B1728", "#EC4899"),
-    ("暗夜", "#2A2D34", "#B8C0CC", "#F3F4F6", "#FBBF24"),
+    ("米黄", "#FDF8E1", "#82661E", "#262012", "#C77D10"),
+    ("淡青", "#EEF9F2", "#236847", "#14291F", "#178F5B"),
+    ("雾蓝", "#EFF5FD", "#2C518C", "#162338", "#2F6BC9"),
+    ("薰衣草", "#F4F1FC", "#5B3B96", "#221936", "#7C5CE0"),
+    ("浅粉", "#FCF1F6", "#943A60", "#331723", "#CE4B82"),
+    ("碳墨", "#1A1B1F", "#9399A6", "#F2F3F5", "#E0A82E"),
 ];
 
-/// Curated color themes for standard desktop cards (Text / Weather / SystemMonitor / Network):
+/// Curated pure flat architectural palettes for standard desktop cards (Text / Weather / SystemMonitor / Network):
 /// `(label, bg, title, text, accent)`.
-pub const CARD_THEME_PRESETS: [(&str, &str, &str, &str, &str); 6] = [
-    ("曜石黑", "#22252B", "#B8C0CC", "#F5F7FA", "#38BDF8"),
-    ("纯净白", "#FFFFFF", "#64748B", "#0F172A", "#1D64D8"),
-    ("深海蓝", "#1B2538", "#9FB3D1", "#F8FAFC", "#FFB84D"),
-    ("森雾绿", "#1A2B26", "#9EC2B5", "#F0FDF4", "#34D399"),
-    ("暮色紫", "#262038", "#C4B5FD", "#FAF5FF", "#A78BFA"),
-    ("暖米纸", "#FAF6EE", "#8C7456", "#2C241B", "#D97706"),
+pub const CARD_THEME_PRESETS: [(&str, &str, &str, &str, &str); 8] = [
+    ("曜石黑", "#141518", "#8B919E", "#F4F5F7", "#5B9BF8"),
+    ("纯白瓷", "#FFFFFF", "#6D7482", "#111318", "#2563EB"),
+    ("深海靛", "#121A2B", "#8FA0BC", "#F4F7FB", "#E7B474"),
+    ("松柏绿", "#131E1A", "#84A096", "#EEF5F1", "#52C79A"),
+    ("亚麻纸", "#F8F5EF", "#7D7265", "#1F1C18", "#C25630"),
+    ("深焙咖", "#1B1714", "#9E9082", "#F5EFE8", "#DCA05D"),
+    ("冷岩灰", "#F3F5F8", "#697182", "#141821", "#4F46E5"),
+    ("墨紫灰", "#1B151F", "#A394AC", "#F7F3F9", "#E78C59"),
 ];
 
 impl Default for DesktopWidgetConfig {
@@ -443,31 +445,31 @@ impl DesktopWidgetConfig {
             }
             WidgetKind::Weather => {
                 cfg.width = 296;
-                cfg.height = 212;
-                cfg.bg_color = "#1E2636".into();
-                cfg.title_color = "#B7C6DF".into();
-                cfg.text_color = "#F8FAFC".into();
-                cfg.accent_color = "#FFB84D".into();
+                cfg.height = 224;
+                cfg.bg_color = "#121A2B".into();
+                cfg.title_color = "#8FA0BC".into();
+                cfg.text_color = "#F4F7FB".into();
+                cfg.accent_color = "#E7B474".into();
                 cfg.body_size = 38.0;
             }
             WidgetKind::StickyNote => {
                 let (_, bg, tc, tx, ac) = STICKY_NOTE_PRESETS[index % STICKY_NOTE_PRESETS.len()];
-                cfg.width = 256;
+                cfg.width = 272;
                 cfg.height = 240;
                 cfg.bg_color = bg.into();
                 cfg.title_color = tc.into();
                 cfg.text_color = tx.into();
                 cfg.accent_color = ac.into();
-                cfg.body_size = 14.0;
+                cfg.body_size = 13.5;
             }
             WidgetKind::SystemMonitor => {
-                cfg.width = 324;
-                cfg.height = 248;
-                cfg.bg_color = "#22252C".into();
-                cfg.title_color = "#B9C2D0".into();
-                cfg.text_color = "#F3F5F8".into();
-                cfg.accent_color = "#38BDF8".into();
-                cfg.body_size = 22.0;
+                cfg.width = 328;
+                cfg.height = 236;
+                cfg.bg_color = "#141518".into();
+                cfg.title_color = "#8B919E".into();
+                cfg.text_color = "#F4F5F7".into();
+                cfg.accent_color = "#5B9BF8".into();
+                cfg.body_size = 24.0;
             }
             WidgetKind::Text => {}
         }
