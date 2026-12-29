@@ -313,12 +313,12 @@ impl IslandAnimState {
         let dt = dt_secs.clamp(0.001, 0.05);
         let mut active = false;
 
-        // macOS Dynamic Island spring: slight 1.2% organic bounce on expand (zeta ~ 0.89),
-        // crisp critically-damped retract on collapse (zeta ~ 1.0, zero bounce).
+        // Critically-damped macOS Dynamic Island spring: fast, silky organic glide with zero
+        // overshoot blank-gap against fixed expanded content bounds.
         let (exp_k, exp_d) = if self.expand_target > 0.5 {
-            (310.0, 31.8)
+            (360.0, 38.0)
         } else {
-            (480.0, 44.0)
+            (500.0, 44.8)
         };
         active |= step_spring(
             &mut self.expand_t,
@@ -327,15 +327,15 @@ impl IslandAnimState {
             dt,
             exp_k,
             exp_d,
-            -0.01,
-            1.025,
+            0.0,
+            1.0,
         );
 
         // Live-Activity transient toast pill spring
         let (toast_k, toast_d) = if self.toast_target > 0.5 {
-            (360.0, 35.0)
+            (380.0, 39.0)
         } else {
-            (460.0, 43.0)
+            (480.0, 43.8)
         };
         active |= step_spring(
             &mut self.toast_t,
@@ -345,14 +345,14 @@ impl IslandAnimState {
             toast_k,
             toast_d,
             0.0,
-            1.02,
+            1.0,
         );
 
         // Live-Activity Windows notification banner pill spring
         let (notif_k, notif_d) = if self.notif_banner_target > 0.5 {
-            (340.0, 33.5)
+            (360.0, 38.0)
         } else {
-            (440.0, 42.0)
+            (460.0, 42.9)
         };
         active |= step_spring(
             &mut self.notif_banner_t,
@@ -362,26 +362,50 @@ impl IslandAnimState {
             notif_k,
             notif_d,
             0.0,
-            1.02,
+            1.0,
         );
 
-        // Subtle hover breathing on compact icon pill
-        active |= step_spring(
-            &mut self.pill_hover_t,
-            &mut self.pill_hover_vel,
-            self.pill_hover_target,
-            dt,
-            420.0,
-            40.0,
-            0.0,
-            1.015,
-        );
+        // Freeze pill hover & cue while actively expanding so the collapsed base width never
+        // pulls backwards mid-morph; silently reset them once expansion finishes.
+        if self.expand_target > 0.5 {
+            if self.expand_t >= 0.995 {
+                self.pill_hover_t = 0.0;
+                self.pill_hover_vel = 0.0;
+                self.pill_hover_target = 0.0;
+                self.cue_t = 0.0;
+                self.cue_target = 0.0;
+                self.dwell_progress = 0.0;
+            }
+        } else {
+            // Single unified critically-damped hover/cue breathing spring on collapsed pill
+            active |= step_spring(
+                &mut self.pill_hover_t,
+                &mut self.pill_hover_vel,
+                self.pill_hover_target,
+                dt,
+                400.0,
+                40.0,
+                0.0,
+                1.0,
+            );
+
+            // Top hot-zone dwell glow cue (hidden blue bar & inner pill dwell rim)
+            let cue_speed = if self.cue_target > self.cue_t {
+                1.0 / 0.13
+            } else {
+                1.0 / 0.16
+            };
+            active |= move_towards(&mut self.cue_t, self.cue_target, cue_speed * dt);
+            if self.cue_target <= 0.001 && self.dwell_progress > 0.001 {
+                active |= move_towards(&mut self.dwell_progress, 0.0, (1.0 / 0.14) * dt);
+            }
+        }
 
         // Preview popover slide + fade spring
         let (prev_k, prev_d) = if self.preview_target > 0.5 {
-            (380.0, 38.0)
+            (380.0, 39.0)
         } else {
-            (500.0, 45.0)
+            (500.0, 44.8)
         };
         active |= step_spring(
             &mut self.preview_t,
@@ -391,19 +415,8 @@ impl IslandAnimState {
             prev_k,
             prev_d,
             0.0,
-            1.01,
+            1.0,
         );
-
-        // Top hot-zone micro-cue
-        let cue_speed = if self.cue_target > self.cue_t {
-            1.0 / 0.13
-        } else {
-            1.0 / 0.18
-        };
-        active |= move_towards(&mut self.cue_t, self.cue_target, cue_speed * dt);
-        if self.cue_target <= 0.001 && self.dwell_progress > 0.001 {
-            active |= move_towards(&mut self.dwell_progress, 0.0, (1.0 / 0.15) * dt);
-        }
 
         // Selection highlight glide
         if let Some(target_y) = sel_target_y {
@@ -460,6 +473,10 @@ impl IslandAnimState {
             Some(sc) if self.scroll_visual_initialized => (sc - self.scroll_visual).abs() >= 0.004,
             _ => false,
         };
+        let pill_active = self.expand_target <= 0.5
+            && (spring_active(self.pill_hover_t, self.pill_hover_vel, self.pill_hover_target)
+                || (self.cue_t - self.cue_target).abs() > 0.001
+                || (self.cue_target <= 0.001 && self.dwell_progress > 0.001));
         spring_active(self.expand_t, self.expand_vel, self.expand_target)
             || spring_active(self.toast_t, self.toast_vel, self.toast_target)
             || spring_active(
@@ -467,29 +484,27 @@ impl IslandAnimState {
                 self.notif_banner_vel,
                 self.notif_banner_target,
             )
-            || spring_active(self.pill_hover_t, self.pill_hover_vel, self.pill_hover_target)
+            || pill_active
             || spring_active(self.preview_t, self.preview_vel, self.preview_target)
-            || (self.cue_t - self.cue_target).abs() > 0.001
-            || (self.cue_target <= 0.001 && self.dwell_progress > 0.001)
             || sel_moving
             || scroll_moving
     }
 
-    /// Physical spring progress for geometry morphing (allows subtle ~1.2% overshoot on expand).
+    /// Physical spring progress for geometry morphing (critically damped in `0.0..=1.0`).
     pub fn eased_expand(&self) -> f32 {
-        self.expand_t.clamp(0.0, 1.025)
+        self.expand_t.clamp(0.0, 1.0)
     }
 
     pub fn eased_toast(&self) -> f32 {
-        self.toast_t.clamp(0.0, 1.02)
+        self.toast_t.clamp(0.0, 1.0)
     }
 
     pub fn eased_notif_banner(&self) -> f32 {
-        self.notif_banner_t.clamp(0.0, 1.02)
+        self.notif_banner_t.clamp(0.0, 1.0)
     }
 
     pub fn eased_pill_hover(&self) -> f32 {
-        self.pill_hover_t.clamp(0.0, 1.015)
+        self.pill_hover_t.clamp(0.0, 1.0)
     }
 
     pub fn eased_cue(&self) -> f32 {
@@ -497,7 +512,70 @@ impl IslandAnimState {
     }
 
     pub fn eased_preview(&self) -> f32 {
-        self.preview_t.clamp(0.0, 1.01)
+        self.preview_t.clamp(0.0, 1.0)
+    }
+
+    /// Collapsed pill content opacity (`0.0` once `expand >= 0.22`) — never overlaps expanded panel content.
+    pub fn collapsed_content_alpha(&self) -> f32 {
+        let e = self.eased_expand();
+        if e >= 0.22 {
+            0.0
+        } else {
+            let t = (1.0 - e / 0.22).clamp(0.0, 1.0);
+            t * t
+        }
+    }
+
+    /// Expanded panel content opacity (`0.0` until `expand > 0.26`) — strictly after collapsed content fades out.
+    pub fn expanded_content_alpha(&self) -> f32 {
+        let e = self.eased_expand();
+        if e <= 0.26 {
+            0.0
+        } else {
+            ease_out_cubic(((e - 0.26) / 0.56).clamp(0.0, 1.0))
+        }
+    }
+
+    /// Hidden-mode top blue edge bar opacity (dissolves cleanly before the emerging island panel takes over).
+    pub fn edge_bar_alpha(&self) -> f32 {
+        let m = self.eased_expand().max(self.eased_notif_banner());
+        if m >= 0.14 {
+            0.0
+        } else {
+            let t = (1.0 - m / 0.14).clamp(0.0, 1.0);
+            t * t
+        }
+    }
+
+    /// Hidden-mode island surface fade-in (emerges smoothly out of the top edge bar without overlap).
+    pub fn hidden_panel_alpha(&self) -> f32 {
+        let m = self.eased_expand().max(self.eased_notif_banner());
+        if m <= 0.08 {
+            0.0
+        } else {
+            ease_out_cubic(((m - 0.08) / 0.34).clamp(0.0, 1.0))
+        }
+    }
+
+    /// Live telemetry text opacity inside the collapsed pill — strictly disjoint from transient toast text.
+    pub fn pill_live_alpha(&self) -> f32 {
+        let t = self.eased_toast();
+        if t >= 0.35 {
+            0.0
+        } else {
+            let k = (1.0 - t / 0.35).clamp(0.0, 1.0);
+            k * k
+        }
+    }
+
+    /// Transient toast label opacity inside the collapsed pill — fades in strictly after live telemetry clears.
+    pub fn pill_toast_alpha(&self) -> f32 {
+        let t = self.eased_toast();
+        if t <= 0.40 {
+            0.0
+        } else {
+            ease_out_cubic(((t - 0.40) / 0.45).clamp(0.0, 1.0))
+        }
     }
 }
 
@@ -859,7 +937,8 @@ impl IslandUiModel {
         Some(self.list_top_y(paused, fullscreen) + rel as f32 * Self::ROW_HEIGHT)
     }
 
-    /// Updates live telemetry text displayed on the collapsed island pill and computes its snug width.
+    /// Updates live telemetry text displayed on the collapsed island pill and computes its stable
+    /// quantized width so 1-second numeric fluctuations never jitter the pill horizontally.
     pub fn set_pill_live_text(&mut self, text: Option<String>) -> bool {
         let normalized = text.filter(|s| !s.trim().is_empty());
         if self.pill_live_text == normalized {
@@ -871,7 +950,17 @@ impl IslandUiModel {
                     .chars()
                     .map(|c| if c.is_ascii() { 1.0 } else { 1.75 })
                     .sum();
-                (50.0 + visual_units * 6.8).clamp(124.0, 224.0)
+                let raw = (52.0 + visual_units * 6.8).clamp(132.0, 224.0);
+                // Quantize into clean 24px width tiers so e.g. "CPU 9%" -> "CPU 12%" stays rock-steady.
+                if raw <= 144.0 {
+                    144.0
+                } else if raw <= 168.0 {
+                    168.0
+                } else if raw <= 196.0 {
+                    196.0
+                } else {
+                    224.0
+                }
             }
             None => Self::PILL_ICON_WIDTH as f32,
         };
@@ -884,7 +973,7 @@ impl IslandUiModel {
         let e = self.anim.eased_expand();
         let has_live = self.pill_live_text.is_some();
         let base_w = if has_live {
-            self.pill_live_width.clamp(124.0, 224.0)
+            self.pill_live_width.clamp(132.0, 224.0)
         } else {
             Self::PILL_ICON_WIDTH as f32
         };
@@ -893,20 +982,13 @@ impl IslandUiModel {
         } else {
             Self::PILL_HOVER_WIDTH as f32
         };
-        let hover_w = lerp(
-            base_w,
-            hover_target_w,
-            self.anim.eased_pill_hover().max(self.anim.cue_t),
-        );
+        let hover_e = self.anim.eased_pill_hover();
+        let hover_w = lerp(base_w, hover_target_w, hover_e);
         let toast_target_w = (Self::PILL_TOAST_WIDTH as f32).max(base_w);
         let toast_w = lerp(hover_w, toast_target_w, self.anim.eased_toast());
         let notif_e = self.anim.eased_notif_banner();
         let collapsed_w = lerp(toast_w, Self::PILL_NOTIF_WIDTH as f32, notif_e);
-        let base_h = lerp(
-            Self::PILL_HEIGHT as f32,
-            Self::PILL_HEIGHT as f32 + 2.0,
-            self.anim.eased_pill_hover().max(self.anim.cue_t),
-        );
+        let base_h = lerp(Self::PILL_HEIGHT as f32, Self::PILL_HEIGHT as f32 + 2.0, hover_e);
         let collapsed_h = lerp(base_h, Self::PILL_NOTIF_HEIGHT as f32, notif_e);
 
         let (ew, eh) = self.expanded_size();
@@ -1689,5 +1771,33 @@ mod tests {
         }
         assert!((anim.scroll_visual - 4.0).abs() < 0.01);
         assert!(!anim.is_animating_with_scroll(None, Some(4.0)));
+    }
+
+    #[test]
+    fn crossfade_phases_never_overlap_and_pill_width_is_quantized() {
+        let mut anim = IslandAnimState::default();
+        for step in 0..=100 {
+            let t = step as f32 / 100.0;
+            anim.expand_t = t;
+            anim.toast_t = t;
+            // Collapsed pill content and expanded panel content must NEVER overlap.
+            assert!(
+                !(anim.collapsed_content_alpha() > 0.0 && anim.expanded_content_alpha() > 0.0),
+                "collapsed & expanded content overlapped at expand_t={t}"
+            );
+            // Live telemetry text and transient toast text must NEVER overlap.
+            assert!(
+                !(anim.pill_live_alpha() > 0.0 && anim.pill_toast_alpha() > 0.0),
+                "live telemetry & toast overlapped at toast_t={t}"
+            );
+        }
+
+        // Quantized telemetry width stays rock-steady across single-digit vs two-digit CPU swings.
+        let mut ui = IslandUiModel::default();
+        assert!(ui.set_pill_live_text(Some("CPU 9% · 内存 42%".into())));
+        let w1 = ui.current_island_size().0;
+        assert!(ui.set_pill_live_text(Some("CPU 18% · 内存 42%".into())));
+        let w2 = ui.current_island_size().0;
+        assert_eq!(w1, w2);
     }
 }

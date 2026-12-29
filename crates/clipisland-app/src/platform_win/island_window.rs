@@ -1340,12 +1340,14 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
     rt.ui.caret_visible = true;
     rt.ui.anim.expand_target = 1.0;
     rt.ui.anim.toast_target = 0.0;
+    rt.ui.anim.toast_t = 0.0;
+    rt.ui.anim.toast_vel = 0.0;
     rt.ui.anim.notif_banner_target = 0.0;
     rt.ui.anim.notif_banner_t = 0.0;
+    rt.ui.anim.notif_banner_vel = 0.0;
     rt.ui.active_banner = None;
     rt.ui.anim.pill_hover_target = 0.0;
     rt.ui.anim.cue_target = 0.0;
-    rt.ui.anim.dwell_progress = 0.0;
     rt.ui.toast_message = None;
     rt.trigger.set_visibility(IslandVisibility::Expanded);
     restart_results(rt);
@@ -2150,32 +2152,27 @@ unsafe extern "system" fn wnd_proc(
                             && y <= wr.bottom - pad_bot
                     };
 
-                    // Gentle breathing hover when cursor rests on the compact icon pill
-                    if rt.ui.visibility == IslandVisibility::Pill {
-                        let next_hover = if inside { 1.0 } else { 0.0 };
-                        if (rt.ui.anim.pill_hover_target - next_hover).abs() > 0.01 {
-                            rt.ui.anim.pill_hover_target = next_hover;
-                            ensure_anim_timer(rt);
+                    if rt.ui.visibility == IslandVisibility::Expanded {
+                        if !inside {
+                            // Cursor left the expanded island/preview completely: start auto-collapse countdown
+                            if !rt.ui.preview_pinned && rt.ui.search_query.is_empty() {
+                                set_trigger_timer_active(rt, true);
+                            }
+                            if rt.ui.hover != HoverTarget::None {
+                                rt.ui.hover = HoverTarget::None;
+                                render_and_present(rt);
+                            }
+                            if rt.ui.hover_preview_candidate.is_some() {
+                                let _ = KillTimer(hwnd, TIMER_HOVER_PREVIEW_OPEN);
+                                rt.ui.hover_preview_candidate = None;
+                            }
+                            if rt.ui.preview_open && rt.ui.preview_from_hover && !rt.ui.preview_pinned {
+                                let _ = SetTimer(hwnd, TIMER_HOVER_PREVIEW_CLOSE, 160, None);
+                            }
+                        } else {
+                            // Cursor back inside expanded panel: pause trigger countdown timer
+                            set_trigger_timer_active(rt, false);
                         }
-                    } else if !inside {
-                        // Cursor left the expanded island/preview completely: start auto-collapse countdown
-                        if !rt.ui.preview_pinned && rt.ui.search_query.is_empty() {
-                            set_trigger_timer_active(rt, true);
-                        }
-                        if rt.ui.hover != HoverTarget::None {
-                            rt.ui.hover = HoverTarget::None;
-                            render_and_present(rt);
-                        }
-                        if rt.ui.hover_preview_candidate.is_some() {
-                            let _ = KillTimer(hwnd, TIMER_HOVER_PREVIEW_OPEN);
-                            rt.ui.hover_preview_candidate = None;
-                        }
-                        if rt.ui.preview_open && rt.ui.preview_from_hover && !rt.ui.preview_pinned {
-                            let _ = SetTimer(hwnd, TIMER_HOVER_PREVIEW_CLOSE, 160, None);
-                        }
-                    } else {
-                        // Cursor back inside expanded panel: pause trigger countdown timer
-                        set_trigger_timer_active(rt, false);
                     }
 
                     if rt.trigger_overlay_open {
@@ -2205,18 +2202,21 @@ unsafe extern "system" fn wnd_proc(
                         TriggerAction::ShowMicroCue => {
                             rt.active_monitor = mon_rect;
                             set_trigger_timer_active(rt, true);
-                            if !should_show_collapsed_surface(rt) {
-                                return;
+                            if should_show_collapsed_surface(rt) {
+                                rt.ui.anim.cue_target = 1.0;
+                                rt.ui.anim.dwell_progress = rt.trigger.dwell_progress(now);
+                                if rt.engine.config().trigger.show_icon {
+                                    rt.ui.anim.pill_hover_target = 1.0;
+                                }
+                                ensure_anim_timer(rt);
                             }
-                            rt.ui.anim.cue_target = 1.0;
-                            rt.ui.anim.dwell_progress = rt.trigger.dwell_progress(now);
-                            ensure_anim_timer(rt);
                         }
                         TriggerAction::HideMicroCue => {
                             rt.ui.anim.cue_target = 0.0;
                             rt.ui.anim.dwell_progress = 0.0;
                             if rt.ui.visibility == IslandVisibility::Pill {
                                 set_trigger_timer_active(rt, false);
+                                rt.ui.anim.pill_hover_target = if inside { 1.0 } else { 0.0 };
                             }
                             ensure_anim_timer(rt);
                         }
@@ -2226,8 +2226,19 @@ unsafe extern "system" fn wnd_proc(
                         }
                         TriggerAction::CollapseToPill => collapse_to_pill(rt),
                         TriggerAction::None => {
-                            if rt.ui.visibility == IslandVisibility::Pill && rt.ui.anim.cue_target > 0.5 {
-                                rt.ui.anim.dwell_progress = rt.trigger.dwell_progress(now);
+                            if rt.ui.visibility == IslandVisibility::Pill {
+                                if rt.ui.anim.cue_target > 0.5 {
+                                    rt.ui.anim.dwell_progress = rt.trigger.dwell_progress(now);
+                                }
+                                let next_hover = if inside || rt.ui.anim.cue_target > 0.5 {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                if (rt.ui.anim.pill_hover_target - next_hover).abs() > 0.01 {
+                                    rt.ui.anim.pill_hover_target = next_hover;
+                                    ensure_anim_timer(rt);
+                                }
                             }
                         }
                     }
@@ -2480,6 +2491,8 @@ unsafe extern "system" fn wnd_proc(
                     configure_net_monitor(rt);
                     if refresh_pill_live_telemetry(rt)
                         && rt.ui.visibility == IslandVisibility::Pill
+                        && rt.ui.anim.expand_t <= 0.005
+                        && !rt.anim_timer_running
                         && rt.ui.anim.toast_t < 0.05
                         && !rt.ui.has_active_notif_banner()
                     {
@@ -2496,6 +2509,8 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(rt) = slot.borrow_mut().as_mut() {
                     if refresh_pill_live_telemetry(rt)
                         && rt.ui.visibility == IslandVisibility::Pill
+                        && rt.ui.anim.expand_t <= 0.005
+                        && !rt.anim_timer_running
                         && rt.ui.anim.toast_t < 0.05
                         && !rt.ui.has_active_notif_banner()
                     {
@@ -2512,6 +2527,8 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(rt) = slot.borrow_mut().as_mut() {
                     if refresh_pill_live_telemetry(rt)
                         && rt.ui.visibility == IslandVisibility::Pill
+                        && rt.ui.anim.expand_t <= 0.005
+                        && !rt.anim_timer_running
                         && rt.ui.anim.toast_t < 0.05
                         && !rt.ui.has_active_notif_banner()
                     {
@@ -2592,6 +2609,17 @@ unsafe extern "system" fn wnd_proc(
                     let now = Instant::now();
                     let dt = (now - rt.last_anim_instant).as_secs_f32();
                     rt.last_anim_instant = now;
+                    // Frame-exact dwell-to-expand on the VSync cadence (no 36ms WM_TIMER stall).
+                    if rt.ui.visibility == IslandVisibility::Pill && rt.ui.anim.cue_target > 0.5 {
+                        let now_ms = rt.boot_instant.elapsed().as_millis() as u64;
+                        if matches!(rt.trigger.on_tick(0, now_ms), TriggerAction::Expand { .. }) {
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            rt.active_monitor = monitor_for_point(pt).0;
+                            expand_island(rt, false);
+                            return;
+                        }
+                    }
                     let paused = rt.engine.is_paused();
                     let fs = rt.engine.runtime_state().fullscreen_detected;
                     let sel_y = rt.ui.selected_row_target_y(paused, fs);
@@ -4380,27 +4408,37 @@ fn render_and_present(app: &mut AppRuntime) {
     let inset = app.ui.panel_inset();
     let window_left = panel_left - (inset * scale).round() as i32;
     let dst_x = mr.left + window_left.clamp(-pad, (mon_w - pw_px + pad).max(-pad));
-    let cue_nudge_px = if hidden_icon_mode {
-        0
-    } else {
-        (app.ui.anim.cue_t * 2.5 * scale).round() as i32
-    };
-    let dst_y = mr.top + cue_nudge_px;
+    // Keep HWND Y rock-steady at monitor top; never shift window by integer pixels on hover/cue.
+    let dst_y = mr.top;
 
-    let ox = IslandUiModel::SHADOW_PAD_X as f32 + inset;
-    let oy = IslandUiModel::SHADOW_PAD_TOP as f32;
     let expand_e = app.ui.anim.eased_expand();
     let prev_e = app.ui.anim.eased_preview();
+    let hidden_fade = if hidden_icon_mode {
+        app.ui.anim.hidden_panel_alpha()
+    } else {
+        1.0
+    };
+    // Lock the morphing island's horizontal center to `anchor` with sub-pixel precision so
+    // integer window width rounding never causes 1-2px horizontal shimmer during expand/collapse.
+    let ox = if inset > 0.5 || expand_e >= 0.998 {
+        IslandUiModel::SHADOW_PAD_X as f32 + inset
+    } else {
+        let ideal_ox = ((mr.left + anchor - dst_x) as f32 / scale) - iw * 0.5;
+        let max_ox = (lw as f32 - iw - IslandUiModel::SHADOW_PAD_X as f32 + 2.0)
+            .max(IslandUiModel::SHADOW_PAD_X as f32 - 2.0);
+        ideal_ox.clamp(IslandUiModel::SHADOW_PAD_X as f32 - 2.0, max_ox)
+    };
+    // In hidden-icon mode, smoothly emerge vertically from the top edge bar instead of popping below it.
+    let oy = if hidden_icon_mode && hidden_fade < 0.999 {
+        lerp(4.0, IslandUiModel::SHADOW_PAD_TOP as f32, hidden_fade)
+    } else {
+        IslandUiModel::SHADOW_PAD_TOP as f32
+    };
     let corner_r = lerp(UiRadius::pill(ih), UiRadius::PANEL, expand_e);
     let horiz = app.ui.is_horizontal();
     let (prev_rel_x, prev_rel_y, prev_w, prev_h) = app.ui.preview_rect_logical();
     let prev_draw_x = ox + prev_rel_x + if horiz { 0.0 } else { lerp(if app.ui.preview_left { 14.0 } else { -14.0 }, 0.0, prev_e) };
     let prev_draw_y = oy + prev_rel_y + if horiz { lerp(-12.0, 0.0, prev_e) } else { 0.0 };
-    let hidden_fade = if hidden_icon_mode {
-        (expand_e.max(notif_banner_e) * 2.0).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
 
     let Some(ref mut d2d) = app.d2d else {
         return;
@@ -4499,10 +4537,10 @@ fn render_and_present(app: &mut AppRuntime) {
         // NOTE: Do NOT call rt.Clear() here so Direct2D composites cleanly onto our Gaussian shadow!
         rt.BeginDraw();
 
-        // Hidden-mode sleek luminous blue top-edge indicator bar (rock-steady Y anchor,
-        // smooth continuous hover bloom, zero pop-in layers or flashing inner core).
-        if show_edge_bar && expand_e < 0.35 && notif_banner_e < 0.35 {
-            let bar_fade = ((1.0 - expand_e / 0.35) * (1.0 - notif_banner_e / 0.35)).clamp(0.0, 1.0);
+        // Hidden-mode sleek luminous blue top-edge indicator bar (dissolves cleanly before the
+        // emerging island panel appears — zero overlap between bar and expanding surface).
+        let bar_fade = app.ui.anim.edge_bar_alpha();
+        if show_edge_bar && bar_fade > 0.005 {
             let cue_e = app.ui.anim.eased_cue();
             let pulse_e = app.ui.anim.eased_toast();
             let energy = cue_e.max(pulse_e * 0.72);
@@ -4587,25 +4625,6 @@ fn render_and_present(app: &mut AppRuntime) {
             }
         }
 
-        // Top hot-zone micro-cue glow bar (subtle accent indicator above icon pill while dwelling)
-        if app.ui.anim.cue_t > 0.01 && expand_e < 0.25 && !hidden_icon_mode {
-            if let Some(b_cue) = make_brush(&rt, scale_alpha(pal.accent, app.ui.anim.cue_t * 0.9)) {
-                let cue_w = lerp(34.0, 56.0, app.ui.anim.cue_t);
-                let cx = ox + iw * 0.5;
-                let cue_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - cue_w * 0.5,
-                        top: 2.0,
-                        right: cx + cue_w * 0.5,
-                        bottom: 5.0,
-                    },
-                    radiusX: 1.5,
-                    radiusY: 1.5,
-                };
-                rt.FillRoundedRectangle(&cue_rr, &b_cue);
-            }
-        }
-
         // Anti-aliased Single Rounded Island Surface sitting on the smooth Gaussian shadow
         let panel_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
@@ -4642,10 +4661,12 @@ fn render_and_present(app: &mut AppRuntime) {
             rt.PushLayer(&layer_params, None);
         }
 
+        let collapsed_alpha = app.ui.anim.collapsed_content_alpha();
+
         // Render Live-Activity Windows notification banner pill when a new system notification arrives
-        if expand_e < 0.45 && notif_banner_e > 0.05 {
+        if collapsed_alpha > 0.005 && notif_banner_e > 0.05 {
             if let Some(ref notif) = app.ui.active_banner {
-                let pill_alpha = (1.0 - expand_e / 0.45).clamp(0.0, 1.0)
+                let pill_alpha = collapsed_alpha
                     * ((notif_banner_e - 0.08) / 0.92).clamp(0.0, 1.0);
                 if pill_alpha > 0.01 {
                     let b_n_badge = make_brush(&rt, scale_alpha(pal.accent_soft, pill_alpha))
@@ -4697,13 +4718,14 @@ fn render_and_present(app: &mut AppRuntime) {
                     );
                 }
             }
-        } else if expand_e < 0.45 && !hidden_icon_mode {
-            // Render macOS Dynamic Island compact icon capsule when collapsed (crossfade out by expand_e 0.45)
-            let pill_alpha = (1.0 - expand_e / 0.45).clamp(0.0, 1.0);
+        } else if collapsed_alpha > 0.005 && !hidden_icon_mode {
+            // Render macOS Dynamic Island compact icon/telemetry capsule (strictly dissolves before
+            // expanded content appears — zero overlap during expand/collapse!).
+            let pill_alpha = collapsed_alpha;
             let toast_e = app.ui.anim.eased_toast();
-            let hover_e = app.ui.anim.eased_pill_hover().max(app.ui.anim.cue_t);
+            let hover_e = app.ui.anim.eased_pill_hover();
 
-            let icon_alpha = pill_alpha * lerp(0.90, 1.0, hover_e.max(toast_e));
+            let icon_alpha = pill_alpha * lerp(0.92, 1.0, hover_e.max(toast_e));
             let b_p_icon = make_brush(&rt, scale_alpha(pal.ink_primary, icon_alpha))
                 .unwrap_or_else(|| b_ink1.clone());
             let b_p_clasp = make_brush(&rt, scale_alpha(pal.accent, icon_alpha))
@@ -4758,57 +4780,85 @@ fn render_and_present(app: &mut AppRuntime) {
                 &b_p_dot,
             );
 
-            // Live telemetry readout on the collapsed island pill (cross-fades smoothly under toast)
-            if toast_e < 0.85 {
+            // Live telemetry readout (strictly disjoint crossfade from transient toast)
+            let live_alpha = app.ui.anim.pill_live_alpha() * pill_alpha;
+            if live_alpha > 0.01 {
                 if let Some(ref live_txt) = app.ui.pill_live_text {
-                    let live_alpha = (1.0 - toast_e * 1.25).clamp(0.0, 1.0) * pill_alpha;
-                    if live_alpha > 0.02 {
-                        let b_live = make_brush(&rt, scale_alpha(pal.ink_primary, live_alpha))
-                            .unwrap_or_else(|| b_ink1.clone());
-                        draw_text(
-                            &rt,
-                            &d2d.font_small,
-                            live_txt,
-                            D2D_RECT_F {
-                                left: ox + 36.0,
-                                top: oy + (ih - 16.0) * 0.5 + 0.5,
-                                right: ox + iw - 12.0,
-                                bottom: oy + ih - 4.0,
-                            },
-                            &b_live,
-                        );
-                    }
+                    let b_live = make_brush(&rt, scale_alpha(pal.ink_primary, live_alpha))
+                        .unwrap_or_else(|| b_ink1.clone());
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        live_txt,
+                        D2D_RECT_F {
+                            left: ox + 36.0,
+                            top: oy + (ih - 16.0) * 0.5 + 0.5,
+                            right: ox + iw - 12.0,
+                            bottom: oy + ih - 4.0,
+                        },
+                        &b_live,
+                    );
                 }
             }
 
-            // Live-Activity transient toast label while toast is active
-            if toast_e > 0.05 {
+            // Live-Activity transient toast label (fades in strictly after live telemetry clears)
+            let toast_alpha = app.ui.anim.pill_toast_alpha() * pill_alpha;
+            if toast_alpha > 0.01 {
                 if let Some(ref msg) = app.ui.toast_message {
-                    let toast_alpha = ((toast_e - 0.15) / 0.85).clamp(0.0, 1.0) * pill_alpha;
-                    if toast_alpha > 0.01 {
-                        let b_toast = make_brush(&rt, scale_alpha(pal.ink_primary, toast_alpha))
-                            .unwrap_or_else(|| b_ink1.clone());
-                        draw_text(
-                            &rt,
-                            &d2d.font_small,
-                            msg,
-                            D2D_RECT_F {
-                                left: ox + 38.0,
-                                top: oy + (ih - 16.0) * 0.5 + 0.5,
-                                right: ox + iw - 14.0,
-                                bottom: oy + ih - 4.0,
-                            },
-                            &b_toast,
-                        );
+                    let b_toast = make_brush(&rt, scale_alpha(pal.ink_primary, toast_alpha))
+                        .unwrap_or_else(|| b_ink1.clone());
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        msg,
+                        D2D_RECT_F {
+                            left: ox + 38.0,
+                            top: oy + (ih - 16.0) * 0.5 + 0.5,
+                            right: ox + iw - 14.0,
+                            bottom: oy + ih - 4.0,
+                        },
+                        &b_toast,
+                    );
+                }
+            }
+
+            // Integrated subtle bottom dwell progress rim inside the pill (replaces competing top bar)
+            let cue_e = app.ui.anim.eased_cue();
+            let dwell_p = app.ui.anim.dwell_progress.clamp(0.0, 1.0);
+            if cue_e > 0.01 && dwell_p > 0.01 {
+                let rim_alpha = 0.72 * cue_e * pill_alpha;
+                if rim_alpha > 0.01 {
+                    let max_w = (iw - 24.0).max(16.0);
+                    let rim_w = max_w * dwell_p;
+                    let cx = ox + iw * 0.5;
+                    let rim_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - rim_w * 0.5,
+                            top: oy + ih - 2.6,
+                            right: cx + rim_w * 0.5,
+                            bottom: oy + ih - 0.6,
+                        },
+                        radiusX: 1.0,
+                        radiusY: 1.0,
+                    };
+                    if let Some(b_rim) = make_brush(&rt, scale_alpha(pal.accent, rim_alpha)) {
+                        rt.FillRoundedRectangle(&rim_rr, &b_rim);
                     }
                 }
             }
         }
 
-        // Render Expanded Island content smoothly fading in from expand_e 0.25 -> 1.0
-        if expand_e > 0.25 {
-            let content_alpha = ((expand_e - 0.25) / 0.75).clamp(0.0, 1.0);
+        // Render Expanded Island content strictly AFTER collapsed content dissolves, centered
+        // symmetrically inside the growing rounded mask with a subtle 6px downward glide.
+        let content_alpha = app.ui.anim.expanded_content_alpha();
+        if content_alpha > 0.005 {
             let (ew, eh) = app.ui.expanded_size();
+            let morphing_content = expand_e < 0.998;
+            if morphing_content {
+                let content_dx = (iw - ew) * 0.5;
+                let content_dy = lerp(-6.0, 0.0, content_alpha);
+                rt.SetTransform(&Matrix3x2::translation(content_dx, content_dy));
+            }
 
             let b_c_ink1 = if content_alpha > 0.99 {
                 b_ink1.clone()
@@ -7149,6 +7199,9 @@ fn render_and_present(app: &mut AppRuntime) {
                     }
                 }
             }
+            if morphing_content {
+                rt.SetTransform(&Matrix3x2::identity());
+            }
         }
 
         if clip_geom.is_some() {
@@ -7163,6 +7216,16 @@ fn render_and_present(app: &mut AppRuntime) {
                 }
             } else {
                 rt.DrawRoundedRectangle(&panel_rr, &b_border, 1.0, None);
+                if collapsed_alpha > 0.01 && !hidden_icon_mode {
+                    let cue_e = app.ui.anim.eased_cue();
+                    if cue_e > 0.01 {
+                        if let Some(b_cue_rim) =
+                            make_brush(&rt, scale_alpha(pal.accent, 0.42 * cue_e * collapsed_alpha))
+                        {
+                            rt.DrawRoundedRectangle(&panel_rr, &b_cue_rim, 1.15, None);
+                        }
+                    }
+                }
                 let inner_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: ox + 1.0,
