@@ -51,7 +51,7 @@ pub fn acquire_for_data_dir(data_dir: &Path) -> Option<SingleInstanceGuard> {
     let name = mutex_name_for_data_dir(data_dir);
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        match CreateMutexW(None, false, PCWSTR(wide.as_ptr())) {
+        match CreateMutexW(None, true, PCWSTR(wide.as_ptr())) {
             Ok(handle) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     let _ = CloseHandle(handle);
