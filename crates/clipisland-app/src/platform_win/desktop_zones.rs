@@ -1582,6 +1582,7 @@ impl ZoneCtx {
                     offset_y: 5.0,
                     sigma: 9.0,
                     max_alpha: (if self.dark_mode { 0.34 } else { 0.16 }) * opacity,
+                    contact: true,
                     cutout_interior: opacity < 0.995,
                 }),
                 None,
