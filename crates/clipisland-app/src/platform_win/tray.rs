@@ -29,6 +29,7 @@ pub const MENU_ID_TRIGGER_OVERLAY: usize = 1011;
     pub const MENU_ID_DESKTOP_ZONES: usize = 1012;
     pub const MENU_ID_RESTORE_DESKTOP_ICONS: usize = 1013;
     pub const MENU_ID_SHOW_HIDDEN_WIDGETS: usize = 1014;
+    pub const MENU_ID_CREATE_SHORTCUT: usize = 1015;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -50,11 +51,20 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self, paused: bool, open_hotkey: &str, hidden_widgets: usize) {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
+}
+
+/// Shows the tray context menu for `hwnd`.
+///
+/// MUST be called without holding any borrow of the global `APP` RefCell: `TrackPopupMenu`
+/// runs a modal message loop that dispatches timers/posts to the main window, and those
+/// handlers legitimately borrow `APP` mutably. Holding a borrow here caused a release-mode
+/// `RefCell already borrowed` abort whenever the menu stayed open long enough for a network
+/// sample or other timer message to arrive.
+pub fn show_context_menu(hwnd: HWND, paused: bool, open_hotkey: &str, hidden_widgets: usize) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
             let open_label = if open_hotkey.trim().is_empty() {
                 "打开布吉岛".to_string()
             } else {
@@ -71,6 +81,7 @@ impl TrayIcon {
                 append_item(menu, MENU_ID_DESKTOP_ZONES, "桌面整理与中转站...");
                 append_item(menu, MENU_ID_RESTORE_DESKTOP_ICONS, "恢复系统原生桌面图标");
                 append_item(menu, MENU_ID_DESKTOP_WIDGETS, "桌面卡设置...");
+                append_item(menu, MENU_ID_CREATE_SHORTCUT, "创建桌面快捷方式");
                 if hidden_widgets > 0 {
                     append_item(menu, MENU_ID_SHOW_HIDDEN_WIDGETS, &format!("显示已隐藏的桌面卡（{hidden_widgets}）"));
                 }
@@ -85,18 +96,17 @@ impl TrayIcon {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let _ = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
                 pt.x,
                 pt.y,
                 0,
-                self.hwnd,
+                hwnd,
                 None,
             );
             let _ = DestroyMenu(menu);
-        }
     }
 }
 
@@ -158,7 +168,8 @@ mod tests {
         let ids = [
             MENU_ID_OPEN, MENU_ID_PAUSE, MENU_ID_SETTINGS, MENU_ID_EXPORT_JSON, MENU_ID_EXPORT_CSV,
             MENU_ID_EXPORT_IMAGES, MENU_ID_CLEAR, MENU_ID_QUIT, MENU_ID_CHECK_UPDATE,
-            MENU_ID_DESKTOP_WIDGETS, MENU_ID_TRIGGER_OVERLAY, MENU_ID_SHOW_HIDDEN_WIDGETS,
+        MENU_ID_DESKTOP_WIDGETS, MENU_ID_TRIGGER_OVERLAY, MENU_ID_SHOW_HIDDEN_WIDGETS,
+        MENU_ID_CREATE_SHORTCUT,
         ];
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();

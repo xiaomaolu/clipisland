@@ -19,6 +19,7 @@ pub mod notifications;
 pub mod ocr;
 pub mod paste;
 pub mod settings_window;
+pub mod shortcut;
 pub mod shell_icons;
 pub mod single_instance;
 pub mod sys_monitor;
