@@ -135,6 +135,9 @@ thread_local! {
 /// Creates/destroys/updates widget windows so they match `app.desktop_widgets`.
 /// Safe to call repeatedly; unchanged widgets are left untouched.
 pub fn sync(app: &AppConfig) {
+    if sticky_editor::sync_before_widgets(&app.desktop_widgets) {
+        return;
+    }
     let _ = MANAGER.try_with(|cell| {
         let Ok(mut mgr) = cell.try_borrow_mut() else {
             return;
@@ -335,7 +338,7 @@ impl WidgetCtx {
         }
 
         if !want_visible {
-            sticky_editor::finish_for_card(self.hwnd);
+            sticky_editor::discard_for_card(self.hwnd);
             if self.shown {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(

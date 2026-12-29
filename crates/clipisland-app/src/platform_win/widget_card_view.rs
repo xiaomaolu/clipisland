@@ -1383,6 +1383,17 @@ unsafe fn draw_sticky_action_buttons(
     ) else {
         return;
     };
+    let label_fmt = if labels {
+        d2d_kit::cached_text_format(
+            typo,
+            d2d_kit::CachedFontKind::UiSemiBold,
+            11.5,
+            d2d_kit::CachedAlign::CenterMiddle,
+            false,
+        )
+    } else {
+        None
+    };
     for (r, is_add) in [(add, true), (edit, false)] {
         let rr = rect(ox + r.0, oy + r.1, ox + r.2, oy + r.3);
         fill_rr(rt, rr, 11.0, &b_fill);
@@ -1392,19 +1403,25 @@ unsafe fn draw_sticky_action_buttons(
             1.0,
             None,
         );
-        let font_size = if labels { 11.5 } else { 12.0 };
-        if let Ok(fmt) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, font_size) {
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let text = if is_add {
-                if labels { "＋ 待办" } else { "＋" }
-            } else if labels {
-                "编辑"
+        let brush = if is_add { &b_add } else { &b_edit };
+        if let Some(ref fmt) = label_fmt {
+            let text = if is_add { "＋ 待办" } else { "编辑" };
+            d2d_kit::draw_text_clipped(rt, fmt, text, rr, brush);
+        } else {
+            let cx = (rr.left + rr.right) * 0.5;
+            let cy = (rr.top + rr.bottom) * 0.5;
+            if is_add {
+                rt.DrawLine(pt(cx - 4.5, cy), pt(cx + 4.5, cy), brush, 1.6, None);
+                rt.DrawLine(pt(cx, cy - 4.5), pt(cx, cy + 4.5), brush, 1.6, None);
             } else {
-                "改"
-            };
-            let brush = if is_add { &b_add } else { &b_edit };
-            draw_text(rt, &fmt, text, rr, brush, 2);
+                // Kubai `pen-line` vector motif scaled to 11x11 DIPs.
+                rt.DrawLine(pt(cx - 3.0, cy + 1.2), pt(cx + 2.1, cy - 3.9), brush, 1.35, None);
+                rt.DrawLine(pt(cx + 2.1, cy - 3.9), pt(cx + 3.9, cy - 2.1), brush, 1.35, None);
+                rt.DrawLine(pt(cx + 3.9, cy - 2.1), pt(cx - 1.2, cy + 3.0), brush, 1.35, None);
+                rt.DrawLine(pt(cx - 3.0, cy + 1.2), pt(cx - 3.9, cy + 3.9), brush, 1.35, None);
+                rt.DrawLine(pt(cx - 3.9, cy + 3.9), pt(cx - 1.2, cy + 3.0), brush, 1.35, None);
+                rt.DrawLine(pt(cx + 0.4, cy + 4.1), pt(cx + 4.2, cy + 4.1), brush, 1.35, None);
+            }
         }
     }
 }

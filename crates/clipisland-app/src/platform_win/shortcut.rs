@@ -130,13 +130,23 @@ pub enum ShortcutPromptOutcome {
     Failed(String),
 }
 
+/// Whether the one-time portable desktop shortcut prompt should be skipped.
+pub fn should_skip_shortcut_prompt(
+    portable_mode: bool,
+    already_prompted: bool,
+    autostart_enabled: bool,
+) -> bool {
+    portable_mode || already_prompted || autostart_enabled
+}
+
 /// One-time prompt for the portable build. Returns `Skip` when already asked, in isolated
-/// `--portable` mode, or when a matching desktop shortcut already exists.
+/// `--portable` mode, when autostart is already enabled, or when a matching desktop shortcut exists.
 pub fn maybe_prompt_for_desktop_shortcut(
     portable_mode: bool,
     already_prompted: bool,
+    autostart_enabled: bool,
 ) -> ShortcutPromptOutcome {
-    if portable_mode || already_prompted {
+    if should_skip_shortcut_prompt(portable_mode, already_prompted, autostart_enabled) {
         return ShortcutPromptOutcome::Skip;
     }
     if desktop_shortcut_points_to_current_exe() {
@@ -182,5 +192,13 @@ mod tests {
         assert!(paths_equal(Path::new(r"D:\Apps\布吉岛.exe"), Path::new("d:/apps/布吉岛.exe")));
         assert!(paths_equal(Path::new(r"\\?\D:\Apps\Bug.exe"), Path::new(r"d:\apps\bug.exe")));
         assert!(!paths_equal(Path::new(r"D:\Apps\a.exe"), Path::new(r"D:\Apps\b.exe")));
+    }
+
+    #[test]
+    fn skip_predicate_respects_portable_prompted_and_autostart() {
+        assert!(!should_skip_shortcut_prompt(false, false, false));
+        assert!(should_skip_shortcut_prompt(true, false, false));
+        assert!(should_skip_shortcut_prompt(false, true, false));
+        assert!(should_skip_shortcut_prompt(false, false, true));
     }
 }

@@ -155,6 +155,7 @@ const TIMER_CARET: usize = 9;
 const TIMER_STARTUP_UPDATE_CHECK: usize = 10;
 const TIMER_NOTIF_BANNER_HIDE: usize = 11;
 const TIMER_TOOLTIP: usize = 12;
+const TIMER_STARTUP_SHORTCUT_PROMPT: usize = 13;
 
 /// Deferred Win32 modal popup menus executed AFTER dropping the `APP` `RefCell` borrow
 /// so nested messages dispatched inside `TrackPopupMenu` can never cause a `BorrowMutError`.
@@ -540,15 +541,14 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                 }
             }
         });
-        // First-run desktop shortcut prompt for the portable (no-installer) build.
-        // Deliberately runs outside any `APP` borrow; `--portable` isolated runs skip it and
-        // can still create a shortcut from the tray menu at any time.
-        let shortcut_prompt = shortcut::maybe_prompt_for_desktop_shortcut(
+        // Schedule one-time desktop shortcut prompt after the message loop is live so clipboard
+        // monitoring, hotkeys, and desktop cards start immediately without blocking on MessageBoxW.
+        if !shortcut::should_skip_shortcut_prompt(
             config.portable_mode,
             config.desktop_shortcut_prompted,
-        );
-        if !matches!(shortcut_prompt, shortcut::ShortcutPromptOutcome::Skip) {
-            let _ = apply_app_config_change(|cfg| cfg.desktop_shortcut_prompted = true);
+            config.autostart,
+        ) {
+            let _ = SetTimer(hwnd, TIMER_STARTUP_SHORTCUT_PROMPT, 1_500, None);
         }
         // Zero idle polling timers: fullscreen/RDP is driven by WinEventHook and animations by DwmFlush VSync!
         let _ = SetTimer(hwnd, TIMER_BACKUP, 300_000, None);
@@ -2307,7 +2307,11 @@ pub(super) fn remove_desktop_widget(id: &str) -> bool {
 }
 
 pub(super) fn resync_desktop_widgets() {
-    let cfg = APP.with(|slot| slot.borrow().as_ref().map(|rt| rt.engine.config().clone()));
+    let cfg = APP.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|rt| rt.engine.config().clone()))
+    });
     if let Some(cfg) = cfg {
         desktop_widgets::sync(&cfg);
     }
@@ -2799,6 +2803,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETTINGS_APPLIED => {
             if let Some(next_cfg) = take_updated_config() {
+                let mut synced_cfg: Option<AppConfig> = None;
                 APP.with(|slot| {
                     if let Some(ref mut rt) = *slot.borrow_mut() {
                         let protector = WindowsDpapiProtector;
@@ -2827,10 +2832,10 @@ unsafe extern "system" fn wnd_proc(
                             rt.ui.layout_mode = next_cfg.appearance.layout_mode;
                             rt.ui.low_power = next_cfg.performance.low_power;
                             sync_notification_watcher(rt);
-                            refresh_settings_config(rt.engine.config());
-                            desktop_widgets::sync(rt.engine.config());
-                            desktop_zones::sync(rt.engine.config());
+                            let live_cfg = rt.engine.config().clone();
+                            refresh_settings_config(&live_cfg);
                             configure_net_monitor(rt);
+                            synced_cfg = Some(live_cfg);
                             rt.ui.scroll_offset = 0;
                             rt.ui.anim.sel_y_initialized = false;
                             if rt.ui.visibility == IslandVisibility::Expanded {
@@ -2854,6 +2859,10 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 });
+                if let Some(ref cfg) = synced_cfg {
+                    desktop_widgets::sync(cfg);
+                    desktop_zones::sync(cfg);
+                }
             }
             LRESULT(0)
         }
@@ -3254,6 +3263,37 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             let id = wparam.0;
+            if id == TIMER_STARTUP_SHORTCUT_PROMPT {
+                let _ = KillTimer(hwnd, TIMER_STARTUP_SHORTCUT_PROMPT);
+                let flags = APP.with(|slot| {
+                    slot.try_borrow().ok().and_then(|b| {
+                        b.as_ref().map(|rt| {
+                            let cfg = rt.engine.config();
+                            (cfg.portable_mode, cfg.desktop_shortcut_prompted, cfg.autostart)
+                        })
+                    })
+                });
+                if let Some((portable, prompted, autostart)) = flags {
+                    let outcome = shortcut::maybe_prompt_for_desktop_shortcut(
+                        portable,
+                        prompted,
+                        autostart,
+                    );
+                    if !matches!(outcome, shortcut::ShortcutPromptOutcome::Skip) {
+                        let _ = apply_app_config_change(|cfg| cfg.desktop_shortcut_prompted = true);
+                        if matches!(outcome, shortcut::ShortcutPromptOutcome::Created) {
+                            APP.with(|slot| {
+                                if let Ok(mut borrow) = slot.try_borrow_mut() {
+                                    if let Some(ref mut rt) = *borrow {
+                                        trigger_pill_toast(rt, "已创建桌面快捷方式");
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
             APP.with(|slot| {
                 let Ok(mut borrow) = slot.try_borrow_mut() else {
                     return;
@@ -3380,19 +3420,22 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TRAY_ICON => {
             if lparam.0 as u32 == WM_RBUTTONUP {
-                // Copy the menu inputs out and drop the `APP` borrow BEFORE opening the menu.
-                // `TrackPopupMenu` runs a modal message loop that dispatches posted/timer
-                // messages to this window; those handlers borrow `APP` mutably, so holding a
-                // borrow here caused a release-mode `RefCell already borrowed` abort whenever
-                // a network sample / timer arrived while the tray menu was open.
+                // Copy the menu inputs out, mark popup_menu_active, and drop the `APP` borrow
+                // BEFORE opening the modal TrackPopupMenu loop so nested timers/samples never
+                // re-enter `APP` and an expanded island never auto-collapses behind the menu.
                 let menu_inputs = APP.with(|slot| {
-                    slot.borrow().as_ref().and_then(|rt| {
-                        rt.tray.as_ref().map(|_| {
-                            (
-                                rt.engine.is_paused(),
-                                rt.engine.config().hotkey.open.clone(),
-                                rt.engine.config().desktop_widgets.hidden_count(),
-                            )
+                    slot.try_borrow_mut().ok().and_then(|mut guard| {
+                        guard.as_mut().and_then(|rt| {
+                            if rt.tray.is_some() {
+                                rt.popup_menu_active = true;
+                                Some((
+                                    rt.engine.is_paused(),
+                                    rt.engine.config().hotkey.open.clone(),
+                                    rt.engine.config().desktop_widgets.hidden_count(),
+                                ))
+                            } else {
+                                None
+                            }
                         })
                     })
                 });
@@ -3403,6 +3446,13 @@ unsafe extern "system" fn wnd_proc(
                         &open_hotkey,
                         hidden_widgets,
                     );
+                    APP.with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            if let Some(ref mut rt) = *guard {
+                                rt.popup_menu_active = false;
+                            }
+                        }
+                    });
                 }
             } else if lparam.0 as u32 == WM_LBUTTONDOWN {
                 APP.with(|slot| {
@@ -3451,11 +3501,13 @@ unsafe extern "system" fn wnd_proc(
                 }
                 MENU_ID_CREATE_SHORTCUT => {
                     match shortcut::create_desktop_shortcut() {
-                        Ok(path) => {
-                            let msg = format!("已在桌面创建快捷方式：{}", path.display());
+                        Ok(_) => {
+                            let _ = apply_app_config_change(|cfg| {
+                                cfg.desktop_shortcut_prompted = true;
+                            });
                             APP.with(|slot| {
                                 if let Some(ref mut rt) = *slot.borrow_mut() {
-                                    trigger_pill_toast(rt, &msg);
+                                    trigger_pill_toast(rt, "已创建桌面快捷方式");
                                 }
                             });
                         }
