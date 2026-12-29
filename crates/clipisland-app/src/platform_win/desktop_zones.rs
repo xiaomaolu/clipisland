@@ -14,12 +14,13 @@
 
 use crate::kubai_icons::KubaiIcon;
 use crate::platform_win::drag_drop::{self, DragPayload, DropEvent};
+use crate::platform_win::edge_trigger::{VsyncPacer, WM_ANIM_VSYNC};
 use crate::platform_win::icons as d2d_icons;
 use crate::platform_win::island_window;
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
 use crate::platform_win::shell_icons::{self, WM_SHELL_ICON_READY};
 use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
-use crate::ui_model::{ease_out_cubic, lerp, ThemePalette, UiRadius};
+use crate::ui_model::{lerp, ThemePalette, UiRadius};
 use clipisland_core::config::{AppConfig, ThemeMode};
 use clipisland_core::desktop_zones::{
     group_entries_by_zone, scan_desktop_dirs, DesktopEntry, DesktopZoneConfig, DesktopZonesConfig,
@@ -82,24 +83,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HWND_BOTTOM, HWND_NOTOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENWSE, IsWindowVisible, KillTimer, LoadCursorW,
-    LoadIconW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, MSG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFONT, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENWSE, IsWindowVisible, LoadCursorW, LoadIconW,
+    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_WINDOWPOSCHANGING, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 pub use crate::platform_win::messages::WM_DESKTOP_ZONES_UPDATED;
 
 const ZONE_CLASS: PCWSTR = w!("ClipIslandDesktopZoneClass");
 const RENAME_CLASS: PCWSTR = w!("ClipIslandZoneRenameClass");
-const TIMER_ROLLUP_ANIM: usize = 0x62;
 
 const SHADOW_PAD_X: f32 = 24.0;
 const SHADOW_PAD_TOP: f32 = 12.0;
@@ -298,9 +297,11 @@ struct ZoneCtx {
     pointer_inside: bool,
     drop_hover: bool,
     rollup_t: f32,
+    rollup_vel: f32,
     rollup_target: f32,
     last_anim: Instant,
     anim_timer_on: bool,
+    vsync: VsyncPacer,
     snap_guides: (bool, bool, bool, bool),
     rendered: bool,
     shown: bool,
@@ -1236,49 +1237,63 @@ impl ZoneCtx {
         !self.cfg.rolled_up || self.peek_open || self.drop_hover
     }
 
+    #[inline]
+    fn rollup_spring_active(&self) -> bool {
+        (self.rollup_t - self.rollup_target).abs() > 0.0005 || self.rollup_vel.abs() > 0.004
+    }
+
     fn set_rollup_target(&mut self, expanded: bool) {
         let next = if expanded { 1.0 } else { 0.0 };
         self.rollup_target = next;
         if self.low_power {
             self.rollup_t = next;
+            self.rollup_vel = 0.0;
             self.stop_anim_timer();
             self.render();
             return;
         }
-        if (self.rollup_t - self.rollup_target).abs() > 0.002 {
-            self.last_anim = Instant::now();
+        if self.rollup_spring_active() {
             self.ensure_anim_timer();
         }
     }
 
     fn ensure_anim_timer(&mut self) {
         if !self.anim_timer_on {
-            unsafe {
-                let _ = SetTimer(self.hwnd, TIMER_ROLLUP_ANIM, 12, None);
-            }
+            self.last_anim = Instant::now();
+            self.vsync.set_active(true);
             self.anim_timer_on = true;
         }
     }
 
     fn stop_anim_timer(&mut self) {
         if self.anim_timer_on {
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_ROLLUP_ANIM);
-            }
+            self.vsync.set_active(false);
             self.anim_timer_on = false;
         }
     }
 
     fn step_rollup_anim(&mut self) {
-        let dt = self.last_anim.elapsed().as_secs_f32().clamp(0.001, 0.04);
-        self.last_anim = Instant::now();
-        let speed = 1.0 / 0.16; // 160ms silky roll-up transition
-        let diff = self.rollup_target - self.rollup_t;
-        if diff.abs() <= speed * dt {
-            self.rollup_t = self.rollup_target;
-            self.stop_anim_timer();
+        self.vsync.consume_frame();
+        let now = Instant::now();
+        let dt = (now - self.last_anim).as_secs_f32().clamp(0.001, 0.05);
+        self.last_anim = now;
+        let target = self.rollup_target;
+        let offset = self.rollup_t - target;
+        let omega = if target > 0.5 { 26.0 } else { 30.0 };
+        // Critically-damped spring: drop outward velocity immediately on direction reversal.
+        let velocity = if offset * self.rollup_vel > 0.0 {
+            0.0
         } else {
-            self.rollup_t += diff.signum() * speed * dt;
+            self.rollup_vel
+        };
+        let slope = velocity + omega * offset;
+        let decay = (-omega * dt).exp();
+        self.rollup_t = (target + (offset + slope * dt) * decay).clamp(0.0, 1.0);
+        self.rollup_vel = (velocity - omega * slope * dt) * decay;
+        if !self.rollup_spring_active() {
+            self.rollup_t = target;
+            self.rollup_vel = 0.0;
+            self.stop_anim_timer();
         }
         self.render();
     }
@@ -1288,13 +1303,19 @@ impl ZoneCtx {
     }
 
     fn effective_height_dip(&self) -> f32 {
-        let e = ease_out_cubic(self.rollup_t);
-        lerp(ZONE_HEADER_HEIGHT, self.cfg.height as f32, e)
+        lerp(ZONE_HEADER_HEIGHT, self.cfg.height as f32, self.rollup_t.clamp(0.0, 1.0))
     }
 
     fn surface_dims_px(&self) -> (i32, i32) {
         let card_w = (self.cfg.width as f32 * self.dpi).round() as i32;
-        let card_h = (self.effective_height_dip() * self.dpi).round() as i32;
+        // Lock layered HWND height to full expanded envelope throughout unroll/roll-up morphing
+        // so DWM never reallocates the zone composition surface mid-animation.
+        let env_h_dip = if self.rollup_target > 0.5 || self.rollup_t > 0.002 {
+            self.cfg.height as f32
+        } else {
+            ZONE_HEADER_HEIGHT
+        };
+        let card_h = (env_h_dip * self.dpi).round() as i32;
         let pad_x = (SHADOW_PAD_X * self.dpi).round() as i32;
         let pad_y = ((SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM) * self.dpi).round() as i32;
         (card_w + pad_x * 2, card_h + pad_y)
@@ -1416,6 +1437,7 @@ impl ZoneCtx {
         if !self.rendered {
             let init_t = if self.want_expanded() { 1.0 } else { 0.0 };
             self.rollup_t = init_t;
+            self.rollup_vel = 0.0;
             self.rollup_target = init_t;
         } else if old_rolled != self.cfg.rolled_up {
             self.set_rollup_target(self.want_expanded());
@@ -1583,7 +1605,7 @@ impl ZoneCtx {
                     y: SHADOW_PAD_TOP,
                     w: card_w,
                     h: card_h,
-                    radius,
+                    radius: UiRadius::PANEL,
                     offset_y: 5.0,
                     sigma: 9.0,
                     max_alpha: (if self.dark_mode { 0.34 } else { 0.16 }) * opacity,
@@ -1593,8 +1615,8 @@ impl ZoneCtx {
                 None,
             ]
         };
-        zs.surface.prepare_frame_shadows(shadow);
         let rt: ID2D1RenderTarget = zs.surface.rt.clone().into();
+        let zs_factory = zs._factory.clone();
         zs.typo.apply_render_target_tuning(&rt, self.dark_mode);
 
         // Non-blocking async shell icon lookup (zero UI thread disk I/O!)
@@ -1612,7 +1634,16 @@ impl ZoneCtx {
             }
         }
 
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F::default()));
+            zs.surface.draw_d2d_shadows(&zs_factory, shadow);
+        }
+
         let Some(brushes) = (unsafe { zs.cached_brushes(self.dark_mode, opacity) }) else {
+            unsafe {
+                let _ = rt.EndDraw(None, None);
+            }
             return;
         };
         let b_bg = brushes.bg.clone();
@@ -1642,8 +1673,6 @@ impl ZoneCtx {
         };
 
         unsafe {
-            rt.BeginDraw();
-
             if !minimal_idle {
                 rt.FillRoundedRectangle(&panel_rect, &b_bg);
                 rt.DrawRoundedRectangle(
@@ -2317,9 +2346,11 @@ unsafe fn create_zone_window(
         pointer_inside: false,
         drop_hover: false,
         rollup_t: init_t,
+        rollup_vel: 0.0,
         rollup_target: init_t,
         last_anim: Instant::now(),
         anim_timer_on: false,
+        vsync: VsyncPacer::start(hwnd),
         snap_guides: (false, false, false, false),
         rendered: false,
         shown: false,
@@ -2406,11 +2437,9 @@ unsafe extern "system" fn zone_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_TIMER => {
-            if wparam.0 == TIMER_ROLLUP_ANIM {
-                if let Some(ctx) = ctx_mut(hwnd) {
-                    ctx.step_rollup_anim();
-                }
+        WM_ANIM_VSYNC => {
+            if let Some(ctx) = ctx_mut(hwnd) {
+                ctx.step_rollup_anim();
             }
             LRESULT(0)
         }

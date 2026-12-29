@@ -1,11 +1,14 @@
 use std::sync::OnceLock;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DCRenderTarget, ID2D1Factory, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE,
+    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Layer, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_COMBINE_MODE_EXCLUDE,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -65,15 +68,85 @@ impl ShadowSpec {
 
 type FrameShadowKey = (i32, i32, u32, [Option<ShadowKey>; 2]);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NineSliceKey {
+    dpi_bits: u32,
+    r_q: i32,
+    dy_q: i32,
+    sig_q: i32,
+    cutout: bool,
+    contact: bool,
+}
+
+struct NineSliceShadowEntry {
+    key: NineSliceKey,
+    bitmap: ID2D1Bitmap,
+    pad_x: f32,
+    pad_top: f32,
+    pad_bot: f32,
+    corner_x: f32,
+    corner_y: f32,
+    ref_box_w: f32,
+    ref_box_h: f32,
+}
+
+/// Computes source `[sx; 4], [sy; 4]` and destination `[dx; 4], [dy; 4]` 9-slice split points
+/// plus `(kx, ky)` scale factors for a target box `(x, y, w, h)`.
+#[allow(clippy::too_many_arguments)]
+fn compute_nine_slice_splits(
+    pad_x: f32,
+    pad_top: f32,
+    pad_bot: f32,
+    corner_x: f32,
+    corner_y: f32,
+    ref_box_w: f32,
+    ref_box_h: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4], f32, f32) {
+    let atlas_w = pad_x * 2.0 + ref_box_w;
+    let atlas_h = pad_top + ref_box_h + pad_bot;
+    let sx = [
+        0.0,
+        pad_x + corner_x,
+        pad_x + ref_box_w - corner_x,
+        atlas_w,
+    ];
+    let sy = [
+        0.0,
+        pad_top + corner_y,
+        pad_top + ref_box_h - corner_y,
+        atlas_h,
+    ];
+    let kx = (w.max(1.0) * 0.5 / corner_x.max(1.0)).clamp(0.05, 1.0);
+    let ky = (h.max(1.0) * 0.5 / corner_y.max(1.0)).clamp(0.05, 1.0);
+    let dx = [
+        x - pad_x * kx,
+        x + corner_x * kx,
+        (x + w) - corner_x * kx,
+        (x + w) + pad_x * kx,
+    ];
+    let dy = [
+        y - pad_top * ky,
+        y + corner_y * ky,
+        (y + h) - corner_y * ky,
+        (y + h) + pad_bot * ky,
+    ];
+    (sx, sy, dx, dy, kx, ky)
+}
+
 /// High-performance per-pixel alpha layered rendering surface (`WS_EX_LAYERED` +
 /// `UpdateLayeredWindow` + Direct2D `ID2D1DCRenderTarget`).
 ///
 /// Key optimizations:
 /// - **High-water-mark DIB allocation**: avoids `DeleteObject` + `CreateDIBSection` churn on
 ///   every expand/collapse animation frame.
-/// - **Cached & interior-skipping SDF Gaussian shadows**: skips expensive `erfc` math deep inside
-///   solid interiors and caches the rendered shadow layer so hover/scroll/selection repaints
-///   reuse it in < 0.05ms with zero `erfc` evaluations.
+/// - **9-Slice Direct2D Shadow Atlas (`draw_d2d_shadows`)**: bakes a small canonical rounded-box
+///   shadow `ID2D1Bitmap` once and composites 8-9 quads inside `BeginDraw()` with zero per-frame
+///   CPU shadow rasterization or full-buffer memsets during 120Hz/144Hz morphing animations.
+/// - **Cached & interior-skipping SDF Gaussian shadows**: for static multi-shadow surfaces.
 pub struct LayeredD2dSurface {
     dc: HDC,
     bitmap: HBITMAP,
@@ -90,6 +163,8 @@ pub struct LayeredD2dSurface {
     bound_dpi_bits: u32,
     shadow_cache_key: Option<FrameShadowKey>,
     shadow_cache_rgba: Vec<u8>,
+    nine_slice_cache: Vec<NineSliceShadowEntry>,
+    clip_layer: Option<ID2D1Layer>,
 }
 
 impl LayeredD2dSurface {
@@ -106,6 +181,7 @@ impl LayeredD2dSurface {
             ..Default::default()
         };
         let rt = unsafe { factory.CreateDCRenderTarget(&props)? };
+        let clip_layer = unsafe { rt.CreateLayer(None).ok() };
         let dc = unsafe { CreateCompatibleDC(HDC::default()) };
         // Pre-allocate comfortably to eliminate reallocations during initial morphs.
         let w = width.max(1);
@@ -129,6 +205,8 @@ impl LayeredD2dSurface {
             bound_dpi_bits: 0,
             shadow_cache_key: None,
             shadow_cache_rgba: Vec::new(),
+            nine_slice_cache: Vec::with_capacity(6),
+            clip_layer,
         };
         s.bind(1.0)?;
         Ok(s)
@@ -273,6 +351,240 @@ impl LayeredD2dSurface {
                 ULW_ALPHA,
             );
         }
+    }
+
+    /// Renders up to two smooth Gaussian drop shadows directly inside an active `rt.BeginDraw()`
+    /// frame using cached 9-slice `ID2D1Bitmap` atlases.
+    ///
+    /// Eliminates per-frame CPU SDF rasterization AND eliminates 5+ MB full-canvas CPU memsets/blits
+    /// during 120Hz/144Hz Dynamic Island and Desktop Zone morphing animations!
+    pub unsafe fn draw_d2d_shadows(
+        &mut self,
+        factory: &ID2D1Factory,
+        shadows: [Option<ShadowSpec>; 2],
+    ) {
+        for spec in shadows.into_iter().flatten() {
+            if spec.max_alpha <= 0.002 || spec.sigma <= 0.25 || spec.w <= 1.0 || spec.h <= 1.0 {
+                continue;
+            }
+            let scale = self.dpi_scale.max(0.5);
+            let r = spec.radius.max(1.0);
+            let sig = spec.sigma.max(1.0);
+            let dy = spec.offset_y;
+            let snap = |dips: f32| (dips * scale).ceil() / scale;
+            let corner_x = snap((r + sig * 3.1 + 1.0).ceil());
+            let corner_y = snap((r + sig * 3.1 + dy.abs() + 1.0).ceil());
+            let full_size_fit = spec.w >= corner_x * 2.0 && spec.h >= corner_y * 2.0;
+
+            // When translucent (`cutout_interior == true`) and full-sized (`kx == 1, ky == 1`),
+            // bake the interior cutout directly into the 9-slice bitmap (zero layer/geometry!).
+            // When morphing through compact heights (`ky < 1`), bake without cutout and clip out
+            // the exact animated rounded rect via `D2D1_COMBINE_MODE_EXCLUDE` on `self.clip_layer`.
+            let bake_cutout = spec.cutout_interior && full_size_fit;
+            let Some(idx) = self.ensure_nine_slice_entry(r, dy, sig, bake_cutout, spec.contact)
+            else {
+                continue;
+            };
+            let entry = &self.nine_slice_cache[idx];
+            let (sx, sy, dx, dy_splits, _kx, _ky) = compute_nine_slice_splits(
+                entry.pad_x,
+                entry.pad_top,
+                entry.pad_bot,
+                entry.corner_x,
+                entry.corner_y,
+                entry.ref_box_w,
+                entry.ref_box_h,
+                spec.x,
+                spec.y,
+                spec.w,
+                spec.h,
+            );
+            let bmp = entry.bitmap.clone();
+            let opacity = spec.max_alpha.clamp(0.0, 1.0);
+
+            let mut pushed_exclude_layer = false;
+            if spec.cutout_interior && !bake_cutout {
+                let outer_rect = D2D_RECT_F {
+                    left: dx[0] - 2.0,
+                    top: dy_splits[0] - 2.0,
+                    right: dx[3] + 2.0,
+                    bottom: dy_splits[3] + 2.0,
+                };
+                let panel_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: spec.x,
+                        top: spec.y,
+                        right: spec.x + spec.w,
+                        bottom: spec.y + spec.h,
+                    },
+                    radiusX: r.min(spec.w * 0.5).min(spec.h * 0.5),
+                    radiusY: r.min(spec.w * 0.5).min(spec.h * 0.5),
+                };
+                if let (Ok(outer_g), Ok(inner_g), Ok(path_g)) = (
+                    factory.CreateRectangleGeometry(&outer_rect),
+                    factory.CreateRoundedRectangleGeometry(&panel_rr),
+                    factory.CreatePathGeometry(),
+                ) {
+                    if let Ok(sink) = path_g.Open() {
+                        if outer_g
+                            .CombineWithGeometry(&inner_g, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)
+                            .is_ok()
+                            && sink.Close().is_ok()
+                        {
+                            if self.clip_layer.is_none() {
+                                self.clip_layer = self.rt.CreateLayer(None).ok();
+                            }
+                            let mut lp = D2D1_LAYER_PARAMETERS {
+                                contentBounds: outer_rect,
+                                geometricMask: std::mem::ManuallyDrop::new(Some(path_g.into())),
+                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                maskTransform: Matrix3x2::identity(),
+                                opacity: 1.0,
+                                opacityBrush: std::mem::ManuallyDrop::new(None),
+                                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                            };
+                            self.rt.PushLayer(&lp, self.clip_layer.as_ref());
+                            std::mem::ManuallyDrop::drop(&mut lp.geometricMask);
+                            pushed_exclude_layer = true;
+                        }
+                    }
+                }
+            }
+
+            for row in 0..3 {
+                let dt = dy_splits[row];
+                let db = dy_splits[row + 1];
+                if db - dt <= 0.01 {
+                    continue;
+                }
+                for col in 0..3 {
+                    if bake_cutout && row == 1 && col == 1 {
+                        continue;
+                    }
+                    let dl = dx[col];
+                    let dr = dx[col + 1];
+                    if dr - dl <= 0.01 {
+                        continue;
+                    }
+                    let dst = D2D_RECT_F {
+                        left: dl,
+                        top: dt,
+                        right: dr,
+                        bottom: db,
+                    };
+                    let src = D2D_RECT_F {
+                        left: sx[col],
+                        top: sy[row],
+                        right: sx[col + 1],
+                        bottom: sy[row + 1],
+                    };
+                    self.rt.DrawBitmap(
+                        &bmp,
+                        Some(&dst),
+                        opacity,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        Some(&src),
+                    );
+                }
+            }
+
+            if pushed_exclude_layer {
+                self.rt.PopLayer();
+            }
+        }
+    }
+
+    unsafe fn ensure_nine_slice_entry(
+        &mut self,
+        radius: f32,
+        offset_y: f32,
+        sigma: f32,
+        cutout: bool,
+        contact: bool,
+    ) -> Option<usize> {
+        let scale = self.dpi_scale.max(0.5);
+        let key = NineSliceKey {
+            dpi_bits: scale.to_bits(),
+            r_q: (radius * 2.0).round() as i32,
+            dy_q: (offset_y * 2.0).round() as i32,
+            sig_q: (sigma * 2.0).round() as i32,
+            cutout,
+            contact,
+        };
+        if let Some(pos) = self.nine_slice_cache.iter().position(|e| e.key == key) {
+            return Some(pos);
+        }
+
+        let r = key.r_q as f32 * 0.5;
+        let dy = key.dy_q as f32 * 0.5;
+        let sig = (key.sig_q as f32 * 0.5).max(1.0);
+        let snap = |dips: f32| (dips * scale).ceil() / scale;
+
+        let pad_x = snap((sig * 3.2 + 2.0).ceil());
+        let pad_top = snap((sig * 3.2 - dy.min(0.0) + 2.0).ceil());
+        let pad_bot = snap((sig * 3.2 + dy.max(0.0) + 2.0).ceil());
+        let corner_x = snap((r + sig * 3.1 + 1.0).ceil());
+        let corner_y = snap((r + sig * 3.1 + dy.abs() + 1.0).ceil());
+        let mid_span = snap(8.0);
+        let ref_box_w = corner_x * 2.0 + mid_span;
+        let ref_box_h = corner_y * 2.0 + mid_span;
+
+        let atlas_w_dip = pad_x * 2.0 + ref_box_w;
+        let atlas_h_dip = pad_top + ref_box_h + pad_bot;
+        let px_w = (atlas_w_dip * scale).round().max(4.0) as i32;
+        let px_h = (atlas_h_dip * scale).round().max(4.0) as i32;
+
+        let ref_spec = ShadowSpec {
+            x: pad_x,
+            y: pad_top,
+            w: ref_box_w,
+            h: ref_box_h,
+            radius: r,
+            offset_y: dy,
+            sigma: sig,
+            max_alpha: 1.0,
+            cutout_interior: cutout,
+            contact,
+        };
+        let mut rgba = Vec::new();
+        paint_shadow_cache(&mut rgba, px_w, px_h, scale, [Some(ref_spec), None]);
+
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+        };
+        let bitmap = self
+            .rt
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: px_w as u32,
+                    height: px_h as u32,
+                },
+                Some(rgba.as_ptr() as *const _),
+                (px_w as u32) * 4,
+                &props,
+            )
+            .ok()?;
+
+        if self.nine_slice_cache.len() >= 8 {
+            self.nine_slice_cache.remove(0);
+        }
+        self.nine_slice_cache.push(NineSliceShadowEntry {
+            key,
+            bitmap,
+            pad_x,
+            pad_top,
+            pad_bot,
+            corner_x,
+            corner_y,
+            ref_box_w,
+            ref_box_h,
+        });
+        Some(self.nine_slice_cache.len() - 1)
     }
 }
 
@@ -816,5 +1128,34 @@ mod tests {
             let diff = (erfc_from_lut(lut, x) - erfc_approx(x)).abs();
             assert!(diff < 2e-4, "LUT diff too large at x={x}: {diff}");
         }
+    }
+
+    #[test]
+    fn nine_slice_splits_preserve_box_edges_at_all_sizes() {
+        let (pad_x, pad_top, pad_bot) = (41.0, 41.0, 50.0);
+        let (corner_x, corner_y) = (53.0, 62.0);
+        let (ref_w, ref_h) = (corner_x * 2.0 + 8.0, corner_y * 2.0 + 8.0);
+
+        // Full horizontal expanded panel (868x284): unscaled 1:1 corners + stretched middle
+        let (sx, sy, dx, dy, kx, ky) = compute_nine_slice_splits(
+            pad_x, pad_top, pad_bot, corner_x, corner_y, ref_w, ref_h, 34.0, 14.0, 868.0, 284.0,
+        );
+        assert_eq!((kx, ky), (1.0, 1.0));
+        assert!((dx[1] - dx[0] - (sx[1] - sx[0])).abs() < 1e-4);
+        assert!((dy[1] - dy[0] - (sy[1] - sy[0])).abs() < 1e-4);
+        assert!(dx[2] > dx[1] && dy[2] > dy[1]);
+
+        // Compact morphing capsule (72x36): center collapses seamlessly with zero overlap, edges stay exact
+        let (_sx2, _sy2, dx2, dy2, kx2, ky2) = compute_nine_slice_splits(
+            pad_x, pad_top, pad_bot, corner_x, corner_y, ref_w, ref_h, 430.0, 14.0, 72.0, 36.0,
+        );
+        assert!(kx2 < 1.0 && ky2 < 1.0);
+        assert!((dx2[1] - dx2[2]).abs() < 1e-4);
+        assert!((dy2[1] - dy2[2]).abs() < 1e-4);
+        // Top & left box edges inside top-left slice map strictly to (430.0, 14.0)
+        let mapped_left = dx2[0] + (pad_x / (pad_x + corner_x)) * (dx2[1] - dx2[0]);
+        let mapped_top = dy2[0] + (pad_top / (pad_top + corner_y)) * (dy2[1] - dy2[0]);
+        assert!((mapped_left - 430.0).abs() < 1e-3);
+        assert!((mapped_top - 14.0).abs() < 1e-3);
     }
 }

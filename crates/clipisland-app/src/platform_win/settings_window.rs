@@ -1249,6 +1249,9 @@ fn set_interaction(st: &mut SettingsState, next: SettingsInteraction) {
             );
         }
     }
+    unsafe {
+        let _ = InvalidateRect(st.hwnd, None, false);
+    }
 }
 
 fn cancel_clear_confirm(st: &mut SettingsState) {
