@@ -34,7 +34,7 @@ pub const WIDGET_DEFAULT_BG: &str = "#2B2D31";
 pub const WIDGET_DEFAULT_TITLE_COLOR: &str = "#C3C8D0";
 pub const WIDGET_DEFAULT_TEXT_COLOR: &str = "#F5F6F7";
 pub const WIDGET_DEFAULT_ACCENT_COLOR: &str = "#5FE3A1";
-pub const WIDGET_DEFAULT_OPACITY: f32 = 0.92;
+pub const WIDGET_DEFAULT_OPACITY: f32 = 1.0;
 pub const WIDGET_DEFAULT_TITLE_SIZE: f32 = 13.0;
 pub const WIDGET_DEFAULT_BODY_SIZE: f32 = 28.0;
 pub const WIDGET_DEFAULT_WIDTH: i32 = 360;
@@ -351,6 +351,17 @@ pub const STICKY_NOTE_PRESETS: [(&str, &str, &str, &str, &str); 6] = [
     ("暗夜", "#2A2D34", "#B8C0CC", "#F3F4F6", "#FBBF24"),
 ];
 
+/// Curated color themes for standard desktop cards (Text / Weather / SystemMonitor / Network):
+/// `(label, bg, title, text, accent)`.
+pub const CARD_THEME_PRESETS: [(&str, &str, &str, &str, &str); 6] = [
+    ("曜石黑", "#22252B", "#B8C0CC", "#F5F7FA", "#38BDF8"),
+    ("纯净白", "#FFFFFF", "#64748B", "#0F172A", "#1D64D8"),
+    ("深海蓝", "#1B2538", "#9FB3D1", "#F8FAFC", "#FFB84D"),
+    ("森雾绿", "#1A2B26", "#9EC2B5", "#F0FDF4", "#34D399"),
+    ("暮色紫", "#262038", "#C4B5FD", "#FAF5FF", "#A78BFA"),
+    ("暖米纸", "#FAF6EE", "#8C7456", "#2C241B", "#D97706"),
+];
+
 impl Default for DesktopWidgetConfig {
     fn default() -> Self {
         Self {
@@ -447,7 +458,6 @@ impl DesktopWidgetConfig {
                 cfg.title_color = tc.into();
                 cfg.text_color = tx.into();
                 cfg.accent_color = ac.into();
-                cfg.opacity = 0.96;
                 cfg.body_size = 14.0;
             }
             WidgetKind::SystemMonitor => {
@@ -1148,5 +1158,14 @@ mod tests {
         assert!(dw.widgets[2].show_cpu);
         assert!(dw.any_visible_system_monitor());
         assert_eq!(dw.visible_weather_cities().len(), 1);
+        for kind in [
+            WidgetKind::Text,
+            WidgetKind::Network,
+            WidgetKind::Weather,
+            WidgetKind::StickyNote,
+            WidgetKind::SystemMonitor,
+        ] {
+            assert_eq!(DesktopWidgetConfig::for_kind(kind, 0).opacity, 1.0);
+        }
     }
 }
