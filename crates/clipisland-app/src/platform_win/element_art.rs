@@ -3,6 +3,7 @@
 //! Every sticker is drawn centred at `(cx, cy)` fitting inside a `size x size` box so it stays
 //! crisp on any DPI and never renders as a monochrome system emoji outline.
 
+use crate::platform_win::d2d_kit;
 use clipisland_core::widgets::ElementArt;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F, D2D_RECT_F,
@@ -27,7 +28,7 @@ fn hex(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
 }
 
 unsafe fn mk_brush(rt: &ID2D1RenderTarget, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
-    rt.CreateSolidColorBrush(&c, None).ok()
+    d2d_kit::cached_brush(rt, [c.r, c.g, c.b, c.a])
 }
 
 unsafe fn fill_circle(rt: &ID2D1RenderTarget, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F) {

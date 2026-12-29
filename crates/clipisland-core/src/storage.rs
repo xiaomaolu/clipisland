@@ -1,8 +1,9 @@
 use crate::config::HistoryConfig;
 use crate::diagnostics::dir_size_bytes;
 use crate::model::{
-    ClipboardItem, CoreError, FileEntry, ItemType, ListQuery, NormalizedItem, Page, PruneReport,
-    Result, SortOrder,
+    ClearFilter, ClearPreview, ClearResult, ClearSourceFilter, ClearTypeFilter, ClipboardItem,
+    CoreError, FileEntry, ItemType, ListQuery, NormalizedItem, Page, PruneReport, Result,
+    SortOrder, SourceAppStat,
 };
 use crate::privacy::{remove_file_maybe_secure, PrivacyService};
 use crate::search::{build_fts_query, tokenize_for_index};
@@ -208,6 +209,7 @@ impl SqliteStorage {
                     link_url TEXT,
                     link_title TEXT,
                     source_app TEXT,
+                    source_process_path TEXT,
                     window_title TEXT,
                     created_at INTEGER NOT NULL,
                     last_used_at INTEGER,
@@ -223,6 +225,7 @@ impl SqliteStorage {
                 CREATE INDEX IF NOT EXISTS idx_items_hash_created ON items(hash, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_items_type ON items(type);
                 CREATE INDEX IF NOT EXISTS idx_items_pinned_fav ON items(pinned, favorite);
+                CREATE INDEX IF NOT EXISTS idx_items_source_app ON items(LOWER(source_app));
 
                 CREATE TABLE IF NOT EXISTS files (
                     item_id TEXT NOT NULL,
@@ -257,6 +260,29 @@ impl SqliteStorage {
                 ",
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        // Idempotent migration for existing databases created before `source_process_path` existed.
+        let mut has_proc_path = false;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("PRAGMA table_info(items)")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            for col in rows.flatten() {
+                if col == "source_process_path" {
+                    has_proc_path = true;
+                    break;
+                }
+            }
+        }
+        if !has_proc_path {
+            self.conn
+                .execute("ALTER TABLE items ADD COLUMN source_process_path TEXT", [])
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -382,11 +408,12 @@ impl SqliteStorage {
             "INSERT INTO items (
                 id, type, hash, preview, text_ref, image_ref, rich_ref, thumb_ref,
                 link_url, link_title, source_app, window_title, created_at,
-                last_used_at, use_count, pinned, favorite, sensitive, size_bytes, metadata_json
+                last_used_at, use_count, pinned, favorite, sensitive, size_bytes, metadata_json,
+                source_process_path
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13,
-                ?14, 0, 0, 0, ?15, ?16, ?17
+                ?14, 0, 0, 0, ?15, ?16, ?17, ?18
             )",
             params![
                 id,
@@ -406,6 +433,7 @@ impl SqliteStorage {
                 norm.sensitive as i32,
                 norm.size_bytes as i64,
                 norm.metadata_json,
+                norm.source_process_path,
             ],
         )
         .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -441,7 +469,8 @@ impl SqliteStorage {
             .query_row(
                 "SELECT id, type, hash, preview, text_ref, image_ref, rich_ref, thumb_ref,
                         link_url, link_title, source_app, window_title, created_at,
-                        last_used_at, use_count, pinned, favorite, sensitive, size_bytes, metadata_json
+                        last_used_at, use_count, pinned, favorite, sensitive, size_bytes, metadata_json,
+                        source_process_path
                  FROM items WHERE id = ?1",
                 params![id],
                 row_to_item,
@@ -553,7 +582,8 @@ impl SqliteStorage {
                     items.image_ref, items.rich_ref, items.thumb_ref, items.link_url,
                     items.link_title, items.source_app, items.window_title, items.created_at,
                     items.last_used_at, items.use_count, items.pinned, items.favorite,
-                    items.sensitive, items.size_bytes, items.metadata_json
+                    items.sensitive, items.size_bytes, items.metadata_json,
+                    items.source_process_path
              FROM items {fts_join} {where_clause} {order_clause}
              LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
@@ -1109,6 +1139,322 @@ impl SqliteStorage {
         self.delete(&ids, secure_delete)
     }
 
+    fn build_clear_sql_parts(
+        filter: &ClearFilter,
+        apply_source: bool,
+        apply_protection: bool,
+    ) -> (&'static str, Vec<String>, Vec<rusqlite::types::Value>) {
+        let mut conditions: Vec<String> = Vec::new();
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+        let mut fts_join = "";
+
+        if let Some(ref kw) = filter.keyword {
+            if let Some(fts_expr) = build_fts_query(kw) {
+                fts_join = "INNER JOIN fts_items ON fts_items.item_id = items.id";
+                sql_params.push(fts_expr.into());
+                conditions.push(format!("fts_items.content MATCH ?{}", sql_params.len()));
+            }
+        }
+        if let Some(from) = filter.from_ts_ms {
+            sql_params.push(from.into());
+            conditions.push(format!("items.created_at >= ?{}", sql_params.len()));
+        }
+        if let Some(to) = filter.to_ts_ms {
+            sql_params.push(to.into());
+            conditions.push(format!("items.created_at < ?{}", sql_params.len()));
+        }
+        match filter.type_filter {
+            ClearTypeFilter::All => {}
+            ClearTypeFilter::Text => {
+                conditions.push("items.type IN ('text', 'rich')".into());
+            }
+            ClearTypeFilter::Image => {
+                conditions.push("items.type = 'image'".into());
+            }
+            ClearTypeFilter::Link => {
+                conditions.push("items.type = 'link'".into());
+            }
+            ClearTypeFilter::File => {
+                conditions.push("items.type = 'file'".into());
+            }
+            ClearTypeFilter::Sensitive => {
+                conditions.push("items.sensitive = 1".into());
+            }
+        }
+        if apply_source {
+            match &filter.source_filter {
+                ClearSourceFilter::All => {}
+                ClearSourceFilter::App(app_key) => {
+                    sql_params.push(app_key.trim().to_ascii_lowercase().into());
+                    conditions.push(format!(
+                        "LOWER(COALESCE(TRIM(items.source_app), '')) = ?{}",
+                        sql_params.len()
+                    ));
+                }
+                ClearSourceFilter::Unknown => {
+                    conditions.push("(items.source_app IS NULL OR TRIM(items.source_app) = '')".into());
+                }
+            }
+        }
+        if apply_protection && !filter.include_protected {
+            conditions.push("items.pinned = 0 AND items.favorite = 0".into());
+        }
+        (fts_join, conditions, sql_params)
+    }
+
+    fn where_sql(conditions: &[String]) -> String {
+        if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        }
+    }
+
+    /// Computes a dry-run preview of what `clear_by_filter` will delete, including
+    /// protected item counts and whether the newest item is targeted.
+    pub fn preview_clear(&self, filter: &ClearFilter) -> Result<ClearPreview> {
+        let (fts_join, conds, params_vec) = Self::build_clear_sql_parts(filter, true, true);
+        let where_clause = Self::where_sql(&conds);
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(items.size_bytes), 0)
+             FROM items {fts_join} {where_clause}"
+        );
+        let (match_count, estimated_bytes): (usize, u64) = self
+            .conn
+            .query_row(
+                &sql,
+                rusqlite::params_from_iter(params_vec.iter()),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as usize,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let protected_skipped = if filter.include_protected {
+            0
+        } else {
+            let (p_join, mut p_conds, p_params) =
+                Self::build_clear_sql_parts(filter, true, false);
+            p_conds.push("(items.pinned = 1 OR items.favorite = 1)".into());
+            let p_where = Self::where_sql(&p_conds);
+            let p_sql = format!("SELECT COUNT(*) FROM items {p_join} {p_where}");
+            self.conn
+                .query_row(
+                    &p_sql,
+                    rusqlite::params_from_iter(p_params.iter()),
+                    |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+        };
+
+        let includes_latest = if match_count == 0 {
+            false
+        } else {
+            let latest_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM items ORDER BY created_at DESC, id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if let Some(lid) = latest_id {
+                let (l_join, mut l_conds, mut l_params) =
+                    Self::build_clear_sql_parts(filter, true, true);
+                l_params.push(lid.into());
+                l_conds.push(format!("items.id = ?{}", l_params.len()));
+                let l_where = Self::where_sql(&l_conds);
+                let l_sql = format!("SELECT COUNT(*) FROM items {l_join} {l_where}");
+                let hit: i64 = self
+                    .conn
+                    .query_row(
+                        &l_sql,
+                        rusqlite::params_from_iter(l_params.iter()),
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                hit > 0
+            } else {
+                false
+            }
+        };
+
+        Ok(ClearPreview {
+            match_count,
+            estimated_bytes,
+            protected_skipped,
+            includes_latest,
+        })
+    }
+
+    /// Aggregates distinct source apps (case-insensitive) together with live counts and byte sizes
+    /// matching the current `time × type × keyword × protection` filter (ignoring `source_filter`).
+    pub fn list_source_app_stats(&self, filter: &ClearFilter) -> Result<Vec<SourceAppStat>> {
+        use std::collections::HashMap;
+
+        let mut map: HashMap<String, SourceAppStat> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT
+                        LOWER(COALESCE(TRIM(source_app), '')) AS app_key,
+                        MAX(CASE WHEN TRIM(COALESCE(source_app, '')) != '' THEN TRIM(source_app) END) AS display_app,
+                        MAX(CASE WHEN TRIM(COALESCE(source_process_path, '')) != '' THEN TRIM(source_process_path) END) AS proc_path,
+                        COUNT(*) AS total_cnt
+                     FROM items
+                     GROUP BY app_key",
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let key: String = r.get(0)?;
+                    let display: Option<String> = r.get(1)?;
+                    let proc_path: Option<String> = r.get(2)?;
+                    let total_cnt = r.get::<_, i64>(3)?.max(0) as usize;
+                    Ok(SourceAppStat {
+                        key,
+                        source_app: display,
+                        process_path: proc_path,
+                        matched_count: 0,
+                        matched_bytes: 0,
+                        total_count: total_cnt,
+                    })
+                })
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            for row in rows {
+                let st = row.map_err(|e| CoreError::Storage(e.to_string()))?;
+                map.insert(st.key.clone(), st);
+            }
+        }
+
+        let (fts_join, conds, params_vec) = Self::build_clear_sql_parts(filter, false, true);
+        let where_clause = Self::where_sql(&conds);
+        let sql = format!(
+            "SELECT
+                LOWER(COALESCE(TRIM(items.source_app), '')) AS app_key,
+                COUNT(*) AS matched_cnt,
+                COALESCE(SUM(items.size_bytes), 0) AS matched_bytes
+             FROM items {fts_join} {where_clause}
+             GROUP BY app_key"
+        );
+        {
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as usize,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                })
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            for row in rows {
+                let (key, cnt, bytes) = row.map_err(|e| CoreError::Storage(e.to_string()))?;
+                if let Some(entry) = map.get_mut(&key) {
+                    entry.matched_count = cnt;
+                    entry.matched_bytes = bytes;
+                }
+            }
+        }
+
+        let mut list: Vec<SourceAppStat> = map.into_values().collect();
+        list.sort_by(|a, b| {
+            b.matched_count
+                .cmp(&a.matched_count)
+                .then_with(|| b.matched_bytes.cmp(&a.matched_bytes))
+                .then_with(|| b.total_count.cmp(&a.total_count))
+                .then_with(|| a.key.is_empty().cmp(&b.key.is_empty()))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        Ok(list)
+    }
+
+    /// Executes a composable multi-dimensional clear, creating a silent backup snapshot before
+    /// large deletions (>= 20 items) and checkpointing WAL afterward.
+    pub fn clear_by_filter(
+        &mut self,
+        filter: &ClearFilter,
+        secure_delete: bool,
+    ) -> Result<ClearResult> {
+        let preview = self.preview_clear(filter)?;
+        if preview.match_count == 0 {
+            return Ok(ClearResult {
+                report: PruneReport::default(),
+                estimated_bytes: 0,
+                protected_skipped: preview.protected_skipped,
+                cleared_latest: false,
+                backup_created: false,
+            });
+        }
+
+        let (fts_join, conds, params_vec) = Self::build_clear_sql_parts(filter, true, true);
+        let where_clause = Self::where_sql(&conds);
+        let sql = format!("SELECT items.id FROM items {fts_join} {where_clause}");
+        let ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let collected: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(params_vec.iter()), |r| r.get(0))
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .collect();
+            collected
+        };
+
+        let backup_created = if ids.len() >= 20 {
+            self.create_backup().is_ok()
+        } else {
+            false
+        };
+
+        let report = self.delete(&ids, secure_delete)?;
+
+        if report.deleted_ids.len() >= 20 {
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+
+        let type_tag = match filter.type_filter {
+            ClearTypeFilter::All => "all",
+            ClearTypeFilter::Text => "text",
+            ClearTypeFilter::Image => "image",
+            ClearTypeFilter::Link => "link",
+            ClearTypeFilter::File => "file",
+            ClearTypeFilter::Sensitive => "sensitive",
+        };
+        let has_source = !matches!(filter.source_filter, ClearSourceFilter::All);
+        let has_time = filter.from_ts_ms.is_some() || filter.to_ts_ms.is_some();
+        let _ = self.record_audit(
+            "clear_by_filter",
+            None,
+            &format!(
+                "{{\"count\":{},\"type\":\"{}\",\"has_time\":{},\"has_source\":{},\"include_protected\":{}}}",
+                report.deleted_ids.len(),
+                type_tag,
+                has_time,
+                has_source,
+                filter.include_protected
+            ),
+        );
+
+        Ok(ClearResult {
+            report,
+            estimated_bytes: preview.estimated_bytes,
+            protected_skipped: preview.protected_skipped,
+            cleared_latest: preview.includes_latest,
+            backup_created,
+        })
+    }
+
     /// Enforces the disk thumbnail cache LRU limit (default 128 MB, FR-010).
     pub fn enforce_thumb_cache_limit(&self, max_bytes: u64) -> Result<usize> {
         let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
@@ -1236,11 +1582,12 @@ impl SqliteStorage {
             "INSERT OR REPLACE INTO items (
                 id, type, hash, preview, text_ref, image_ref, rich_ref, thumb_ref,
                 link_url, link_title, source_app, window_title, created_at,
-                last_used_at, use_count, pinned, favorite, sensitive, size_bytes, metadata_json
+                last_used_at, use_count, pinned, favorite, sensitive, size_bytes, metadata_json,
+                source_process_path
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18, ?19, ?20
+                ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
             )",
             params![
                 item.id,
@@ -1263,6 +1610,7 @@ impl SqliteStorage {
                 item.sensitive as i32,
                 item.size_bytes as i64,
                 item.metadata_json,
+                item.source_process_path,
             ],
         )
         .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -1324,6 +1672,10 @@ impl SqliteStorage {
         Ok((count, db_size))
     }
 
+    pub fn storage_dirs(&self) -> (PathBuf, PathBuf) {
+        (self.layout.blobs_dir.clone(), self.layout.thumbs_dir.clone())
+    }
+
     pub fn stats(&self) -> Result<(usize, u64, u64, u64)> {
         let (count, db_size) = self.database_stats()?;
         let blob_size = dir_size_bytes(&self.layout.blobs_dir);
@@ -1383,6 +1735,7 @@ fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardItem> {
         link_url: r.get(8)?,
         link_title: r.get(9)?,
         source_app: r.get(10)?,
+        source_process_path: r.get(20)?,
         window_title: r.get(11)?,
         created_at: r.get(12)?,
         last_used_at: r.get(13)?,

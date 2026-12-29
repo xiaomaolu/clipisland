@@ -98,6 +98,7 @@ pub enum HoverTarget {
     HeaderNotifications,
     HeaderPause,
     HeaderBatch,
+    HeaderClear,
     HeaderSettings,
     HeaderCollapse,
     SearchClear,
@@ -115,11 +116,7 @@ pub enum HoverTarget {
     ShelfRemove(usize),
     Row(usize),
     RowAction(usize, RowAction),
-    PreviewPin,
     PreviewClose,
-    PreviewZoomOut,
-    PreviewZoomIn,
-    PreviewRotate,
     PreviewCopyPrimary,
     PreviewCopySecondary,
     PreviewReveal,
@@ -131,11 +128,7 @@ impl HoverTarget {
     pub fn is_preview(self) -> bool {
         matches!(
             self,
-            HoverTarget::PreviewPin
-                | HoverTarget::PreviewClose
-                | HoverTarget::PreviewZoomOut
-                | HoverTarget::PreviewZoomIn
-                | HoverTarget::PreviewRotate
+            HoverTarget::PreviewClose
                 | HoverTarget::PreviewCopyPrimary
                 | HoverTarget::PreviewCopySecondary
                 | HoverTarget::PreviewReveal
@@ -665,6 +658,77 @@ pub fn format_relative_time(created_at_ms: i64, now_ms: i64) -> String {
     }
 }
 
+/// Maps a raw Windows process executable name (e.g. `chrome.exe`, `WeChat.exe`)
+/// to a clean human-readable display name without `.exe` noise.
+pub fn friendly_app_name(source_app: Option<&str>) -> String {
+    let Some(raw) = source_app.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "未知来源".to_string();
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "chrome.exe" => "Chrome".to_string(),
+        "msedge.exe" => "Edge".to_string(),
+        "firefox.exe" => "Firefox".to_string(),
+        "brave.exe" => "Brave".to_string(),
+        "arc.exe" => "Arc".to_string(),
+        "wechat.exe" | "weixin.exe" => "微信".to_string(),
+        "qq.exe" => "QQ".to_string(),
+        "tim.exe" => "TIM".to_string(),
+        "feishu.exe" | "lark.exe" => "飞书".to_string(),
+        "dingtalk.exe" => "钉钉".to_string(),
+        "wework.exe" | "wxwork.exe" => "企业微信".to_string(),
+        "code.exe" => "VS Code".to_string(),
+        "cursor.exe" => "Cursor".to_string(),
+        "figma.exe" => "Figma".to_string(),
+        "explorer.exe" => "资源管理器".to_string(),
+        "windowsterminal.exe" | "wt.exe" => "终端".to_string(),
+        "powershell.exe" | "pwsh.exe" => "PowerShell".to_string(),
+        "cmd.exe" => "命令提示符".to_string(),
+        "notepad.exe" => "记事本".to_string(),
+        "winword.exe" => "Word".to_string(),
+        "excel.exe" => "Excel".to_string(),
+        "powerpnt.exe" => "PowerPoint".to_string(),
+        "wps.exe" => "WPS".to_string(),
+        "notion.exe" => "Notion".to_string(),
+        "obsidian.exe" => "Obsidian".to_string(),
+        "slack.exe" => "Slack".to_string(),
+        "discord.exe" => "Discord".to_string(),
+        "telegram.exe" => "Telegram".to_string(),
+        "snippingtool.exe" => "截图工具".to_string(),
+        "pixpin.exe" => "PixPin".to_string(),
+        "snipaste.exe" => "Snipaste".to_string(),
+        "applicationframehost.exe" => "系统应用".to_string(),
+        "clipisland.exe" => "布吉岛".to_string(),
+        _ => {
+            let stem = if lower.ends_with(".exe") && raw.len() > 4 {
+                &raw[..raw.len() - 4]
+            } else {
+                raw
+            };
+            let mut chars = stem.chars();
+            match chars.next() {
+                Some(first) if first.is_ascii_lowercase() => {
+                    format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                }
+                _ => stem.to_string(),
+            }
+        }
+    }
+}
+
+/// Returns Unix timestamp (milliseconds) of today's local midnight `00:00:00`.
+pub fn local_today_midnight_ms() -> i64 {
+    use chrono::{Local, TimeZone};
+    let now = Local::now();
+    let date = now.date_naive();
+    if let Some(naive_mid) = date.and_hms_opt(0, 0, 0) {
+        if let Some(dt) = Local.from_local_datetime(&naive_mid).earliest() {
+            return dt.timestamp_millis();
+        }
+    }
+    now.timestamp_millis().saturating_sub(86_400_000)
+}
+
 /// Cross-platform layout & interaction state for the ClipIsland macOS-style Dynamic Island UI.
 pub struct IslandUiModel {
     pub visibility: IslandVisibility,
@@ -697,12 +761,14 @@ pub struct IslandUiModel {
     pub preview_open: bool,
     pub preview_left: bool,
     pub preview_pinned: bool,
-    pub preview_from_hover: bool,
     pub preview_override_idx: Option<usize>,
-    pub hover_preview_candidate: Option<usize>,
+    pub preview_img_dims: Option<(u32, u32)>,
     pub preview_text: Option<String>,
     pub preview_zoom: f32,
     pub preview_rotation: u32,
+    /// Current monitor work area in logical DIPs (0.0 means default desktop fallback).
+    pub monitor_work_w: f32,
+    pub monitor_work_h: f32,
     pub revealed_sensitive: HashSet<String>,
     pub batch_mode: bool,
     pub batch_selected: Vec<String>,
@@ -750,12 +816,13 @@ impl Default for IslandUiModel {
             preview_open: false,
             preview_left: false,
             preview_pinned: false,
-            preview_from_hover: false,
             preview_override_idx: None,
-            hover_preview_candidate: None,
+            preview_img_dims: None,
             preview_text: None,
             preview_zoom: 1.0,
             preview_rotation: 0,
+            monitor_work_w: 0.0,
+            monitor_work_h: 0.0,
             revealed_sensitive: HashSet::new(),
             batch_mode: false,
             batch_selected: Vec::new(),
@@ -830,21 +897,132 @@ impl IslandUiModel {
             && (self.anim.notif_banner_t > 0.005 || self.anim.notif_banner_target > 0.005)
     }
 
+    /// Compact padding & single-row footer height for the minimal image lightbox.
+    pub const PREVIEW_IMG_PAD: f32 = 8.0;
+    pub const PREVIEW_IMG_FOOTER_H: f32 = 38.0;
+
+    /// Extracts `(width, height)` stored by `DefaultNormalizer` in an image item's `metadata_json`.
+    pub fn extract_image_dims(meta_json: &str) -> Option<(u32, u32)> {
+        let v: serde_json::Value = serde_json::from_str(meta_json).ok()?;
+        let w = v.get("width")?.as_u64()? as u32;
+        let h = v.get("height")?.as_u64()? as u32;
+        if w > 0 && h > 0 { Some((w, h)) } else { None }
+    }
+
+    /// Computes a tight aspect-ratio lightbox frame `(w, h)` around an image so small, tall,
+    /// and ultrawide screenshots never sit inside awkward dead-space boxes.
+    pub fn adaptive_image_preview_size(
+        img_w: u32,
+        img_h: u32,
+        rotation_deg: u32,
+        max_w: f32,
+        max_h: f32,
+    ) -> (f32, f32) {
+        let swapped = (rotation_deg / 90) % 2 == 1;
+        let (rw, rh) = if swapped {
+            (img_h.max(1) as f32, img_w.max(1) as f32)
+        } else {
+            (img_w.max(1) as f32, img_h.max(1) as f32)
+        };
+        let pad2 = Self::PREVIEW_IMG_PAD * 2.0;
+        let avail_w = (max_w - pad2).max(200.0);
+        let avail_h = (max_h - pad2 - Self::PREVIEW_IMG_FOOTER_H).max(120.0);
+        let scale = (avail_w / rw).min(avail_h / rh).min(1.0);
+        let disp_w = (rw * scale).round();
+        let disp_h = (rh * scale).round();
+        let frame_w = (disp_w + pad2).clamp(240.0, max_w.max(240.0));
+        let frame_h = (disp_h + pad2 + Self::PREVIEW_IMG_FOOTER_H).clamp(160.0, max_h.max(160.0));
+        (frame_w, frame_h)
+    }
+
     pub fn expanded_size(&self) -> (f32, f32) {
         if self.is_horizontal() {
+            let max_w = if self.monitor_work_w > 0.0 {
+                (self.monitor_work_w - 64.0).clamp(540.0, Self::HORIZ_EXPANDED_WIDTH as f32)
+            } else {
+                Self::HORIZ_EXPANDED_WIDTH as f32
+            };
+            let max_h = if self.monitor_work_h > 0.0 {
+                (self.monitor_work_h - 120.0).clamp(220.0, Self::HORIZ_EXPANDED_HEIGHT as f32)
+            } else {
+                Self::HORIZ_EXPANDED_HEIGHT as f32
+            };
+            (max_w, max_h)
+        } else {
+            let max_w = if self.monitor_work_w > 0.0 {
+                (self.monitor_work_w - 64.0).clamp(360.0, Self::EXPANDED_WIDTH as f32)
+            } else {
+                Self::EXPANDED_WIDTH as f32
+            };
+            let max_h = if self.monitor_work_h > 0.0 {
+                (self.monitor_work_h - 80.0).clamp(360.0, Self::EXPANDED_HEIGHT as f32)
+            } else {
+                Self::EXPANDED_HEIGHT as f32
+            };
+            (max_w, max_h)
+        }
+    }
+
+    /// Adaptive preview dimensions `(pw, ph)` shared by layout, painting, hit-testing, and HWND sizing.
+    pub fn preview_panel_size(&self) -> (f32, f32) {
+        let (ew, eh) = self.expanded_size();
+        let is_img = self
+            .preview_item()
+            .is_some_and(|it| it.item_type == ItemType::Image);
+        if is_img {
+            let dims = self
+                .preview_img_dims
+                .or_else(|| {
+                    self.preview_item()
+                        .and_then(|it| Self::extract_image_dims(&it.metadata_json))
+                })
+                .unwrap_or((480, 320));
+            if self.is_horizontal() {
+                let max_w = ew.min(640.0);
+                let max_h = if self.monitor_work_h > 0.0 {
+                    (self.monitor_work_h - eh - 96.0).clamp(220.0, 440.0)
+                } else {
+                    420.0
+                };
+                return Self::adaptive_image_preview_size(
+                    dims.0,
+                    dims.1,
+                    self.preview_rotation,
+                    max_w,
+                    max_h,
+                );
+            } else {
+                let max_w = if self.monitor_work_w > 0.0 {
+                    (self.monitor_work_w - ew - 72.0).clamp(260.0, 480.0)
+                } else {
+                    460.0
+                };
+                return Self::adaptive_image_preview_size(
+                    dims.0,
+                    dims.1,
+                    self.preview_rotation,
+                    max_w,
+                    eh,
+                );
+            }
+        }
+        if self.is_horizontal() {
             (
-                Self::HORIZ_EXPANDED_WIDTH as f32,
-                Self::HORIZ_EXPANDED_HEIGHT as f32,
+                (Self::HORIZ_PREVIEW_WIDTH as f32).min(ew),
+                Self::HORIZ_PREVIEW_HEIGHT as f32,
             )
         } else {
-            (Self::EXPANDED_WIDTH as f32, Self::EXPANDED_HEIGHT as f32)
+            (Self::PREVIEW_WIDTH as f32, eh)
         }
     }
 
     /// Extra space to the left of the main panel, shared by painting and hit testing.
     pub fn panel_inset(&self) -> f32 {
-        if self.preview_left && !self.is_horizontal() && (self.preview_open || self.anim.preview_t > 0.001) {
-            (Self::PREVIEW_WIDTH + Self::PREVIEW_GAP) as f32
+        if self.preview_left
+            && !self.is_horizontal()
+            && (self.preview_open || self.anim.preview_t > 0.001)
+        {
+            self.preview_panel_size().0 + Self::PREVIEW_GAP as f32
         } else {
             0.0
         }
@@ -855,19 +1033,18 @@ impl IslandUiModel {
     /// - Horizontal mode: docked directly below the horizontal shelf, centered horizontally.
     pub fn preview_rect_logical(&self) -> (f32, f32, f32, f32) {
         let (ew, eh) = self.expanded_size();
+        let (pw, ph) = self.preview_panel_size();
         if self.is_horizontal() {
-            let pw = Self::HORIZ_PREVIEW_WIDTH as f32;
-            let ph = Self::HORIZ_PREVIEW_HEIGHT as f32;
             let px = (ew - pw) * 0.5;
             let py = eh + Self::PREVIEW_GAP as f32;
             (px, py, pw, ph)
         } else {
             let px = if self.preview_left {
-                -((Self::PREVIEW_WIDTH + Self::PREVIEW_GAP) as f32)
+                -(pw + Self::PREVIEW_GAP as f32)
             } else {
                 ew + Self::PREVIEW_GAP as f32
             };
-            (px, 0.0, Self::PREVIEW_WIDTH as f32, eh)
+            (px, 0.0, pw, ph)
         }
     }
 
@@ -1033,10 +1210,11 @@ impl IslandUiModel {
         let (iw, ih) = self.current_island_size();
         let has_preview = self.preview_open || self.anim.preview_t > 0.001;
         let (extra_w, extra_h) = if has_preview {
+            let (pw, ph) = self.preview_panel_size();
             if self.is_horizontal() {
-                (0, Self::PREVIEW_GAP + Self::HORIZ_PREVIEW_HEIGHT)
+                (0, Self::PREVIEW_GAP + ph.ceil() as i32)
             } else {
-                (Self::PREVIEW_GAP + Self::PREVIEW_WIDTH, 0)
+                (Self::PREVIEW_GAP + pw.ceil() as i32, 0)
             }
         } else {
             (0, 0)
@@ -1071,7 +1249,7 @@ impl IslandUiModel {
         self.selected_index = 0;
         self.scroll_offset = 0;
         self.preview_override_idx = None;
-        self.hover_preview_candidate = None;
+        self.preview_img_dims = None;
         self.anim.sel_y_initialized = false;
         self.revealed_sensitive.clear();
     }
@@ -1087,7 +1265,6 @@ impl IslandUiModel {
             self.scroll_offset = first;
         }
         self.preview_override_idx = self.preview_override_idx.and_then(relocate);
-        self.hover_preview_candidate = None;
         if matches!(
             self.hover,
             HoverTarget::Row(_) | HoverTarget::RowAction(_, _)
@@ -1214,9 +1391,8 @@ impl IslandUiModel {
             self.selected_index = 0;
             self.scroll_offset = 0;
             self.preview_open = false;
-            self.preview_from_hover = false;
             self.preview_override_idx = None;
-            self.hover_preview_candidate = None;
+            self.preview_img_dims = None;
             self.anim.preview_target = 0.0;
         } else {
             self.scroll_offset = self.scroll_offset.min(self.items.len().saturating_sub(self.visible_rows()));
@@ -1523,6 +1699,7 @@ mod tests {
             link_url: None,
             link_title: None,
             source_app: None,
+            source_process_path: None,
             window_title: None,
             created_at: i as i64,
             last_used_at: None,
@@ -1911,5 +2088,40 @@ mod tests {
         assert!(ui.set_pill_live_text(Some("CPU 18% · 内存 42%".into())));
         let w2 = ui.current_island_size().0;
         assert_eq!(w1, w2);
+    }
+
+    #[test]
+    fn friendly_app_name_maps_common_and_custom_apps() {
+        assert_eq!(friendly_app_name(Some("chrome.exe")), "Chrome");
+        assert_eq!(friendly_app_name(Some("CHROME.EXE")), "Chrome");
+        assert_eq!(friendly_app_name(Some("WeChat.exe")), "微信");
+        assert_eq!(friendly_app_name(Some("Code.exe")), "VS Code");
+        assert_eq!(friendly_app_name(Some("explorer.exe")), "资源管理器");
+        assert_eq!(friendly_app_name(Some("myapp.exe")), "Myapp");
+        assert_eq!(friendly_app_name(None), "未知来源");
+        assert_eq!(friendly_app_name(Some("   ")), "未知来源");
+    }
+
+    #[test]
+    fn adaptive_image_preview_and_responsive_viewport_bounds() {
+        // Landscape screenshot -> wider than tall
+        let (lw, lh) = IslandUiModel::adaptive_image_preview_size(1920, 1080, 0, 560.0, 420.0);
+        assert!(lw > lh && lw <= 560.0 && lh <= 420.0);
+
+        // Portrait mobile screenshot -> taller than wide (not stuck in a wide grey box)
+        let (pw, ph) = IslandUiModel::adaptive_image_preview_size(400, 900, 0, 560.0, 420.0);
+        assert!(ph > pw && pw >= 240.0 && ph <= 420.0);
+
+        // Rotating 90 degrees swaps aspect ratio
+        let (rw, rh) = IslandUiModel::adaptive_image_preview_size(400, 900, 90, 560.0, 420.0);
+        assert!(rw > rh);
+
+        // Compact laptop monitor clamps horizontal island cleanly inside work area
+        let mut ui = IslandUiModel::default();
+        ui.layout_mode = LayoutMode::Horizontal;
+        ui.monitor_work_w = 700.0;
+        ui.monitor_work_h = 600.0;
+        let (ew, _) = ui.expanded_size();
+        assert!(ew <= 700.0 - 64.0);
     }
 }

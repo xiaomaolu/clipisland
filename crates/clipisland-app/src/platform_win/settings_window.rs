@@ -1,27 +1,46 @@
+use crate::i18n::ZH;
 use crate::kubai_icons::KubaiIcon;
+use crate::platform_win::d2d_kit;
 use crate::platform_win::dwm::{apply_window_material, is_system_dark_mode};
-use crate::platform_win::widget_detail_view::{self, WM_WIDGET_DETAIL_ACTION};
-use crate::platform_win::zone_editor_view::{self, WM_ZONE_EDITOR_ACTION};
 use crate::platform_win::hotkey::{format_hotkey_from_vk, HotkeyRegistrationStatus};
 use crate::platform_win::icons;
+pub use crate::platform_win::messages::{
+    WM_SETTINGS_ACTION_APPLY_UPDATE, WM_SETTINGS_ACTION_CHECK_UPDATE,
+    WM_SETTINGS_ACTION_CLEAR_EXECUTE, WM_SETTINGS_ACTION_CLEAR_PREVIEW,
+    WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
+    WM_SETTINGS_ACTION_OPEN_RELEASES, WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY,
+    WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_ACTION_RESET_ZONES,
+    WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS, WM_SETTINGS_ACTION_TEST_NOTIFICATION,
+    WM_SETTINGS_APPLIED, WM_SETTINGS_HOTKEY_RECORDING,
+};
+use crate::platform_win::shell_icons::{self, WM_SHELL_ICON_READY};
 use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
-use crate::ui_model::{format_bytes, ThemePalette, UiRadius};
+use crate::platform_win::widget_detail_view::{self, WM_WIDGET_DETAIL_ACTION};
+use crate::platform_win::zone_editor_view::{self, WM_ZONE_EDITOR_ACTION};
+use crate::ui_model::{format_bytes, friendly_app_name, ThemePalette, UiRadius};
 use clipisland_core::config::{AppConfig, IslandPillMode, LayoutMode, ThemeMode, TriggerConfig};
 use clipisland_core::desktop_zones::DesktopZonesConfig;
-use clipisland_core::model::PerfSnapshot;
+use clipisland_core::model::{
+    ClearFilter, ClearPreview, ClearSourceFilter, ClearTimePreset, ClearTypeFilter, PerfSnapshot,
+    SourceAppStat,
+};
 use clipisland_core::notifications::NotificationListenerStatus;
 use clipisland_core::updater::{UpdateState, CURRENT_VERSION};
 use clipisland_core::widgets::{
     parse_hex_color, DesktopWidgetConfig, WidgetKind, WidgetLayer, MAX_DESKTOP_WIDGETS,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -33,42 +52,81 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
     VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, LoadCursorW,
-    LoadIconW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, ICON_BIG, ICON_SMALL, IDC_ARROW, MINMAXINFO,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
-    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_THICKFRAME,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, KillTimer,
+    LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETICON,
+    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 
-pub const WM_SETTINGS_APPLIED: u32 = WM_APP + 30;
-pub const WM_SETTINGS_ACTION_REBUILD_FTS: u32 = WM_APP + 31;
-pub const WM_SETTINGS_ACTION_CLEAR_THUMBS: u32 = WM_APP + 32;
-pub const WM_SETTINGS_ACTION_EXPORT_CSV: u32 = WM_APP + 33;
-pub const WM_SETTINGS_ACTION_CHECK_UPDATE: u32 = WM_APP + 34;
-pub const WM_SETTINGS_ACTION_APPLY_UPDATE: u32 = WM_APP + 35;
-pub const WM_SETTINGS_ACTION_OPEN_RELEASES: u32 = WM_APP + 36;
-pub const WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY: u32 = WM_APP + 37;
-pub const WM_SETTINGS_HOTKEY_RECORDING: u32 = WM_APP + 38;
-pub const WM_SETTINGS_ACTION_TEST_NOTIFICATION: u32 = WM_APP + 39;
-pub const WM_SETTINGS_ACTION_RESET_ZONES: u32 = WM_APP + 41;
-pub const WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS: u32 = WM_APP + 42;
+const TIMER_CLEAR_CONFIRM: usize = 9001;
 
-/// Logical DIP client dimensions (scaled by Per-Monitor V2 DPI and user-resizable).
+/// Logical DIP client dimensions (scaled by Per-Monitor V2 DPI and freely resizable down to 380×420).
 const CLIENT_W_DIP: i32 = 760;
 const CLIENT_H_DIP: i32 = 640;
-const MIN_CLIENT_W_DIP: i32 = 700;
-const MIN_CLIENT_H_DIP: i32 = 620;
+const MIN_CLIENT_W_DIP: i32 = 380;
+const MIN_CLIENT_H_DIP: i32 = 420;
 const SIDEBAR_W: f32 = 166.0;
+const COMPACT_RAIL_W: f32 = 52.0;
+const NARROW_TOP_BAR_H: f32 = 44.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingsViewport {
+    /// >= 680 DIP: full 166px sidebar + spacious content
+    Wide,
+    /// 480..679 DIP: 52px icon-only rail + content
+    Compact,
+    /// < 480 DIP: 44px top horizontal icon bar + full-width content
+    Narrow,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SettingsLayoutMetrics {
+    viewport: SettingsViewport,
+    nav_w: f32,
+    top_bar_h: f32,
+    cx: f32,
+    cr: f32,
+}
+
+fn compute_settings_layout(win_w: f32) -> SettingsLayoutMetrics {
+    let w = win_w.max(MIN_CLIENT_W_DIP as f32);
+    if w >= 680.0 {
+        SettingsLayoutMetrics {
+            viewport: SettingsViewport::Wide,
+            nav_w: SIDEBAR_W,
+            top_bar_h: 0.0,
+            cx: SIDEBAR_W + 24.0,
+            cr: (w - 28.0).max(SIDEBAR_W + 220.0),
+        }
+    } else if w >= 480.0 {
+        SettingsLayoutMetrics {
+            viewport: SettingsViewport::Compact,
+            nav_w: COMPACT_RAIL_W,
+            top_bar_h: 0.0,
+            cx: COMPACT_RAIL_W + 16.0,
+            cr: (w - 16.0).max(COMPACT_RAIL_W + 220.0),
+        }
+    } else {
+        SettingsLayoutMetrics {
+            viewport: SettingsViewport::Narrow,
+            nav_w: 0.0,
+            top_bar_h: NARROW_TOP_BAR_H,
+            cx: 14.0,
+            cr: (w - 14.0).max(240.0),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SettingsTab {
@@ -84,17 +142,30 @@ enum SettingsTab {
     About,
 }
 
+const ALL_TABS_ORDERED: [SettingsTab; 10] = [
+    SettingsTab::Appearance,
+    SettingsTab::Trigger,
+    SettingsTab::Shortcuts,
+    SettingsTab::DesktopWidgets,
+    SettingsTab::DesktopZones,
+    SettingsTab::Notifications,
+    SettingsTab::Storage,
+    SettingsTab::Privacy,
+    SettingsTab::Perf,
+    SettingsTab::About,
+];
+
 const SIDEBAR_GROUPS: [(&str, &[SettingsTab]); 3] = [
     (
-        "基础",
+        ZH.grp_basic,
         &[SettingsTab::Appearance, SettingsTab::Trigger, SettingsTab::Shortcuts],
     ),
     (
-        "桌面工具",
+        ZH.grp_desktop,
         &[SettingsTab::DesktopWidgets, SettingsTab::DesktopZones, SettingsTab::Notifications],
     ),
     (
-        "数据与系统",
+        ZH.grp_system,
         &[SettingsTab::Storage, SettingsTab::Privacy, SettingsTab::Perf, SettingsTab::About],
     ),
 ];
@@ -102,6 +173,26 @@ const SIDEBAR_GROUPS: [(&str, &[SettingsTab]); 3] = [
 const SIDEBAR_GROUP_HEADER_H: f32 = 16.0;
 const SIDEBAR_ITEM_H: f32 = 30.0;
 const SIDEBAR_GROUP_GAP: f32 = 12.0;
+
+fn tab_content_height(tab: SettingsTab) -> f32 {
+    match tab {
+        SettingsTab::Trigger => 540.0,
+        SettingsTab::Shortcuts => 380.0,
+        SettingsTab::Appearance => 380.0,
+        SettingsTab::DesktopWidgets => 560.0,
+        SettingsTab::DesktopZones => 530.0,
+        SettingsTab::Notifications => 490.0,
+        SettingsTab::Storage => 560.0,
+        SettingsTab::Privacy => 320.0,
+        SettingsTab::Perf => 370.0,
+        SettingsTab::About => 460.0,
+    }
+}
+
+fn max_scroll_for_tab(tab: SettingsTab, win_h: f32, top_bar_h: f32) -> f32 {
+    let visible_h = (win_h - top_bar_h).max(160.0);
+    (tab_content_height(tab) - visible_h).max(0.0)
+}
 
 fn sidebar_layout() -> (Vec<(&'static str, f32)>, Vec<(SettingsTab, D2D_RECT_F)>) {
     let mut headers = Vec::with_capacity(SIDEBAR_GROUPS.len());
@@ -129,29 +220,93 @@ fn sidebar_layout() -> (Vec<(&'static str, f32)>, Vec<(SettingsTab, D2D_RECT_F)>
     (headers, items)
 }
 
-fn sidebar_tab_at(y: f32) -> Option<SettingsTab> {
-    let (_, items) = sidebar_layout();
-    for (tab, rect) in items {
-        if y >= rect.top && y <= rect.bottom + 2.0 {
-            return Some(tab);
+fn compact_rail_items() -> Vec<(SettingsTab, D2D_RECT_F)> {
+    let mut items = Vec::with_capacity(10);
+    let mut y = 48.0f32;
+    for &tab in &ALL_TABS_ORDERED {
+        items.push((
+            tab,
+            D2D_RECT_F {
+                left: 8.0,
+                top: y,
+                right: COMPACT_RAIL_W - 8.0,
+                bottom: y + 32.0,
+            },
+        ));
+        y += 36.0;
+    }
+    items
+}
+
+fn narrow_top_bar_items(win_w: f32) -> Vec<(SettingsTab, D2D_RECT_F)> {
+    let n = ALL_TABS_ORDERED.len() as f32;
+    let pad = 8.0;
+    let cell_w = ((win_w - pad * 2.0) / n).max(28.0);
+    ALL_TABS_ORDERED
+        .iter()
+        .enumerate()
+        .map(|(i, &tab)| {
+            let l = pad + i as f32 * cell_w + 2.0;
+            (
+                tab,
+                D2D_RECT_F {
+                    left: l,
+                    top: 6.0,
+                    right: l + cell_w - 4.0,
+                    bottom: NARROW_TOP_BAR_H - 6.0,
+                },
+            )
+        })
+        .collect()
+}
+
+fn nav_tab_at(win_w: f32, x: f32, y: f32) -> Option<SettingsTab> {
+    let layout = compute_settings_layout(win_w);
+    match layout.viewport {
+        SettingsViewport::Wide => {
+            if x >= layout.nav_w {
+                return None;
+            }
+            let (_, items) = sidebar_layout();
+            items
+                .into_iter()
+                .find(|(_, r)| y >= r.top && y <= r.bottom + 2.0)
+                .map(|(tab, _)| tab)
+        }
+        SettingsViewport::Compact => {
+            if x >= layout.nav_w {
+                return None;
+            }
+            compact_rail_items()
+                .into_iter()
+                .find(|(_, r)| y >= r.top && y <= r.bottom + 2.0)
+                .map(|(tab, _)| tab)
+        }
+        SettingsViewport::Narrow => {
+            if y >= layout.top_bar_h {
+                return None;
+            }
+            narrow_top_bar_items(win_w)
+                .into_iter()
+                .find(|(_, r)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
+                .map(|(tab, _)| tab)
         }
     }
-    None
 }
 
 impl SettingsTab {
     fn label(&self) -> &'static str {
         match self {
-            SettingsTab::Trigger => "顶部触发",
-            SettingsTab::Shortcuts => "快捷键与粘贴",
-            SettingsTab::Appearance => "外观与启动",
-            SettingsTab::DesktopZones => "桌面整理",
-            SettingsTab::DesktopWidgets => "桌面卡",
-            SettingsTab::Notifications => "消息通知",
-            SettingsTab::Storage => "存储与限额",
-            SettingsTab::Privacy => "隐私与安全",
-            SettingsTab::Perf => "性能诊断",
-            SettingsTab::About => "关于与更新",
+            SettingsTab::Trigger => ZH.tab_trigger,
+            SettingsTab::Shortcuts => ZH.tab_shortcuts,
+            SettingsTab::Appearance => ZH.tab_appearance,
+            SettingsTab::DesktopZones => ZH.tab_zones,
+            SettingsTab::DesktopWidgets => ZH.tab_widgets,
+            SettingsTab::Notifications => ZH.tab_notifications,
+            SettingsTab::Storage => ZH.tab_storage,
+            SettingsTab::Privacy => ZH.tab_privacy,
+            SettingsTab::Perf => ZH.tab_perf,
+            SettingsTab::About => ZH.tab_about,
         }
     }
 
@@ -292,6 +447,7 @@ enum WidgetListHover {
 }
 
 fn classify_widget_list_hover(
+    cx: f32,
     cr: f32,
     win_h: f32,
     y: f32,
@@ -299,7 +455,6 @@ fn classify_widget_list_hover(
     cards_len: usize,
     page: usize,
 ) -> Option<WidgetListHover> {
-    let cx = SIDEBAR_W + 24.0;
     if x < cx || x > cr {
         return None;
     }
@@ -343,8 +498,7 @@ enum WidgetListClick {
     None,
 }
 
-fn classify_widget_list_click(cr: f32, win_h: f32, y: f32, x: f32, cards_len: usize, page: usize) -> WidgetListClick {
-    let cx = SIDEBAR_W + 24.0;
+fn classify_widget_list_click(cx: f32, cr: f32, win_h: f32, y: f32, x: f32, cards_len: usize, page: usize) -> WidgetListClick {
     let rpp = card_rows_per_page(win_h);
     if rect_contains(widget_global_switch_rect(cr), x, y) {
         return WidgetListClick::ToggleGlobal;
@@ -750,6 +904,215 @@ const ABOUT_AUTOCHECK_Y: f32 = 240.0;
 const ABOUT_SAFETY_Y: f32 = 296.0;
 const ABOUT_REPO_Y: f32 = 352.0;
 
+// Storage tab & flat "清理历史" precision-clear card geometry (shared by paint, hit-testing, and tests).
+const STORAGE_ROW_TOP: f32 = 58.0;
+const STORAGE_ROW_H: f32 = 44.0;
+const CLEAR_CARD_TOP: f32 = 248.0;
+const CLEAR_CARD_HEADER_BOTTOM: f32 = 284.0;
+const CLEAR_TIME_TOP: f32 = 296.0;
+const CLEAR_TIME_H: f32 = 30.0;
+const CLEAR_TYPE_TOP: f32 = 336.0;
+const CLEAR_TYPE_H: f32 = 30.0;
+const CLEAR_SOURCE_TOP: f32 = 376.0;
+const CLEAR_SOURCE_H: f32 = 34.0;
+const CLEAR_PROTECT_TOP: f32 = 420.0;
+const CLEAR_PROTECT_H: f32 = 32.0;
+const CLEAR_FOOTER_DIV_Y: f32 = 462.0;
+const CLEAR_FOOTER_BTN_TOP: f32 = 474.0;
+const CLEAR_FOOTER_BTN_H: f32 = 32.0;
+const CLEAR_FEEDBACK_TOP: f32 = 514.0;
+const CLEAR_CARD_BOTTOM: f32 = 544.0;
+const CLEAR_LABEL_W: f32 = 46.0;
+const CLEAR_SOURCE_MENU_ITEM_H: f32 = 32.0;
+const CLEAR_SOURCE_MENU_MAX_ROWS: usize = 6;
+
+/// Interactive filter draft inside Settings → Storage → 清理历史.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClearDraftFilter {
+    pub time: ClearTimePreset,
+    pub type_filter: ClearTypeFilter,
+    pub source: ClearSourceFilter,
+    pub protect_pinned_fav: bool,
+}
+
+impl Default for ClearDraftFilter {
+    fn default() -> Self {
+        Self {
+            time: ClearTimePreset::OlderThan30Days,
+            type_filter: ClearTypeFilter::All,
+            source: ClearSourceFilter::All,
+            protect_pinned_fav: true,
+        }
+    }
+}
+
+impl ClearDraftFilter {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn to_core_filter(&self, now_ms: i64, local_midnight_ms: i64) -> ClearFilter {
+        let (from_ts_ms, to_ts_ms) = self.time.to_bounds(now_ms, local_midnight_ms);
+        ClearFilter {
+            from_ts_ms,
+            to_ts_ms,
+            type_filter: self.type_filter,
+            source_filter: self.source.clone(),
+            keyword: None,
+            include_protected: !self.protect_pinned_fav,
+        }
+    }
+}
+
+/// Live preview & source stats snapshot pushed from the core engine to Settings → Storage.
+#[derive(Clone, Debug, Default)]
+pub struct ClearStorageSnapshot {
+    pub preview: ClearPreview,
+    pub sources: Vec<SourceAppStat>,
+    pub total_items: usize,
+    pub total_bytes: u64,
+    pub feedback: Option<String>,
+}
+
+fn clear_ctrl_left(cx: f32) -> f32 {
+    cx + 16.0 + CLEAR_LABEL_W
+}
+
+fn clear_ctrl_right(cr: f32) -> f32 {
+    cr - 16.0
+}
+
+fn clear_reset_btn_rect(cr: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: cr - 58.0,
+        top: CLEAR_CARD_TOP + 6.0,
+        right: cr - 14.0,
+        bottom: CLEAR_CARD_HEADER_BOTTOM - 6.0,
+    }
+}
+
+/// Proportional widths for the 6 time presets (`全部` | `1 小时内` `今天` | `超过 7 天` `超过 30 天` `超过 90 天`).
+fn clear_time_cell_rects(cx: f32, cr: f32) -> [(ClearTimePreset, D2D_RECT_F); 6] {
+    const WEIGHTS: [f32; 6] = [0.75, 1.12, 0.78, 1.12, 1.18, 1.18];
+    const GROUP_GAP: f32 = 9.0;
+    let l = clear_ctrl_left(cx) + 2.0;
+    let r = clear_ctrl_right(cr) - 2.0;
+    let usable = (r - l - GROUP_GAP * 2.0).max(240.0);
+    let w_sum: f32 = WEIGHTS.iter().sum();
+    let mut cur = l;
+    let mut out = [(
+        ClearTimePreset::All,
+        D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    ); 6];
+    for (i, preset) in ClearTimePreset::ALL.iter().enumerate() {
+        if i == 1 || i == 3 {
+            cur += GROUP_GAP;
+        }
+        let w = usable * (WEIGHTS[i] / w_sum);
+        out[i] = (
+            *preset,
+            D2D_RECT_F {
+                left: cur,
+                top: CLEAR_TIME_TOP + 2.0,
+                right: cur + w,
+                bottom: CLEAR_TIME_TOP + CLEAR_TIME_H - 2.0,
+            },
+        );
+        cur += w;
+    }
+    out
+}
+
+fn clear_type_cell_rects(cx: f32, cr: f32) -> [(ClearTypeFilter, D2D_RECT_F); 6] {
+    let l = clear_ctrl_left(cx) + 2.0;
+    let r = clear_ctrl_right(cr) - 2.0;
+    let cell_w = ((r - l) / 6.0).max(36.0);
+    let mut out = [(
+        ClearTypeFilter::All,
+        D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    ); 6];
+    for (i, ty) in ClearTypeFilter::ALL.iter().enumerate() {
+        let x0 = l + i as f32 * cell_w;
+        out[i] = (
+            *ty,
+            D2D_RECT_F {
+                left: x0,
+                top: CLEAR_TYPE_TOP + 2.0,
+                right: x0 + cell_w,
+                bottom: CLEAR_TYPE_TOP + CLEAR_TYPE_H - 2.0,
+            },
+        );
+    }
+    out
+}
+
+fn clear_source_trigger_rect(cx: f32, cr: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: clear_ctrl_left(cx),
+        top: CLEAR_SOURCE_TOP,
+        right: clear_ctrl_right(cr),
+        bottom: CLEAR_SOURCE_TOP + CLEAR_SOURCE_H,
+    }
+}
+
+fn clear_source_menu_rect(cx: f32, cr: f32, win_h: f32, total_rows: usize) -> D2D_RECT_F {
+    let trig = clear_source_trigger_rect(cx, cr);
+    let vis = total_rows.clamp(1, CLEAR_SOURCE_MENU_MAX_ROWS);
+    let h = vis as f32 * CLEAR_SOURCE_MENU_ITEM_H + 8.0;
+    let down_top = trig.bottom + 4.0;
+    let top = if down_top + h <= win_h - 10.0 {
+        down_top
+    } else {
+        (trig.top - 4.0 - h).max(16.0)
+    };
+    D2D_RECT_F {
+        left: trig.left,
+        top,
+        right: trig.right,
+        bottom: top + h,
+    }
+}
+
+fn clear_source_menu_row_at(
+    cx: f32,
+    cr: f32,
+    win_h: f32,
+    total_rows: usize,
+    scroll: usize,
+    x: f32,
+    y: f32,
+) -> Option<usize> {
+    let mr = clear_source_menu_rect(cx, cr, win_h, total_rows);
+    if x < mr.left || x > mr.right || y < mr.top + 4.0 || y >= mr.bottom - 4.0 {
+        return None;
+    }
+    let rel = ((y - (mr.top + 4.0)) / CLEAR_SOURCE_MENU_ITEM_H).floor() as usize;
+    let idx = scroll + rel;
+    if idx < total_rows {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+fn clear_protect_switch_rect(cr: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: clear_ctrl_right(cr) - 38.0,
+        top: CLEAR_PROTECT_TOP + 5.0,
+        right: clear_ctrl_right(cr),
+        bottom: CLEAR_PROTECT_TOP + 27.0,
+    }
+}
+
+fn clear_exec_btn_rect(cr: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: clear_ctrl_right(cr) - 134.0,
+        top: CLEAR_FOOTER_BTN_TOP,
+        right: clear_ctrl_right(cr),
+        bottom: CLEAR_FOOTER_BTN_TOP + CLEAR_FOOTER_BTN_H,
+    }
+}
+
 struct SettingsD2d {
     _d2d: ID2D1Factory,
     typo: TypographyContext,
@@ -762,20 +1125,41 @@ struct SettingsD2d {
     font_title: IDWriteTextFormat,
     font_small: IDWriteTextFormat,
     font_small_wrap: IDWriteTextFormat,
+    icon_bitmaps: RefCell<HashMap<PathBuf, ID2D1Bitmap>>,
+}
+
+/// Mutually-exclusive interactive modal/capture state for the Settings window.
+/// Eliminates impossible flag combinations (e.g. recording a hotkey while a dropdown is open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsInteraction {
+    #[default]
+    Idle,
+    HotkeyMenu {
+        field: HotkeyField,
+        hover_idx: Option<usize>,
+    },
+    HotkeyRecording(HotkeyField),
+    OpacityDrag,
+    SourceMenu {
+        scroll: usize,
+        hover_idx: Option<usize>,
+    },
+    ClearConfirm,
 }
 
 struct SettingsState {
     hwnd: HWND,
     owner_hwnd: HWND,
     tab: SettingsTab,
+    scroll_y: f32,
     widget_page: usize,
     hover_tab: Option<SettingsTab>,
     hover_widget: Option<WidgetListHover>,
     tracking_mouse: bool,
-    open_dropdown: Option<HotkeyField>,
-    dropdown_hover_idx: Option<usize>,
-    recording_hotkey: Option<HotkeyField>,
-    dragging_opacity: bool,
+    interaction: SettingsInteraction,
+    clear_draft: ClearDraftFilter,
+    clear_snap: ClearStorageSnapshot,
+    clear_preview_rev: u64,
     config: AppConfig,
     save_failed: bool,
     hotkey_status: HotkeyRegistrationStatus,
@@ -785,22 +1169,113 @@ struct SettingsState {
     d2d: Option<SettingsD2d>,
 }
 
-fn set_hotkey_recording(st: &mut SettingsState, next: Option<HotkeyField>) {
-    let was = st.recording_hotkey.is_some();
-    let now = next.is_some();
-    st.recording_hotkey = next;
-    if now {
-        st.open_dropdown = None;
-        st.dropdown_hover_idx = None;
+impl SettingsState {
+    #[inline]
+    fn hotkey_menu_field(&self) -> Option<HotkeyField> {
+        match self.interaction {
+            SettingsInteraction::HotkeyMenu { field, .. } => Some(field),
+            _ => None,
+        }
     }
-    if was != now {
+
+    #[inline]
+    fn hotkey_menu_hover(&self) -> Option<usize> {
+        match self.interaction {
+            SettingsInteraction::HotkeyMenu { hover_idx, .. } => hover_idx,
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn recording_hotkey(&self) -> Option<HotkeyField> {
+        match self.interaction {
+            SettingsInteraction::HotkeyRecording(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn is_dragging_opacity(&self) -> bool {
+        matches!(self.interaction, SettingsInteraction::OpacityDrag)
+    }
+
+    #[inline]
+    fn is_source_menu_open(&self) -> bool {
+        matches!(self.interaction, SettingsInteraction::SourceMenu { .. })
+    }
+
+    #[inline]
+    fn source_menu_scroll(&self) -> usize {
+        match self.interaction {
+            SettingsInteraction::SourceMenu { scroll, .. } => scroll,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn source_menu_hover(&self) -> Option<usize> {
+        match self.interaction {
+            SettingsInteraction::SourceMenu { hover_idx, .. } => hover_idx,
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn is_clear_confirming(&self) -> bool {
+        matches!(self.interaction, SettingsInteraction::ClearConfirm)
+    }
+}
+
+fn set_interaction(st: &mut SettingsState, next: SettingsInteraction) {
+    let prev_recording = st.recording_hotkey().is_some();
+    let prev_confirm = st.is_clear_confirming();
+    let next_recording = matches!(next, SettingsInteraction::HotkeyRecording(_));
+    let next_confirm = matches!(next, SettingsInteraction::ClearConfirm);
+
+    st.interaction = next;
+
+    if prev_confirm && !next_confirm {
+        unsafe {
+            let _ = KillTimer(st.hwnd, TIMER_CLEAR_CONFIRM);
+        }
+    }
+    if prev_recording != next_recording {
         unsafe {
             let _ = PostMessageW(
                 st.owner_hwnd,
                 WM_SETTINGS_HOTKEY_RECORDING,
-                WPARAM(usize::from(now)),
+                WPARAM(usize::from(next_recording)),
                 LPARAM(0),
             );
+        }
+    }
+}
+
+fn cancel_clear_confirm(st: &mut SettingsState) {
+    if st.is_clear_confirming() {
+        set_interaction(st, SettingsInteraction::Idle);
+    }
+}
+
+fn request_clear_preview(st: &mut SettingsState) {
+    st.clear_preview_rev = st.clear_preview_rev.wrapping_add(1);
+    unsafe {
+        let _ = PostMessageW(
+            st.owner_hwnd,
+            WM_SETTINGS_ACTION_CLEAR_PREVIEW,
+            WPARAM(st.clear_preview_rev as usize),
+            LPARAM(0),
+        );
+    }
+}
+
+fn set_hotkey_recording(st: &mut SettingsState, next: Option<HotkeyField>) {
+    match next {
+        Some(field) => set_interaction(st, SettingsInteraction::HotkeyRecording(field)),
+        None => {
+            if st.recording_hotkey().is_some() {
+                set_interaction(st, SettingsInteraction::Idle);
+            }
         }
     }
 }
@@ -813,6 +1288,73 @@ thread_local! {
 
 pub fn take_updated_config() -> Option<AppConfig> {
     LAST_UPDATED_CONFIG.with(|slot| slot.borrow_mut().take())
+}
+
+/// Returns the currently selected clipboard clear filter draft in the Settings window.
+pub fn peek_clear_draft_filter() -> ClearDraftFilter {
+    SETTINGS_WIN.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|st| st.clear_draft.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// Returns true only when the Settings window is open on the Storage tab.
+pub fn is_storage_tab_open() -> bool {
+    SETTINGS_WIN.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|st| st.tab == SettingsTab::Storage)
+    })
+}
+
+/// Pushes refreshed preview counts, per-source stats, and optional completion feedback to Settings → Storage.
+pub fn update_clear_storage_snapshot(mut snapshot: ClearStorageSnapshot) {
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            let stale_source = match &st.clear_draft.source {
+                ClearSourceFilter::All => false,
+                ClearSourceFilter::Unknown => !snapshot.sources.iter().any(|s| s.key.is_empty()),
+                ClearSourceFilter::App(k) => !snapshot.sources.iter().any(|s| s.key == *k),
+            };
+            if stale_source {
+                st.clear_draft.source = ClearSourceFilter::All;
+                request_clear_preview(st);
+            }
+            if snapshot.preview.match_count == 0 {
+                cancel_clear_confirm(st);
+            }
+            if snapshot.feedback.is_none() {
+                snapshot.feedback = st.clear_snap.feedback.clone();
+            }
+            st.clear_snap = snapshot;
+            let total_rows = 1 + st.clear_snap.sources.len();
+            let max_scroll = total_rows.saturating_sub(CLEAR_SOURCE_MENU_MAX_ROWS);
+            if let SettingsInteraction::SourceMenu { ref mut scroll, .. } = st.interaction {
+                if *scroll > max_scroll {
+                    *scroll = max_scroll;
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
+}
+
+/// Updates performance metrics asynchronously after background disk stats finish scanning.
+pub fn update_perf_snapshot(perf: PerfSnapshot) {
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            st.perf = perf;
+            if st.tab == SettingsTab::Perf {
+                unsafe {
+                    let _ = InvalidateRect(st.hwnd, None, false);
+                }
+            }
+        }
+    });
 }
 
 pub fn update_hotkey_status(status: HotkeyRegistrationStatus) {
@@ -910,6 +1452,25 @@ pub fn open_desktop_zones_settings(
     );
 }
 
+/// Opens settings directly on the "存储" tab for multi-dimensional clipboard clearing.
+pub fn open_storage_settings(
+    owner_hwnd: HWND,
+    config: AppConfig,
+    perf: PerfSnapshot,
+    hotkey_status: HotkeyRegistrationStatus,
+    update_state: UpdateState,
+) {
+    open_settings_internal(
+        owner_hwnd,
+        config,
+        perf,
+        hotkey_status,
+        update_state,
+        SettingsTab::Storage,
+        WidgetLaunch::KeepTab,
+    );
+}
+
 fn open_settings_internal(
     owner_hwnd: HWND,
     config: AppConfig,
@@ -925,11 +1486,17 @@ fn open_settings_internal(
         SETTINGS_WIN.with(|slot| {
             if let Some(ref mut st) = *slot.borrow_mut() {
                 st.tab = initial_tab;
+                st.scroll_y = 0.0;
                 st.config = config;
                 st.perf = perf;
                 st.hotkey_status = hotkey_status;
                 st.update_state = update_state;
                 st.notif_status = LAST_NOTIF_STATUS.with(|s| s.borrow().clone());
+                set_interaction(st, SettingsInteraction::Idle);
+                if initial_tab == SettingsTab::Storage {
+                    st.clear_snap.feedback = None;
+                    request_clear_preview(st);
+                }
             }
         });
         unsafe {
@@ -966,7 +1533,7 @@ fn open_settings_internal(
         let Ok(hwnd) = CreateWindowExW(
             ex_style,
             class_name,
-            w!("布吉岛 设置与性能诊断"),
+            w!("布吉岛 设置"),
             style,
             100,
             100,
@@ -1028,14 +1595,15 @@ fn open_settings_internal(
                 hwnd,
                 owner_hwnd,
                 tab: initial_tab,
+                scroll_y: 0.0,
                 widget_page: 0,
                 hover_tab: None,
                 hover_widget: None,
                 tracking_mouse: false,
-                open_dropdown: None,
-                dropdown_hover_idx: None,
-                recording_hotkey: None,
-                dragging_opacity: false,
+                interaction: SettingsInteraction::Idle,
+                clear_draft: ClearDraftFilter::default(),
+                clear_snap: ClearStorageSnapshot::default(),
+                clear_preview_rev: 0,
                 config,
                 save_failed: false,
                 hotkey_status,
@@ -1044,6 +1612,11 @@ fn open_settings_internal(
                 perf,
                 d2d,
             });
+            if initial_tab == SettingsTab::Storage {
+                if let Some(ref mut st) = *slot.borrow_mut() {
+                    request_clear_preview(st);
+                }
+            }
         });
 
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1110,7 +1683,13 @@ pub fn apply_widget_launch(settings_hwnd: HWND, launch: WidgetLaunch) {
         }
     });
     if let Some((detail_target, draft, dark)) = target {
-        widget_detail_view::open(settings_hwnd, detail_target, draft, dark, SIDEBAR_W);
+        let (nav_w, detail_target, draft, dark) = {
+            let win_w = SETTINGS_WIN
+                .with(|slot| slot.borrow().as_ref().and_then(|st| st.d2d.as_ref().map(|d| unsafe { d.rt.GetSize().width })))
+                .unwrap_or(CLIENT_W_DIP as f32);
+            (compute_settings_layout(win_w).nav_w, detail_target, draft, dark)
+        };
+        widget_detail_view::open(settings_hwnd, detail_target, draft, dark, nav_w);
     }
     unsafe {
         let _ = InvalidateRect(settings_hwnd, None, false);
@@ -1203,6 +1782,7 @@ fn init_settings_d2d(hwnd: HWND) -> windows::core::Result<SettingsD2d> {
             font_title,
             font_small,
             font_small_wrap,
+            icon_bitmaps: RefCell::new(HashMap::new()),
         })
     }
 }
@@ -1270,16 +1850,84 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_SHELL_ICON_READY => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_CLEAR_CONFIRM {
+                SETTINGS_WIN.with(|slot| {
+                    if let Some(ref mut st) = *slot.borrow_mut() {
+                        cancel_clear_confirm(st);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            SETTINGS_WIN.with(|slot| {
+                if let Some(ref mut st) = *slot.borrow_mut() {
+                    if st.tab == SettingsTab::Storage && st.is_source_menu_open() {
+                        let total_rows = 1 + st.clear_snap.sources.len();
+                        let max_scroll = total_rows.saturating_sub(CLEAR_SOURCE_MENU_MAX_ROWS);
+                        if max_scroll > 0 {
+                            if let SettingsInteraction::SourceMenu { ref mut scroll, .. } = st.interaction {
+                                let next = if delta > 0 {
+                                    scroll.saturating_sub(1)
+                                } else {
+                                    (*scroll + 1).min(max_scroll)
+                                };
+                                if next != *scroll {
+                                    *scroll = next;
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                        }
+                    } else if !widget_detail_view::is_open() && !zone_editor_view::is_open() {
+                        let (client_w, win_h) = st
+                            .d2d
+                            .as_ref()
+                            .map(|d| {
+                                let sz = d.rt.GetSize();
+                                (sz.width, sz.height)
+                            })
+                            .unwrap_or((CLIENT_W_DIP as f32, CLIENT_H_DIP as f32));
+                        let layout = compute_settings_layout(client_w);
+                        let max_scroll = max_scroll_for_tab(st.tab, win_h, layout.top_bar_h);
+                        if max_scroll > 0.0 {
+                            let step = (delta as f32 / 120.0) * 44.0;
+                            let next = (st.scroll_y - step).clamp(0.0, max_scroll);
+                            if (next - st.scroll_y).abs() > 0.25 {
+                                st.scroll_y = next;
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             if w > 0 && h > 0 {
                 SETTINGS_WIN.with(|slot| {
                     if let Some(ref mut st) = *slot.borrow_mut() {
-                        st.open_dropdown = None;
-                        st.dropdown_hover_idx = None;
+                        if matches!(
+                            st.interaction,
+                            SettingsInteraction::HotkeyMenu { .. }
+                                | SettingsInteraction::SourceMenu { .. }
+                        ) {
+                            set_interaction(st, SettingsInteraction::Idle);
+                        }
                         if let Some(ref d2d) = st.d2d {
                             let _ = d2d.rt.Resize(&D2D_SIZE_U { width: w, height: h });
+                            let sz = d2d.rt.GetSize();
+                            let layout = compute_settings_layout(sz.width);
+                            let max_s = max_scroll_for_tab(st.tab, sz.height, layout.top_bar_h);
+                            st.scroll_y = st.scroll_y.clamp(0.0, max_s);
                         }
                     }
                 });
@@ -1328,7 +1976,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let dpi = GetDpiForWindow(hwnd);
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let mut need_track = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
@@ -1344,26 +1992,55 @@ unsafe extern "system" fn settings_wnd_proc(
                             (sz.width, sz.height)
                         })
                         .unwrap_or((CLIENT_W_DIP as f32, CLIENT_H_DIP as f32));
-                    let cr = client_w - 28.0;
-                    if st.dragging_opacity && st.tab == SettingsTab::Appearance {
+                    let layout = compute_settings_layout(client_w);
+                    let cx = layout.cx;
+                    let cr = layout.cr;
+                    let y = raw_y - layout.top_bar_h + st.scroll_y;
+                    let content_h = (win_h - layout.top_bar_h + st.scroll_y).max(win_h);
+
+                    if st.is_dragging_opacity() && st.tab == SettingsTab::Appearance {
                         let next = opacity_percent_from_x(cr, x);
                         if st.config.appearance.bg_opacity_percent != next {
                             st.config.appearance.bg_opacity_percent = next;
                             push_config_update(st);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
-                    } else if let Some(field) = st.open_dropdown {
+                    } else if let Some(field) = st.hotkey_menu_field() {
                         let next_hover = hotkey_menu_item_at(cr, field, x, y);
-                        if st.dropdown_hover_idx != next_hover {
-                            st.dropdown_hover_idx = next_hover;
+                        if st.hotkey_menu_hover() != next_hover {
+                            st.interaction = SettingsInteraction::HotkeyMenu {
+                                field,
+                                hover_idx: next_hover,
+                            };
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    } else if st.tab == SettingsTab::Storage && st.is_source_menu_open() {
+                        let total_rows = 1 + st.clear_snap.sources.len();
+                        let scroll = st.source_menu_scroll();
+                        let next_hover = clear_source_menu_row_at(
+                            cx,
+                            cr,
+                            content_h,
+                            total_rows,
+                            scroll,
+                            x,
+                            y,
+                        );
+                        if st.source_menu_hover() != next_hover {
+                            st.interaction = SettingsInteraction::SourceMenu {
+                                scroll,
+                                hover_idx: next_hover,
+                            };
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     } else {
-                        let next_tab = if x < SIDEBAR_W { sidebar_tab_at(y) } else { None };
+                        let next_tab = nav_tab_at(client_w, x, raw_y);
                         let next_widget = if st.tab == SettingsTab::DesktopWidgets
                             && !widget_detail_view::is_open()
+                            && next_tab.is_none()
                         {
                             classify_widget_list_hover(
+                                cx,
                                 cr,
                                 win_h,
                                 y,
@@ -1397,9 +2074,19 @@ unsafe extern "system" fn settings_wnd_proc(
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
                     st.tracking_mouse = false;
+                    let mut dirty = false;
                     if st.hover_tab.is_some() || st.hover_widget.is_some() {
                         st.hover_tab = None;
                         st.hover_widget = None;
+                        dirty = true;
+                    }
+                    if let SettingsInteraction::SourceMenu { ref mut hover_idx, .. } = st.interaction {
+                        if hover_idx.is_some() {
+                            *hover_idx = None;
+                            dirty = true;
+                        }
+                    }
+                    if dirty {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -1410,8 +2097,8 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut stopped = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
-                    if st.dragging_opacity {
-                        st.dragging_opacity = false;
+                    if st.is_dragging_opacity() {
+                        set_interaction(st, SettingsInteraction::Idle);
                         stopped = true;
                     }
                 }
@@ -1424,17 +2111,8 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_KILLFOCUS => {
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
-                    let mut dirty = false;
-                    if st.open_dropdown.is_some() {
-                        st.open_dropdown = None;
-                        st.dropdown_hover_idx = None;
-                        dirty = true;
-                    }
-                    if st.recording_hotkey.is_some() {
-                        set_hotkey_recording(st, None);
-                        dirty = true;
-                    }
-                    if dirty {
+                    if st.interaction != SettingsInteraction::Idle {
+                        set_interaction(st, SettingsInteraction::Idle);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -1456,10 +2134,10 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut handled = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
-                    if let Some(field) = st.recording_hotkey {
+                    if let Some(field) = st.recording_hotkey() {
                         handled = true;
                         if vk == VK_ESCAPE.0 as u32 {
-                            set_hotkey_recording(st, None);
+                            set_interaction(st, SettingsInteraction::Idle);
                             let _ = InvalidateRect(hwnd, None, false);
                             return;
                         }
@@ -1473,7 +2151,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             && (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32)
                         {
                             st.config.hotkey.pause = "Off".to_string();
-                            set_hotkey_recording(st, None);
+                            set_interaction(st, SettingsInteraction::Idle);
                             push_config_update(st);
                             let _ = InvalidateRect(hwnd, None, false);
                             return;
@@ -1483,13 +2161,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                 HotkeyField::Open => st.config.hotkey.open = spec,
                                 HotkeyField::Pause => st.config.hotkey.pause = spec,
                             }
-                            set_hotkey_recording(st, None);
+                            set_interaction(st, SettingsInteraction::Idle);
                             push_config_update(st);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
-                    } else if st.open_dropdown.is_some() && vk == VK_ESCAPE.0 as u32 {
-                        st.open_dropdown = None;
-                        st.dropdown_hover_idx = None;
+                    } else if vk == VK_ESCAPE.0 as u32 && st.interaction != SettingsInteraction::Idle {
+                        set_interaction(st, SettingsInteraction::Idle);
                         handled = true;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -1505,7 +2182,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let dpi = GetDpiForWindow(hwnd);
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let mut pending_launch: Option<WidgetLaunch> = None;
             let mut pending_close_detail = false;
             let mut pending_close_zone_editor = false;
@@ -1521,18 +2198,20 @@ unsafe extern "system" fn settings_wnd_proc(
                             (sz.width, sz.height)
                         })
                         .unwrap_or((CLIENT_W_DIP as f32, CLIENT_H_DIP as f32));
-                    let cx = SIDEBAR_W + 24.0;
-                    let cr = client_w - 28.0;
+                    let layout = compute_settings_layout(client_w);
+                    let cx = layout.cx;
+                    let cr = layout.cr;
+                    let y = raw_y - layout.top_bar_h + st.scroll_y;
+                    let content_h = (win_h - layout.top_bar_h + st.scroll_y).max(win_h);
 
                     // If a hotkey dropdown menu is open, handle menu selection or dismissal first.
-                    if let Some(field) = st.open_dropdown {
+                    if let Some(field) = st.hotkey_menu_field() {
                         if let Some(idx) = hotkey_menu_item_at(cr, field, x, y) {
                             let (_, spec) = hotkey_presets(field)[idx];
-                            st.open_dropdown = None;
-                            st.dropdown_hover_idx = None;
                             if spec == HOTKEY_CUSTOM_SENTINEL {
-                                set_hotkey_recording(st, Some(field));
+                                set_interaction(st, SettingsInteraction::HotkeyRecording(field));
                             } else {
+                                set_interaction(st, SettingsInteraction::Idle);
                                 match field {
                                     HotkeyField::Open => st.config.hotkey.open = spec.to_string(),
                                     HotkeyField::Pause => st.config.hotkey.pause = spec.to_string(),
@@ -1543,18 +2222,59 @@ unsafe extern "system" fn settings_wnd_proc(
                             return;
                         }
                         let anchor = hotkey_dropdown_rect(cr, hotkey_row_y(field));
-                        st.open_dropdown = None;
-                        st.dropdown_hover_idx = None;
+                        set_interaction(st, SettingsInteraction::Idle);
                         let _ = InvalidateRect(hwnd, None, false);
                         if rect_contains(anchor, x, y) {
                             return;
                         }
                     }
 
-                    // Sidebar tab click + bottom version badge click
-                    if x < SIDEBAR_W {
-                        set_hotkey_recording(st, None);
-                        if y >= win_h - 42.0 {
+                    // If the Storage source-app dropdown is open, handle selection or dismissal first.
+                    if st.tab == SettingsTab::Storage && st.is_source_menu_open() {
+                        let total_rows = 1 + st.clear_snap.sources.len();
+                        let scroll = st.source_menu_scroll();
+                        if let Some(idx) = clear_source_menu_row_at(
+                            cx,
+                            cr,
+                            content_h,
+                            total_rows,
+                            scroll,
+                            x,
+                            y,
+                        ) {
+                            set_interaction(st, SettingsInteraction::Idle);
+                            st.clear_draft.source = if idx == 0 {
+                                ClearSourceFilter::All
+                            } else if let Some(stat) = st.clear_snap.sources.get(idx - 1) {
+                                if stat.key.is_empty() {
+                                    ClearSourceFilter::Unknown
+                                } else {
+                                    ClearSourceFilter::App(stat.key.clone())
+                                }
+                            } else {
+                                ClearSourceFilter::All
+                            };
+                            st.clear_snap.feedback = None;
+                            request_clear_preview(st);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return;
+                        }
+                        let anchor = clear_source_trigger_rect(cx, cr);
+                        set_interaction(st, SettingsInteraction::Idle);
+                        let _ = InvalidateRect(hwnd, None, false);
+                        if rect_contains(anchor, x, y) {
+                            return;
+                        }
+                    }
+
+                    // Responsive Navigation click (Wide sidebar / Compact rail / Narrow top bar)
+                    let in_nav_zone = match layout.viewport {
+                        SettingsViewport::Wide | SettingsViewport::Compact => x < layout.nav_w,
+                        SettingsViewport::Narrow => raw_y < layout.top_bar_h,
+                    };
+                    if in_nav_zone {
+                        set_interaction(st, SettingsInteraction::Idle);
+                        if layout.viewport != SettingsViewport::Narrow && raw_y >= win_h - 42.0 {
                             if widget_detail_view::is_open() {
                                 pending_close_detail = true;
                             }
@@ -1562,11 +2282,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                 pending_close_zone_editor = true;
                             }
                             st.tab = SettingsTab::About;
+                            st.scroll_y = 0.0;
                             st.hover_widget = None;
                             let _ = InvalidateRect(hwnd, None, false);
                             return;
                         }
-                        if let Some(next_tab) = sidebar_tab_at(y) {
+                        if let Some(next_tab) = nav_tab_at(client_w, x, raw_y) {
                             if widget_detail_view::is_open() {
                                 pending_close_detail = true;
                             }
@@ -1574,7 +2295,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                 pending_close_zone_editor = true;
                             }
                             st.tab = next_tab;
+                            st.scroll_y = 0.0;
                             st.hover_widget = None;
+                            if next_tab == SettingsTab::Storage {
+                                st.clear_snap.feedback = None;
+                                request_clear_preview(st);
+                            }
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         return;
@@ -1629,20 +2355,24 @@ unsafe extern "system" fn settings_wnd_proc(
                                 let drop_r = hotkey_dropdown_rect(cr, ry);
                                 let custom_r = hotkey_custom_btn_rect(cr, ry);
                                 if rect_contains(custom_r, x, y) {
-                                    let next = if st.recording_hotkey == Some(field) {
-                                        None
+                                    let next = if st.recording_hotkey() == Some(field) {
+                                        SettingsInteraction::Idle
                                     } else {
-                                        Some(field)
+                                        SettingsInteraction::HotkeyRecording(field)
                                     };
-                                    set_hotkey_recording(st, next);
+                                    set_interaction(st, next);
                                     let _ = InvalidateRect(hwnd, None, false);
                                 } else if rect_contains(drop_r, x, y) {
-                                    set_hotkey_recording(st, None);
-                                    st.open_dropdown = Some(field);
-                                    st.dropdown_hover_idx = None;
+                                    set_interaction(
+                                        st,
+                                        SettingsInteraction::HotkeyMenu {
+                                            field,
+                                            hover_idx: None,
+                                        },
+                                    );
                                     let _ = InvalidateRect(hwnd, None, false);
-                                } else if st.recording_hotkey.is_some() {
-                                    set_hotkey_recording(st, None);
+                                } else if st.recording_hotkey().is_some() {
+                                    set_interaction(st, SettingsInteraction::Idle);
                                     let _ = InvalidateRect(hwnd, None, false);
                                 }
                             }
@@ -1658,15 +2388,15 @@ unsafe extern "system" fn settings_wnd_proc(
                                 changed = true;
                             }
                             _ => {
-                                if st.recording_hotkey.is_some() {
-                                    set_hotkey_recording(st, None);
+                                if st.recording_hotkey().is_some() {
+                                    set_interaction(st, SettingsInteraction::Idle);
                                     let _ = InvalidateRect(hwnd, None, false);
                                 }
                             }
                         },
                         SettingsTab::Appearance => match row {
                             0 => {
-                                // Segmented control [竖版列表 | 横版卡片] at [cr - 168 .. cr]
+                                // Segmented control [竖版 | 横版] at [cr - 168 .. cr]
                                 let seg_left = cr - 168.0;
                                 let seg_mid = cr - 84.0;
                                 st.config.appearance.layout_mode = if x >= seg_left && x < seg_mid {
@@ -1682,7 +2412,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 changed = true;
                             }
                             1 => {
-                                // 3-choice theme segmented control [浅色 | 深色 | 跟随系统]
+                                // 3-choice theme segmented control [浅色 | 深色 | 自动]
                                 let left = cr - THEME_SEGMENT_W;
                                 let cell_w = THEME_SEGMENT_W / 3.0;
                                 st.config.appearance.theme = if x >= left && x <= cr {
@@ -1704,7 +2434,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             2 => {
                                 // Background opacity slider [40% .. 100%]
                                 if rect_contains(opacity_hit_rect(cr, 174.0), x, y) {
-                                    st.dragging_opacity = true;
+                                    set_interaction(st, SettingsInteraction::OpacityDrag);
                                     let _ = SetCapture(hwnd);
                                     let next = opacity_percent_from_x(cr, x);
                                     if st.config.appearance.bg_opacity_percent != next {
@@ -1728,7 +2458,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             if !widget_detail_view::is_open() {
                                 let cards_len = st.config.desktop_widgets.widgets.len();
                                 let rpp = card_rows_per_page(win_h_dip);
-                                match classify_widget_list_click(cr, win_h_dip, y, x, cards_len, st.widget_page) {
+                                match classify_widget_list_click(cx, cr, win_h_dip, y, x, cards_len, st.widget_page) {
                                     WidgetListClick::ToggleGlobal => {
                                         st.config.desktop_widgets.enabled = !st.config.desktop_widgets.enabled;
                                         changed = true;
@@ -1880,39 +2610,119 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             _ => {}
                         },
-                        SettingsTab::Storage => match row {
-                            0 => {
-                                st.config.history.total_limit = match st.config.history.total_limit {
-                                    0..=99 => 100,
-                                    100..=199 => 200,
-                                    200..=499 => 500,
-                                    500..=999 => 1000,
-                                    _ => 50,
-                                };
-                                changed = true;
+                        SettingsTab::Storage => {
+                            if y >= STORAGE_ROW_TOP && y < STORAGE_ROW_TOP + STORAGE_ROW_H * 4.0 {
+                                let srow = ((y - STORAGE_ROW_TOP) / STORAGE_ROW_H).floor() as usize;
+                                cancel_clear_confirm(st);
+                                match srow {
+                                    0 => {
+                                        st.config.history.total_limit = match st.config.history.total_limit {
+                                            0..=99 => 100,
+                                            100..=199 => 200,
+                                            200..=499 => 500,
+                                            500..=999 => 1000,
+                                            _ => 50,
+                                        };
+                                        changed = true;
+                                    }
+                                    1 => {
+                                        st.config.history.save_rich_text = !st.config.history.save_rich_text;
+                                        changed = true;
+                                    }
+                                    2 => {
+                                        let _ = PostMessageW(
+                                            st.owner_hwnd,
+                                            WM_SETTINGS_ACTION_EXPORT_CSV,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    3 => {
+                                        let _ = PostMessageW(
+                                            st.owner_hwnd,
+                                            WM_SETTINGS_ACTION_REBUILD_FTS,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            } else if y >= CLEAR_CARD_TOP && y <= CLEAR_CARD_BOTTOM {
+                                // Reset link in card header
+                                if !st.clear_draft.is_default()
+                                    && rect_contains(clear_reset_btn_rect(cr), x, y)
+                                {
+                                    st.clear_draft = ClearDraftFilter::default();
+                                    st.clear_snap.feedback = None;
+                                    cancel_clear_confirm(st);
+                                    request_clear_preview(st);
+                                } else if (CLEAR_TIME_TOP..=CLEAR_TIME_TOP + CLEAR_TIME_H).contains(&y) {
+                                    for (preset, r) in clear_time_cell_rects(cx, cr) {
+                                        if rect_contains(r, x, y) {
+                                            if st.clear_draft.time != preset {
+                                                st.clear_draft.time = preset;
+                                                st.clear_snap.feedback = None;
+                                                cancel_clear_confirm(st);
+                                                request_clear_preview(st);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else if (CLEAR_TYPE_TOP..=CLEAR_TYPE_TOP + CLEAR_TYPE_H).contains(&y) {
+                                    for (ty, r) in clear_type_cell_rects(cx, cr) {
+                                        if rect_contains(r, x, y) {
+                                            if st.clear_draft.type_filter != ty {
+                                                st.clear_draft.type_filter = ty;
+                                                st.clear_snap.feedback = None;
+                                                cancel_clear_confirm(st);
+                                                request_clear_preview(st);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else if rect_contains(clear_source_trigger_rect(cx, cr), x, y) {
+                                    if st.is_source_menu_open() {
+                                        set_interaction(st, SettingsInteraction::Idle);
+                                    } else {
+                                        set_interaction(
+                                            st,
+                                            SettingsInteraction::SourceMenu {
+                                                scroll: 0,
+                                                hover_idx: None,
+                                            },
+                                        );
+                                        request_clear_preview(st);
+                                    }
+                                } else if (CLEAR_PROTECT_TOP..=CLEAR_PROTECT_TOP + CLEAR_PROTECT_H).contains(&y)
+                                    && x >= cx + 16.0
+                                    && x <= clear_ctrl_right(cr)
+                                {
+                                    st.clear_draft.protect_pinned_fav = !st.clear_draft.protect_pinned_fav;
+                                    st.clear_snap.feedback = None;
+                                    cancel_clear_confirm(st);
+                                    request_clear_preview(st);
+                                } else if rect_contains(clear_exec_btn_rect(cr), x, y) {
+                                    if st.clear_snap.preview.match_count > 0 {
+                                        if !st.is_clear_confirming() {
+                                            set_interaction(st, SettingsInteraction::ClearConfirm);
+                                            let _ = SetTimer(hwnd, TIMER_CLEAR_CONFIRM, 3000, None);
+                                        } else {
+                                            set_interaction(st, SettingsInteraction::Idle);
+                                            let _ = PostMessageW(
+                                                st.owner_hwnd,
+                                                WM_SETTINGS_ACTION_CLEAR_EXECUTE,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
+                                } else if st.is_clear_confirming() {
+                                    cancel_clear_confirm(st);
+                                }
+                            } else if st.is_clear_confirming() {
+                                cancel_clear_confirm(st);
                             }
-                            1 => {
-                                st.config.history.save_rich_text = !st.config.history.save_rich_text;
-                                changed = true;
-                            }
-                            2 => {
-                                let _ = PostMessageW(
-                                    st.owner_hwnd,
-                                    WM_SETTINGS_ACTION_EXPORT_CSV,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                            3 => {
-                                let _ = PostMessageW(
-                                    st.owner_hwnd,
-                                    WM_SETTINGS_ACTION_REBUILD_FTS,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                            _ => {}
-                        },
+                        }
                         SettingsTab::Privacy => match row {
                             0 => {
                                 st.config.privacy.mask_by_default = !st.config.privacy.mask_by_default;
@@ -2010,7 +2820,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 zone_editor_view::close(hwnd);
             }
             if let Some((cfg, dark)) = pending_zone_editor {
-                zone_editor_view::open(hwnd, cfg, dark, SIDEBAR_W);
+                let win_w = SETTINGS_WIN
+                    .with(|slot| slot.borrow().as_ref().and_then(|st| st.d2d.as_ref().map(|d| d.rt.GetSize().width)))
+                    .unwrap_or(CLIENT_W_DIP as f32);
+                zone_editor_view::open(hwnd, cfg, dark, compute_settings_layout(win_w).nav_w);
             }
             if let Some(launch) = pending_launch {
                 apply_widget_launch(hwnd, launch);
@@ -2072,12 +2885,28 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
+            let mut need_recreate = false;
             SETTINGS_WIN.with(|slot| {
-                if let Some(ref st) = *slot.borrow() {
-                    paint_settings(st);
+                if let Some(ref mut st) = *slot.borrow_mut() {
+                    if paint_settings(st) {
+                        need_recreate = true;
+                    }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
+            if need_recreate {
+                SETTINGS_WIN.with(|slot| {
+                    if let Some(ref mut st) = *slot.borrow_mut() {
+                        if let Some(old) = st.d2d.take() {
+                            let target: ID2D1RenderTarget = old.rt.clone().into();
+                            d2d_kit::release_render_target_brushes(&target);
+                            icons::release_factory_cache(&old._d2d);
+                        }
+                        st.d2d = init_settings_d2d(hwnd).ok();
+                    }
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -2091,8 +2920,10 @@ unsafe extern "system" fn settings_wnd_proc(
             zone_editor_view::close(hwnd);
             SETTINGS_WIN.with(|slot| {
                 if let Some(mut st) = slot.borrow_mut().take() {
-                    set_hotkey_recording(&mut st, None);
+                    set_interaction(&mut st, SettingsInteraction::Idle);
                     if let Some(ref d2d) = st.d2d {
+                        let target: ID2D1RenderTarget = d2d.rt.clone().into();
+                        d2d_kit::release_render_target_brushes(&target);
                         icons::release_factory_cache(&d2d._d2d);
                     }
                 }
@@ -2113,12 +2944,14 @@ fn c(rgba: [f32; 4]) -> D2D1_COLOR_F {
 }
 
 unsafe fn mk_brush(rt: &ID2D1HwndRenderTarget, rgba: [f32; 4]) -> Option<ID2D1SolidColorBrush> {
-    rt.CreateSolidColorBrush(&c(rgba), None).ok()
+    let target: ID2D1RenderTarget = rt.clone().into();
+    d2d_kit::cached_brush(&target, rgba)
 }
 
-fn paint_settings(st: &SettingsState) {
+/// Returns `true` if `EndDraw` reported `D2DERR_RECREATE_TARGET` and the render target must be recreated.
+fn paint_settings(st: &SettingsState) -> bool {
     let Some(ref d2d) = st.d2d else {
-        return;
+        return false;
     };
     let dark = resolve_dark(&st.config);
     let pal = if dark {
@@ -2131,89 +2964,42 @@ fn paint_settings(st: &SettingsState) {
 
     unsafe {
         let rt_size = rt.GetSize();
-        let win_w = rt_size.width.max(CLIENT_W_DIP as f32 * 0.7);
-        let win_h = rt_size.height.max(CLIENT_H_DIP as f32 * 0.7);
+        let win_w = rt_size.width.max(MIN_CLIENT_W_DIP as f32);
+        let win_h = rt_size.height.max(MIN_CLIENT_H_DIP as f32);
+        let layout = compute_settings_layout(win_w);
 
         rt.BeginDraw();
         rt.Clear(Some(&c(pal.island_bg)));
 
         let Some(b_ink1) = mk_brush(rt, pal.ink_primary) else {
-            let _ = rt.EndDraw(None, None);
-            return;
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
         };
         let Some(b_ink2) = mk_brush(rt, pal.ink_secondary) else {
-            let _ = rt.EndDraw(None, None);
-            return;
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
         };
         let Some(b_ink3) = mk_brush(rt, pal.ink_muted) else {
-            let _ = rt.EndDraw(None, None);
-            return;
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
         };
         let Some(b_hair) = mk_brush(rt, pal.hairline) else {
-            let _ = rt.EndDraw(None, None);
-            return;
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
         };
         let Some(b_sel) = mk_brush(rt, pal.row_selected) else {
-            let _ = rt.EndDraw(None, None);
-            return;
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
         };
         let Some(b_accent) = mk_brush(rt, pal.accent) else {
-            let _ = rt.EndDraw(None, None);
-            return;
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
         };
         let Some(b_white) = mk_brush(rt, [1.0, 1.0, 1.0, 1.0]) else {
-            let _ = rt.EndDraw(None, None);
-            return;
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
         };
         let b_ok = mk_brush(rt, pal.status_ok).unwrap_or_else(|| b_accent.clone());
         let b_warn = mk_brush(rt, pal.status_warn).unwrap_or_else(|| b_accent.clone());
 
-        // Sidebar subtle flat surface tint + 1px hairline divider
         let sidebar_bg = if dark {
             [0.075, 0.086, 0.110, 1.0]
         } else {
             [0.969, 0.973, 0.980, 1.0]
         };
-        if let Some(b_sb) = mk_brush(rt, sidebar_bg) {
-            rt.FillRectangle(
-                &D2D_RECT_F { left: 0.0, top: 0.0, right: SIDEBAR_W, bottom: win_h },
-                &b_sb,
-            );
-        }
-        rt.DrawLine(
-            D2D_POINT_2F { x: SIDEBAR_W, y: 0.0 },
-            D2D_POINT_2F { x: SIDEBAR_W, y: win_h },
-            &b_hair,
-            1.0,
-            None,
-        );
-
-        let stroke = d2d.round_stroke.as_ref();
-        icons::draw_brand_mark_sized(rt, 18.0, 16.5, 14.5, &b_ink1, &b_accent, &b_ink2, stroke);
-        draw_str(
-            rt,
-            &d2d.font_small,
-            "布吉岛 设置",
-            D2D_RECT_F { left: 38.0, top: 16.0, right: SIDEBAR_W - 10.0, bottom: 36.0 },
-            &b_ink3,
-        );
-
-        let (sb_headers, sb_items) = sidebar_layout();
-        for (title, hy) in sb_headers {
-            draw_str(
-                rt,
-                &d2d.font_small,
-                title,
-                D2D_RECT_F {
-                    left: 18.0,
-                    top: hy,
-                    right: SIDEBAR_W - 12.0,
-                    bottom: hy + SIDEBAR_GROUP_HEADER_H,
-                },
-                &b_ink3,
-            );
-        }
-
         let nav_active_bg = if dark {
             [1.0, 1.0, 1.0, 0.095]
         } else {
@@ -2226,95 +3012,234 @@ fn paint_settings(st: &SettingsState) {
         };
         let b_nav_active = mk_brush(rt, nav_active_bg);
         let b_nav_hover = mk_brush(rt, nav_hover_bg);
+        let stroke = d2d.round_stroke.as_ref();
 
-        for (tab, rect) in sb_items {
-            let active = tab == st.tab;
-            let hovered = !active && st.hover_tab == Some(tab);
-            let rr = D2D1_ROUNDED_RECT {
-                rect,
-                radiusX: UiRadius::CONTROL,
-                radiusY: UiRadius::CONTROL,
-            };
-            if active {
-                if let Some(ref b_act) = b_nav_active {
-                    rt.FillRoundedRectangle(&rr, b_act);
+        // 3-Breakpoint Responsive Navigation (Wide sidebar / Compact icon rail / Narrow top strip)
+        match layout.viewport {
+            SettingsViewport::Wide => {
+                if let Some(b_sb) = mk_brush(rt, sidebar_bg) {
+                    rt.FillRectangle(
+                        &D2D_RECT_F { left: 0.0, top: 0.0, right: SIDEBAR_W, bottom: win_h },
+                        &b_sb,
+                    );
                 }
-                rt.DrawRoundedRectangle(&rr, &b_hair, 1.0, None);
-            } else if hovered {
-                if let Some(ref b_hov) = b_nav_hover {
-                    rt.FillRoundedRectangle(&rr, b_hov);
+                rt.DrawLine(
+                    D2D_POINT_2F { x: SIDEBAR_W, y: 0.0 },
+                    D2D_POINT_2F { x: SIDEBAR_W, y: win_h },
+                    &b_hair,
+                    1.0,
+                    None,
+                );
+                icons::draw_brand_mark_sized(rt, 18.0, 16.5, 14.5, &b_ink1, &b_accent, &b_ink2, stroke);
+                draw_str(
+                    rt,
+                    &d2d.font_small,
+                    ZH.app_name,
+                    D2D_RECT_F { left: 38.0, top: 16.0, right: SIDEBAR_W - 10.0, bottom: 36.0 },
+                    &b_ink3,
+                );
+
+                let (sb_headers, sb_items) = sidebar_layout();
+                for (title, hy) in sb_headers {
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        title,
+                        D2D_RECT_F {
+                            left: 18.0,
+                            top: hy,
+                            right: SIDEBAR_W - 12.0,
+                            bottom: hy + SIDEBAR_GROUP_HEADER_H,
+                        },
+                        &b_ink3,
+                    );
+                }
+
+                for (tab, rect) in sb_items {
+                    let active = tab == st.tab;
+                    let hovered = !active && st.hover_tab == Some(tab);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: UiRadius::CONTROL,
+                        radiusY: UiRadius::CONTROL,
+                    };
+                    if active {
+                        if let Some(ref b_act) = b_nav_active {
+                            rt.FillRoundedRectangle(&rr, b_act);
+                        }
+                        rt.DrawRoundedRectangle(&rr, &b_hair, 1.0, None);
+                    } else if hovered {
+                        if let Some(ref b_hov) = b_nav_hover {
+                            rt.FillRoundedRectangle(&rr, b_hov);
+                        }
+                    }
+                    icons::draw_kubai_icon(
+                        rt,
+                        tab.icon(),
+                        19.0,
+                        rect.top + 6.0,
+                        14.5,
+                        if active { &b_accent } else { &b_ink3 },
+                        stroke,
+                        false,
+                    );
+                    draw_str(
+                        rt,
+                        if active { &d2d.font_bold } else { &d2d.font_body },
+                        tab.label(),
+                        D2D_RECT_F {
+                            left: 40.0,
+                            top: rect.top + 4.5,
+                            right: SIDEBAR_W - 18.0,
+                            bottom: rect.bottom - 2.0,
+                        },
+                        if active || hovered { &b_ink1 } else { &b_ink2 },
+                    );
+                    if tab == SettingsTab::About && st.update_state.has_available_update() {
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: SIDEBAR_W - 22.0,
+                                    y: (rect.top + rect.bottom) * 0.5,
+                                },
+                                radiusX: 3.0,
+                                radiusY: 3.0,
+                            },
+                            &b_accent,
+                        );
+                    }
+                }
+
+                // Bottom-left persistent version badge
+                rt.DrawLine(
+                    D2D_POINT_2F { x: 12.0, y: win_h - 42.0 },
+                    D2D_POINT_2F { x: SIDEBAR_W - 12.0, y: win_h - 42.0 },
+                    &b_hair,
+                    1.0,
+                    None,
+                );
+                let badge_txt = if st.update_state.has_available_update() {
+                    format!("v{CURRENT_VERSION} · 有更新")
+                } else {
+                    format!("v{CURRENT_VERSION}")
+                };
+                draw_str(
+                    rt,
+                    &d2d.font_small,
+                    &badge_txt,
+                    D2D_RECT_F {
+                        left: 16.0,
+                        top: win_h - 32.0,
+                        right: SIDEBAR_W - 12.0,
+                        bottom: win_h - 14.0,
+                    },
+                    if st.update_state.has_available_update() { &b_accent } else { &b_ink3 },
+                );
+            }
+            SettingsViewport::Compact => {
+                if let Some(b_sb) = mk_brush(rt, sidebar_bg) {
+                    rt.FillRectangle(
+                        &D2D_RECT_F { left: 0.0, top: 0.0, right: COMPACT_RAIL_W, bottom: win_h },
+                        &b_sb,
+                    );
+                }
+                rt.DrawLine(
+                    D2D_POINT_2F { x: COMPACT_RAIL_W, y: 0.0 },
+                    D2D_POINT_2F { x: COMPACT_RAIL_W, y: win_h },
+                    &b_hair,
+                    1.0,
+                    None,
+                );
+                icons::draw_brand_mark_sized(rt, 18.5, 16.5, 15.0, &b_ink1, &b_accent, &b_ink2, stroke);
+                for (tab, rect) in compact_rail_items() {
+                    let active = tab == st.tab;
+                    let hovered = !active && st.hover_tab == Some(tab);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: UiRadius::CONTROL,
+                        radiusY: UiRadius::CONTROL,
+                    };
+                    if active {
+                        if let Some(ref b_act) = b_nav_active {
+                            rt.FillRoundedRectangle(&rr, b_act);
+                        }
+                        rt.DrawRoundedRectangle(&rr, &b_hair, 1.0, None);
+                    } else if hovered {
+                        if let Some(ref b_hov) = b_nav_hover {
+                            rt.FillRoundedRectangle(&rr, b_hov);
+                        }
+                    }
+                    icons::draw_kubai_icon(
+                        rt,
+                        tab.icon(),
+                        (rect.left + rect.right - 15.0) * 0.5,
+                        (rect.top + rect.bottom - 15.0) * 0.5,
+                        15.0,
+                        if active { &b_accent } else { &b_ink3 },
+                        stroke,
+                        false,
+                    );
                 }
             }
-            icons::draw_kubai_icon(
-                rt,
-                tab.icon(),
-                19.0,
-                rect.top + 6.0,
-                14.5,
-                if active { &b_accent } else { &b_ink3 },
-                stroke,
-                false,
-            );
-            draw_str(
-                rt,
-                if active { &d2d.font_bold } else { &d2d.font_body },
-                tab.label(),
-                D2D_RECT_F {
-                    left: 40.0,
-                    top: rect.top + 4.5,
-                    right: SIDEBAR_W - 18.0,
-                    bottom: rect.bottom - 2.0,
-                },
-                if active || hovered { &b_ink1 } else { &b_ink2 },
-            );
-            if tab == SettingsTab::About && st.update_state.has_available_update() {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: SIDEBAR_W - 22.0,
-                            y: (rect.top + rect.bottom) * 0.5,
-                        },
-                        radiusX: 3.0,
-                        radiusY: 3.0,
-                    },
-                    &b_accent,
+            SettingsViewport::Narrow => {
+                if let Some(b_sb) = mk_brush(rt, sidebar_bg) {
+                    rt.FillRectangle(
+                        &D2D_RECT_F { left: 0.0, top: 0.0, right: win_w, bottom: NARROW_TOP_BAR_H },
+                        &b_sb,
+                    );
+                }
+                rt.DrawLine(
+                    D2D_POINT_2F { x: 0.0, y: NARROW_TOP_BAR_H },
+                    D2D_POINT_2F { x: win_w, y: NARROW_TOP_BAR_H },
+                    &b_hair,
+                    1.0,
+                    None,
                 );
+                for (tab, rect) in narrow_top_bar_items(win_w) {
+                    let active = tab == st.tab;
+                    let hovered = !active && st.hover_tab == Some(tab);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: UiRadius::CONTROL,
+                        radiusY: UiRadius::CONTROL,
+                    };
+                    if active {
+                        if let Some(ref b_act) = b_nav_active {
+                            rt.FillRoundedRectangle(&rr, b_act);
+                        }
+                        rt.DrawRoundedRectangle(&rr, &b_hair, 1.0, None);
+                    } else if hovered {
+                        if let Some(ref b_hov) = b_nav_hover {
+                            rt.FillRoundedRectangle(&rr, b_hov);
+                        }
+                    }
+                    icons::draw_kubai_icon(
+                        rt,
+                        tab.icon(),
+                        (rect.left + rect.right - 14.5) * 0.5,
+                        (rect.top + rect.bottom - 14.5) * 0.5,
+                        14.5,
+                        if active { &b_accent } else { &b_ink3 },
+                        stroke,
+                        false,
+                    );
+                }
             }
         }
 
-        // Bottom-left persistent version badge (clickable -> jumps to About & Update tab)
-        rt.DrawLine(
-            D2D_POINT_2F { x: 12.0, y: win_h - 42.0 },
-            D2D_POINT_2F { x: SIDEBAR_W - 12.0, y: win_h - 42.0 },
-            &b_hair,
-            1.0,
-            None,
-        );
-        let badge_txt = if st.update_state.has_available_update() {
-            format!("v{CURRENT_VERSION} · 有新版本")
-        } else {
-            format!("ClipIsland v{CURRENT_VERSION}")
+        // Scrollable Content Viewport Clip + Transform
+        let content_clip = D2D_RECT_F {
+            left: layout.nav_w,
+            top: layout.top_bar_h,
+            right: win_w,
+            bottom: win_h,
         };
-        draw_str(
-            rt,
-            &d2d.font_small,
-            &badge_txt,
-            D2D_RECT_F {
-                left: 16.0,
-                top: win_h - 32.0,
-                right: SIDEBAR_W - 12.0,
-                bottom: win_h - 14.0,
-            },
-            if st.update_state.has_available_update() {
-                &b_accent
-            } else {
-                &b_ink3
-            },
-        );
+        rt.PushAxisAlignedClip(&content_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt.SetTransform(&Matrix3x2::translation(0.0, layout.top_bar_h - st.scroll_y));
 
         // Section Header
-        let cx = SIDEBAR_W + 24.0;
-        let cr = win_w - 28.0;
+        let cx = layout.cx;
+        let cr = layout.cr;
         let header_right = if st.tab == SettingsTab::DesktopWidgets && !widget_detail_view::is_open() {
             cr - 124.0
         } else {
@@ -2323,10 +3248,29 @@ fn paint_settings(st: &SettingsState) {
         draw_str(
             rt,
             &d2d.font_title,
-            if st.save_failed { "未能保存，已恢复原设置" } else { st.tab.label() },
+            if st.save_failed { "保存失败，已恢复" } else { st.tab.label() },
             D2D_RECT_F { left: cx, top: 18.0, right: header_right, bottom: 46.0 },
             &b_ink1,
         );
+        if st.tab == SettingsTab::Storage {
+            let total_badge = format!(
+                "{} 条 · {}",
+                st.clear_snap.total_items,
+                format_bytes(st.clear_snap.total_bytes as usize)
+            );
+            draw_str(
+                rt,
+                &d2d.font_val_right,
+                &total_badge,
+                D2D_RECT_F {
+                    left: cr - 180.0,
+                    top: 22.0,
+                    right: cr,
+                    bottom: 42.0,
+                },
+                &b_ink3,
+            );
+        }
         if st.tab == SettingsTab::DesktopWidgets && !widget_detail_view::is_open() {
             let sw_box = widget_global_switch_rect(cr);
             let on = st.config.desktop_widgets.enabled;
@@ -2648,13 +3592,13 @@ fn paint_settings(st: &SettingsState) {
                 }
             }
             SettingsTab::Shortcuts => {
-                let open_recording = st.recording_hotkey == Some(HotkeyField::Open);
+                let open_recording = st.recording_hotkey() == Some(HotkeyField::Open);
                 let open_note = if open_recording {
-                    "请直接按下目标组合键（如 Ctrl+Shift+Q），Esc 取消"
+                    "请按下组合键，Esc 取消"
                 } else if st.hotkey_status.open_registered {
-                    "已生效 · 推荐 Alt+V 避免占用纯文本粘贴"
+                    "已生效"
                 } else {
-                    "当前组合已被其他软件占用，请下拉切换或自定义"
+                    "已被占用，请更换"
                 };
                 draw_hotkey_dropdown_row(
                     rt,
@@ -2662,10 +3606,10 @@ fn paint_settings(st: &SettingsState) {
                     cx,
                     cr,
                     hotkey_row_y(HotkeyField::Open),
-                    "呼出灵动岛",
+                    "呼出面板",
                     open_note,
                     &hotkey_display_label(&st.config.hotkey.open),
-                    st.open_dropdown == Some(HotkeyField::Open),
+                    st.hotkey_menu_field() == Some(HotkeyField::Open),
                     open_recording,
                     &b_ink1,
                     &b_ink2,
@@ -2677,18 +3621,18 @@ fn paint_settings(st: &SettingsState) {
                     stroke,
                 );
 
-                let pause_recording = st.recording_hotkey == Some(HotkeyField::Pause);
+                let pause_recording = st.recording_hotkey() == Some(HotkeyField::Pause);
                 let pause_off = st.config.hotkey.pause.trim().is_empty()
                     || st.config.hotkey.pause.eq_ignore_ascii_case("off")
                     || st.config.hotkey.pause == "禁用";
                 let pause_note = if pause_recording {
-                    "请按下组合键，按 Backspace/Delete 禁用，Esc 取消"
+                    "请按下组合键 · Backspace 禁用"
                 } else if pause_off {
-                    "已禁用 · 仍可通过托盘或面板顶部按钮暂停记录"
+                    "已禁用"
                 } else if st.hotkey_status.pause_registered {
-                    "已生效 · 一键暂停或恢复剪贴板记录"
+                    "已生效"
                 } else {
-                    "当前组合已被占用，请下拉切换、自定义或禁用"
+                    "已被占用，请更换"
                 };
                 draw_hotkey_dropdown_row(
                     rt,
@@ -2696,10 +3640,10 @@ fn paint_settings(st: &SettingsState) {
                     cx,
                     cr,
                     hotkey_row_y(HotkeyField::Pause),
-                    "暂停 / 恢复记录",
+                    "暂停记录",
                     pause_note,
                     &hotkey_display_label(&st.config.hotkey.pause),
-                    st.open_dropdown == Some(HotkeyField::Pause),
+                    st.hotkey_menu_field() == Some(HotkeyField::Pause),
                     pause_recording,
                     &b_ink1,
                     &b_ink2,
@@ -2713,35 +3657,35 @@ fn paint_settings(st: &SettingsState) {
 
                 draw_switch_row(
                     rt, d2d, cx, cr, 174.0,
-                    "选中后直接粘贴",
-                    "点击或回车后切回原窗口并自动发送 Ctrl+V",
+                    "选中自动粘贴",
+                    "切回原窗口并发送 Ctrl+V",
                     st.config.hotkey.auto_paste,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
 
                 draw_switch_row(
                     rt, d2d, cx, cr, 230.0,
-                    "截图离线 OCR 搜图",
-                    "使用 Windows 原生 OCR 后台识别截图文字并建索引",
+                    "截图 OCR 搜图",
+                    "离线识别截图文字",
                     st.config.performance.ocr_enabled,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
 
                 draw_value_row(
                     rt, d2d, cx, cr, 286.0,
-                    "面板内效率快捷键",
-                    "Alt+1~9 直选 · Tab 切分类 · Ctrl+P 固定 · Ctrl+D 收藏",
-                    "已内置",
+                    "内置快捷键",
+                    "Alt+1~9 快选 · Tab 分类 · Space 预览",
+                    "已启用",
                     &b_ink1, &b_ink3, &b_hair, &b_ink2,
                 );
             }
             SettingsTab::Appearance => {
                 draw_segment_row(
                     rt, d2d, cx, cr, 62.0,
-                    "窗口排版方向",
-                    "竖版列表或横版卡片",
-                    "竖版列表",
-                    "横版卡片",
+                    "窗口方向",
+                    "竖版或横版",
+                    "竖版",
+                    "横版",
                     st.config.appearance.layout_mode == LayoutMode::Horizontal,
                     &b_ink1, &b_ink2, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
@@ -2751,8 +3695,8 @@ fn paint_settings(st: &SettingsState) {
                     cx,
                     cr,
                     118.0,
-                    "界面主题",
-                    "默认纯白浅色，也支持黑曜石深色与跟随系统",
+                    "主题",
+                    "浅色 / 深色 / 跟随系统",
                     &st.config.appearance.theme,
                     &b_ink1,
                     &b_ink2,
@@ -2769,7 +3713,7 @@ fn paint_settings(st: &SettingsState) {
                     cr,
                     174.0,
                     "背景不透明度",
-                    "支持拖拽调节（40%–100%，默认 100% 完全不透明）",
+                    "40%–100%",
                     st.config.appearance.bg_opacity_percent,
                     &b_ink1,
                     &b_ink3,
@@ -2781,14 +3725,14 @@ fn paint_settings(st: &SettingsState) {
                 draw_switch_row(
                     rt, d2d, cx, cr, 230.0,
                     "低功耗模式",
-                    "关闭柔和阴影与过渡动画，进一步降低资源占用",
+                    "关闭阴影与过渡动画",
                     st.config.performance.low_power,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
                     rt, d2d, cx, cr, 286.0,
-                    "开机自动启动",
-                    "注册到当前用户 Run 项（默认关闭）",
+                    "开机自启",
+                    "登录 Windows 时自动运行",
                     st.config.autostart,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
@@ -3023,301 +3967,169 @@ fn paint_settings(st: &SettingsState) {
             }
             SettingsTab::DesktopZones => {
                 draw_switch_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    62.0,
-                    "启用桌面智能分区",
-                    "自动按已配置的分区与规则归拢桌面；显示哪些分区、增删分区、纳入规则均可自定义，不移动原文件",
+                    rt, d2d, cx, cr, 62.0,
+                    "桌面分区",
+                    "按分区与规则归类，不移动原文件",
                     st.config.desktop_zones.enabled,
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    118.0,
-                    "隐藏系统原生桌面图标",
-                    "仅展示干净分区；关闭此项或退出布吉岛时自动恢复系统桌面图标",
+                    rt, d2d, cx, cr, 118.0,
+                    "隐藏桌面原生图标",
+                    "关闭或退出时自动恢复",
                     st.config.desktop_zones.hide_native_icons,
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    174.0,
-                    "卷帘折叠悬停预览",
-                    "双击分区标题或点击箭头卷帘收起，鼠标悬停标题栏临时展开",
+                    rt, d2d, cx, cr, 174.0,
+                    "悬停展开卷帘",
+                    "双击标题卷帘折叠",
                     st.config.desktop_zones.hover_peek_rolled_up,
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    230.0,
-                    "启用顶部文件中转站",
-                    "拖拽任意临时文件到屏幕顶部即可暂存，支持单项或「全部拖出」",
+                    rt, d2d, cx, cr, 230.0,
+                    "顶部中转站",
+                    "拖至顶部暂存临时文件",
                     st.config.shelf.enabled,
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    286.0,
-                    "拖出中转站后自动清空",
-                    "文件成功拖放到目标应用后，自动从顶部中转站移除对应条目",
+                    rt, d2d, cx, cr, 286.0,
+                    "拖出后自动移除",
+                    "拖放到目标应用后清空对应项",
                     st.config.shelf.auto_clear_after_drag,
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_value_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    342.0,
-                    "重置默认 4 分区布局",
-                    "将默认分区恢复默认位置并展开（保留自定义分区与规则）",
-                    "立即重置",
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_accent,
+                    rt, d2d, cx, cr, 342.0,
+                    "重置默认分区",
+                    "恢复默认分区布局（保留自定义规则）",
+                    "重置",
+                    &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
                 draw_value_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    398.0,
-                    "紧急恢复系统原生桌面图标",
-                    "如系统桌面图标被隐藏，点击立即强制恢复显示",
-                    "立即恢复",
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_accent,
+                    rt, d2d, cx, cr, 398.0,
+                    "恢复桌面图标",
+                    "强制显示系统原生桌面图标",
+                    "恢复",
+                    &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
                 draw_value_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    454.0,
-                    "管理分区与纳入规则",
-                    "选择显示哪些分区、增删分区、选择预设或自定义扩展名/关键词规则",
-                    "打开管理",
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_accent,
+                    rt, d2d, cx, cr, 454.0,
+                    "分区与纳入规则",
+                    "显隐、排序与自定义扩展名/关键词",
+                    "管理",
+                    &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
             }
             SettingsTab::Notifications => {
                 draw_switch_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    62.0,
-                    "接入 Windows 消息通知",
-                    "零轮询监听系统通知中心（微信、浏览器、邮件等），自动提取验证码",
+                    rt, d2d, cx, cr, 62.0,
+                    "接入系统通知",
+                    "同步通知中心并自动提取验证码",
                     st.config.notifications.enabled,
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    118.0,
-                    "灵动岛顶部弹窗提醒",
-                    "新通知到达时从屏幕顶部平滑展开轻提示胶囊，点击可一键复制",
+                    rt, d2d, cx, cr, 118.0,
+                    "顶部弹窗提醒",
+                    "点击胶囊一键复制",
                     st.config.notifications.island_banner,
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_notif_duration_segment_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    174.0,
-                    "顶部提醒停留时长",
-                    "胶囊自动收起前的展示时间（悬停或展开面板时暂停倒计时）",
+                    rt, d2d, cx, cr, 174.0,
+                    "提醒时长",
+                    "悬停时暂停倒计时",
                     st.config.notifications.banner_duration_ms,
-                    &b_ink1,
-                    &b_ink2,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink2, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    230.0,
-                    "全屏时自动静默",
-                    "游戏、演示或全屏观影时仅同步到消息列表，不弹出顶部提醒",
+                    rt, d2d, cx, cr, 230.0,
+                    "全屏静默",
+                    "全屏应用时不弹出顶部提醒",
                     st.config.notifications.mute_in_fullscreen,
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    286.0,
-                    "勿扰模式（暂停顶部弹窗）",
-                    "临时屏蔽顶部灵动岛提醒，仍可在面板右上角铃铛内查看历史消息",
+                    rt, d2d, cx, cr, 286.0,
+                    "勿扰模式",
+                    "仅静音弹窗，保留消息列表",
                     st.config.notifications.do_not_disturb,
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    342.0,
-                    "重复通知自动重叠归集",
-                    "同一应用与主题的连续重复消息自动堆叠为单卡并标注 ×N，点击或删除整组同步处理",
+                    rt, d2d, cx, cr, 342.0,
+                    "折叠重复通知",
+                    "同应用连续消息合并展示",
                     st.config.notifications.group_duplicates,
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_sel,
-                    &b_accent,
-                    &b_white,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 let status_desc = st.notif_status.summary();
                 draw_value_row(
-                    rt,
-                    d2d,
-                    cx,
-                    cr,
-                    398.0,
-                    "系统通知监听状态与体验测试",
+                    rt, d2d, cx, cr, 398.0,
+                    "监听状态",
                     &status_desc,
-                    "发送测试通知",
-                    &b_ink1,
-                    &b_ink3,
-                    &b_hair,
-                    &b_accent,
+                    "测试",
+                    &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
             }
             SettingsTab::Storage => {
                 let lim = format!("{} 条", st.config.history.total_limit);
-                draw_value_row(
-                    rt, d2d, cx, cr, 62.0,
-                    "总历史条数上限",
-                    "超出时自动淘汰未固定、未收藏且最旧的条目（点击切换）",
-                    &lim,
-                    &b_ink1, &b_ink3, &b_hair, &b_accent,
+                draw_storage_compact_value_row(
+                    rt, d2d, cx, cr, STORAGE_ROW_TOP,
+                    ZH.storage_limit, &lim,
+                    &b_ink1, &b_hair, &b_accent,
                 );
-                draw_switch_row(
-                    rt, d2d, cx, cr, 118.0,
-                    "保存富文本格式 (HTML/RTF)",
-                    "保留 Word、网页复制样式，粘贴时自动还原",
-                    st.config.history.save_rich_text,
-                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                draw_storage_compact_switch_row(
+                    rt, d2d, cx, cr, STORAGE_ROW_TOP + STORAGE_ROW_H,
+                    ZH.storage_rich, st.config.history.save_rich_text,
+                    &b_ink1, &b_hair, &b_sel, &b_accent, &b_white,
                 );
-                draw_value_row(
-                    rt, d2d, cx, cr, 174.0,
-                    "导出历史为 CSV",
-                    "导出至本地 exports/ 目录（含 UTF-8 BOM）",
-                    "立即导出",
-                    &b_ink1, &b_ink3, &b_hair, &b_accent,
+                draw_storage_compact_value_row(
+                    rt, d2d, cx, cr, STORAGE_ROW_TOP + STORAGE_ROW_H * 2.0,
+                    ZH.storage_export_csv, ZH.act_export,
+                    &b_ink1, &b_hair, &b_accent,
                 );
-                draw_value_row(
-                    rt, d2d, cx, cr, 230.0,
-                    "重建 FTS5 中文搜索索引",
-                    "遇到检索异常时可重新构建全量 bigram 索引",
-                    "立即重建",
-                    &b_ink1, &b_ink3, &b_hair, &b_accent,
+                draw_storage_compact_value_row(
+                    rt, d2d, cx, cr, STORAGE_ROW_TOP + STORAGE_ROW_H * 3.0,
+                    ZH.storage_rebuild_idx, ZH.act_rebuild,
+                    &b_ink1, &b_hair, &b_accent,
+                );
+                draw_clear_history_card(
+                    rt, d2d, st, cx, cr, dark,
+                    &b_ink1, &b_ink2, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white, &b_ok,
                 );
             }
             SettingsTab::Privacy => {
                 draw_switch_row(
                     rt, d2d, cx, cr, 62.0,
-                    "敏感条目默认脱敏",
-                    "识别凭证或密钥后列表隐藏明文，预览需手动确认",
+                    ZH.priv_mask,
+                    "隐藏密钥与凭证，查看时需确认",
                     st.config.privacy.mask_by_default,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
                     rt, d2d, cx, cr, 118.0,
-                    "正文与缩略图加密",
-                    "数据库及备份中的预览、路径和搜索索引仍为明文",
+                    ZH.priv_encrypt,
+                    "加密本地正文与缩略图文件",
                     st.config.privacy.encrypt_db,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
                     rt, d2d, cx, cr, 174.0,
-                    "删除时安全覆写本地文件",
-                    "删除敏感或临时外置文件前以零字节覆写",
+                    ZH.priv_secure_del,
+                    "删除前零字节覆写临时文件",
                     st.config.privacy.secure_delete_temp,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 let excluded = st.config.privacy.excluded_processes.join(", ");
                 draw_value_row(
                     rt, d2d, cx, cr, 230.0,
-                    "默认排除的敏感进程",
+                    ZH.priv_excluded,
                     &excluded,
-                    "生效中",
+                    ZH.priv_active,
                     &b_ink1, &b_ink3, &b_hair, &b_ink2,
                 );
             }
@@ -3329,42 +4141,41 @@ fn paint_settings(st: &SettingsState) {
 
                 draw_value_row(
                     rt, d2d, cx, cr, 62.0,
-                    "当前工作集内存",
-                    "PRD 目标：空闲 ≤ 60 MB，理想 ≤ 35 MB",
+                    ZH.perf_memory,
+                    "工作集内存",
                     &format!("{mem_mb:.1} MB"),
                     &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
                 draw_value_row(
                     rt, d2d, cx, cr, 118.0,
-                    "句柄数 / 历史条目数",
-                    "事件驱动零轮询，无 Electron / WebView2 进程",
-                    &format!("{} 句柄 · {} 条", st.perf.handle_count, st.perf.item_count),
+                    ZH.perf_items_handles,
+                    "系统句柄与历史条目",
+                    &format!("{} · {} 条", st.perf.handle_count, st.perf.item_count),
                     &b_ink1, &b_ink3, &b_hair, &b_ink1,
                 );
                 draw_value_row(
                     rt, d2d, cx, cr, 174.0,
-                    "触发首帧 / 最近搜索耗时",
-                    "PRD 目标：触发 ≤ 120 ms，搜索 ≤ 300 ms",
+                    ZH.perf_latency,
+                    "触发首帧 / 最近搜索",
                     &format!("{} ms / {} ms", st.perf.last_trigger_ms, st.perf.last_search_ms),
                     &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
                 draw_value_row(
                     rt, d2d, cx, cr, 230.0,
-                    "数据库 / 外置 Blob / 缩略图缓存",
-                    "SQLite WAL + Blobs 外置存储",
+                    ZH.perf_disk,
+                    "数据库 / 附件 / 缩略图",
                     &format!("{db_kb:.0} KB / {blob_mb:.1} MB / {thumb_kb:.0} KB"),
                     &b_ink1, &b_ink3, &b_hair, &b_ink1,
                 );
                 draw_value_row(
                     rt, d2d, cx, cr, 286.0,
-                    "清空磁盘缩略图缓存",
-                    "不影响原图，下次查看图片时按需重新生成",
-                    "立即清理",
+                    ZH.perf_clear_thumbs,
+                    "不影响原图，按需重建",
+                    ZH.act_clear_now,
                     &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
             }
             SettingsTab::About => {
-                // Hero Version & Hot-Update Card
                 let card_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx,
@@ -3378,51 +4189,50 @@ fn paint_settings(st: &SettingsState) {
                 rt.FillRoundedRectangle(&card_rr, &b_sel);
                 rt.DrawRoundedRectangle(&card_rr, &b_hair, 1.0, None);
 
-                let ver_title = format!("布吉岛 v{CURRENT_VERSION}");
+                let ver_title = format!("{} v{CURRENT_VERSION}", ZH.app_name);
                 draw_str(
                     rt,
                     &d2d.font_title,
                     &ver_title,
-                    D2D_RECT_F { left: cx + 16.0, top: 76.0, right: cr - 150.0, bottom: 102.0 },
+                    D2D_RECT_F { left: cx + 16.0, top: 76.0, right: cr - 130.0, bottom: 102.0 },
                     &b_ink1,
                 );
 
                 let (status_badge, badge_brush) = match &st.update_state {
-                    UpdateState::Idle => ("未检查更新".to_string(), &b_ink3),
-                    UpdateState::Checking => ("正在检查…".to_string(), &b_accent),
-                    UpdateState::UpToDate { .. } => ("已是最新版本".to_string(), &b_ok),
-                    UpdateState::Available(info) => (format!("新版本 v{}", info.version), &b_accent),
+                    UpdateState::Idle => ("未检查".to_string(), &b_ink3),
+                    UpdateState::Checking => ("检查中…".to_string(), &b_accent),
+                    UpdateState::UpToDate { .. } => ("已是最新".to_string(), &b_ok),
+                    UpdateState::Available(info) => (format!("v{}", info.version), &b_accent),
                     UpdateState::Downloading { downloaded, total, .. } => {
                         if *total > 0 {
                             let pct = ((*downloaded as f64 / *total as f64) * 100.0).round() as u32;
-                            (format!("下载中 {pct}%"), &b_accent)
+                            (format!("{pct}%"), &b_accent)
                         } else {
                             ("下载中…".to_string(), &b_accent)
                         }
                     }
-                    UpdateState::Applying { .. } => ("正在热重启…".to_string(), &b_accent),
+                    UpdateState::Applying { .. } => ("重启中…".to_string(), &b_accent),
                     UpdateState::ReadyToRestart { version, .. } => {
                         (format!("v{version} 就绪"), &b_ok)
                     }
-                    UpdateState::Error(_) => ("检查/更新失败".to_string(), &b_warn),
+                    UpdateState::Error(_) => ("更新失败".to_string(), &b_warn),
                 };
                 draw_str(
                     rt,
                     &d2d.font_val_right,
                     &status_badge,
-                    D2D_RECT_F { left: cr - 160.0, top: 80.0, right: cr - 16.0, bottom: 102.0 },
+                    D2D_RECT_F { left: cr - 140.0, top: 80.0, right: cr - 16.0, bottom: 102.0 },
                     badge_brush,
                 );
 
                 draw_str(
                     rt,
                     &d2d.font_small,
-                    "Windows x64 原生 Direct2D · 零 WebView2 · 支持在线热更新",
+                    "Windows 原生工具 · 在线热更新",
                     D2D_RECT_F { left: cx + 16.0, top: 104.0, right: cr - 16.0, bottom: 124.0 },
                     &b_ink3,
                 );
 
-                // Status Detail (up to 2 wrapped lines so long errors/notes remain readable) or Live Progress Bar
                 match &st.update_state {
                     UpdateState::Downloading {
                         version,
@@ -3432,12 +4242,7 @@ fn paint_settings(st: &SettingsState) {
                         let bar_l = cx + 16.0;
                         let bar_r = cr - 16.0;
                         let track_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: bar_l,
-                                top: 134.0,
-                                right: bar_r,
-                                bottom: 140.0,
-                            },
+                            rect: D2D_RECT_F { left: bar_l, top: 134.0, right: bar_r, bottom: 140.0 },
                             radiusX: 3.0,
                             radiusY: 3.0,
                         };
@@ -3460,12 +4265,12 @@ fn paint_settings(st: &SettingsState) {
                         rt.FillRoundedRectangle(&fill_rr, &b_accent);
                         let prog_txt = if *total > 0 {
                             format!(
-                                "正在下载 v{version}：{} / {}",
+                                "v{version} · {} / {}",
                                 format_bytes(*downloaded as usize),
                                 format_bytes(*total as usize)
                             )
                         } else {
-                            format!("正在下载 v{version}：{}", format_bytes(*downloaded as usize))
+                            format!("v{version} · {}", format_bytes(*downloaded as usize))
                         };
                         draw_str(
                             rt,
@@ -3477,33 +4282,27 @@ fn paint_settings(st: &SettingsState) {
                     }
                     other => {
                         let (detail, detail_brush) = match other {
-                            UpdateState::Idle => (
-                                "点击「手动检查更新」从 GitHub Releases 获取最新正式版".to_string(),
-                                &b_ink2,
-                            ),
-                            UpdateState::Checking => (
-                                "正在连接 GitHub Releases（自动适配系统代理）…".to_string(),
-                                &b_ink2,
-                            ),
+                            UpdateState::Idle => ("从 GitHub Releases 检查更新".to_string(), &b_ink2),
+                            UpdateState::Checking => ("正在连接 GitHub…".to_string(), &b_ink2),
                             UpdateState::UpToDate { checked_at } => (
-                                format!("当前 v{CURRENT_VERSION} 已是最新正式版（上次检查 {checked_at}）"),
+                                format!("已是最新版 · {checked_at}"),
                                 &b_ink2,
                             ),
                             UpdateState::Available(info) => (
                                 format!(
                                     "v{}（{}）：{}",
                                     info.version,
-                                    if info.asset_size == 0 { "Windows x64".into() } else { format_bytes(info.asset_size as usize) },
+                                    if info.asset_size == 0 { "x64".into() } else { format_bytes(info.asset_size as usize) },
                                     info.release_notes
                                 ),
                                 &b_ink1,
                             ),
                             UpdateState::Applying { version } => (
-                                format!("正在热替换 v{version} 并自动重启，所有历史数据将完整保留…"),
+                                format!("正在更新至 v{version}…"),
                                 &b_accent,
                             ),
                             UpdateState::ReadyToRestart { version, .. } => (
-                                format!("v{version} 已校验完成，点击「立即热更新重启」生效"),
+                                format!("v{version} 已就绪，点击重启生效"),
                                 &b_ok,
                             ),
                             UpdateState::Error(msg) => (msg.clone(), &b_warn),
@@ -3519,7 +4318,6 @@ fn paint_settings(st: &SettingsState) {
                     }
                 }
 
-                // Action Buttons Row
                 let busy = matches!(
                     st.update_state,
                     UpdateState::Checking
@@ -3531,12 +4329,12 @@ fn paint_settings(st: &SettingsState) {
                     UpdateState::Available(_) | UpdateState::ReadyToRestart { .. }
                 );
                 let primary_lbl = match &st.update_state {
-                    UpdateState::Available(_) => "立即下载并热更新",
-                    UpdateState::ReadyToRestart { .. } => "立即热更新重启",
+                    UpdateState::Available(_) => ZH.about_update_now,
+                    UpdateState::ReadyToRestart { .. } => "重启更新",
                     UpdateState::Checking => "检查中…",
                     UpdateState::Downloading { .. } => "下载中…",
-                    UpdateState::Applying { .. } => "热重启中…",
-                    _ => "手动检查更新",
+                    UpdateState::Applying { .. } => "重启中…",
+                    _ => ZH.about_check,
                 };
                 let btn1 = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -3557,12 +4355,12 @@ fn paint_settings(st: &SettingsState) {
                     if busy { &b_ink3 } else { &b_white },
                 );
 
-                let btn2_lbl = if has_avail { "重新检查" } else { "打开发布页" };
+                let btn2_lbl = if has_avail { "重检" } else { ZH.about_releases };
                 let btn2 = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx + 166.0,
                         top: ABOUT_BTN_TOP,
-                        right: cx + 276.0,
+                        right: (cx + 276.0).min(cr - 16.0),
                         bottom: ABOUT_BTN_BOTTOM,
                     },
                     radiusX: UiRadius::CONTROL,
@@ -3571,7 +4369,7 @@ fn paint_settings(st: &SettingsState) {
                 rt.DrawRoundedRectangle(&btn2, &b_hair, 1.0, None);
                 draw_str(rt, &d2d.font_seg_center, btn2_lbl, btn2.rect, &b_ink2);
 
-                if has_avail {
+                if has_avail && cx + 396.0 <= cr - 12.0 {
                     let btn3 = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: cx + 286.0,
@@ -3583,29 +4381,28 @@ fn paint_settings(st: &SettingsState) {
                         radiusY: UiRadius::CONTROL,
                     };
                     rt.DrawRoundedRectangle(&btn3, &b_hair, 1.0, None);
-                    draw_str(rt, &d2d.font_seg_center, "打开发布页", btn3.rect, &b_ink2);
+                    draw_str(rt, &d2d.font_seg_center, ZH.about_releases, btn3.rect, &b_ink2);
                 }
 
-                // Auto-check toggle & safety details below card
                 draw_switch_row(
                     rt, d2d, cx, cr, ABOUT_AUTOCHECK_Y,
-                    "启动时自动检查更新",
-                    "启动后在后台静默检查 GitHub Releases，有新版本时轻提示",
+                    ZH.about_auto_check,
+                    "启动时静默检查新版本",
                     st.config.auto_check_updates,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_value_row(
                     rt, d2d, cx, cr, ABOUT_SAFETY_Y,
-                    "热更新与数据安全",
-                    "升级前自动备份数据库，完整保留历史与便携模式配置，失败自动回滚",
-                    "PE 原子热替换",
+                    ZH.about_safe_update,
+                    "升级前自动备份，失败自动回滚",
+                    ZH.about_safe_tag,
                     &b_ink1, &b_ink3, &b_hair, &b_ink2,
                 );
                 draw_value_row(
                     rt, d2d, cx, cr, ABOUT_REPO_Y,
-                    "开源项目仓库",
-                    "github.com/xiaomaolu/clipisland（点击前往 Releases）",
-                    "查看更新日志",
+                    ZH.about_repo,
+                    "github.com/xiaomaolu/clipisland",
+                    ZH.about_changelog,
                     &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
             }
@@ -3613,7 +4410,7 @@ fn paint_settings(st: &SettingsState) {
 
         // Render floating hotkey dropdown popup LAST so it cleanly overlays lower rows.
         if st.tab == SettingsTab::Shortcuts {
-            if let Some(field) = st.open_dropdown {
+            if let Some(field) = st.hotkey_menu_field() {
                 let current_spec = match field {
                     HotkeyField::Open => st.config.hotkey.open.as_str(),
                     HotkeyField::Pause => st.config.hotkey.pause.as_str(),
@@ -3624,7 +4421,7 @@ fn paint_settings(st: &SettingsState) {
                     cr,
                     field,
                     current_spec,
-                    st.dropdown_hover_idx,
+                    st.hotkey_menu_hover(),
                     dark,
                     &b_ink1,
                     &b_ink2,
@@ -3636,7 +4433,863 @@ fn paint_settings(st: &SettingsState) {
             }
         }
 
-        let _ = rt.EndDraw(None, None);
+        // Render floating Storage source-app dropdown LAST so it cleanly overlays the card.
+        let content_h = (win_h - layout.top_bar_h + st.scroll_y).max(win_h);
+        if st.tab == SettingsTab::Storage && st.is_source_menu_open() {
+            draw_source_dropdown_menu(
+                rt,
+                d2d,
+                st,
+                cx,
+                cr,
+                content_h,
+                dark,
+                &b_ink1,
+                &b_ink2,
+                &b_ink3,
+                &b_hair,
+                &b_sel,
+                &b_accent,
+            );
+        }
+
+        // Reset scroll transform, pop content clip, and draw subtle scrollbar when scrollable
+        rt.SetTransform(&Matrix3x2::identity());
+        rt.PopAxisAlignedClip();
+
+        let max_scroll = max_scroll_for_tab(st.tab, win_h, layout.top_bar_h);
+        if max_scroll > 0.5 && !widget_detail_view::is_open() && !zone_editor_view::is_open() {
+            let track_h = (win_h - layout.top_bar_h - 12.0).max(40.0);
+            let total_h = tab_content_height(st.tab);
+            let thumb_h = ((track_h / total_h) * track_h).clamp(28.0, track_h * 0.75);
+            let frac = (st.scroll_y / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = layout.top_bar_h + 6.0 + frac * (track_h - thumb_h);
+            let thumb_rgba = if dark {
+                [1.0, 1.0, 1.0, 0.22]
+            } else {
+                [0.06, 0.09, 0.16, 0.18]
+            };
+            if let Some(b_thumb) = mk_brush(rt, thumb_rgba) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: win_w - 6.0,
+                            top: thumb_y,
+                            right: win_w - 2.0,
+                            bottom: thumb_y + thumb_h,
+                        },
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    &b_thumb,
+                );
+            }
+        }
+
+        d2d_kit::is_device_lost(&rt.EndDraw(None, None))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_storage_compact_value_row(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    x: f32,
+    r: f32,
+    y: f32,
+    title: &str,
+    value: &str,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_hair: &ID2D1SolidColorBrush,
+    b_val: &ID2D1SolidColorBrush,
+) {
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        title,
+        D2D_RECT_F {
+            left: x,
+            top: y + 12.0,
+            right: r - 110.0,
+            bottom: y + 32.0,
+        },
+        b_ink1,
+    );
+    draw_str(
+        rt,
+        &d2d.font_val_right,
+        value,
+        D2D_RECT_F {
+            left: r - 120.0,
+            top: y + 12.0,
+            right: r,
+            bottom: y + 32.0,
+        },
+        b_val,
+    );
+    rt.DrawLine(
+        D2D_POINT_2F { x, y: y + STORAGE_ROW_H - 1.0 },
+        D2D_POINT_2F { x: r, y: y + STORAGE_ROW_H - 1.0 },
+        b_hair,
+        1.0,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_storage_compact_switch_row(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    x: f32,
+    r: f32,
+    y: f32,
+    title: &str,
+    on: bool,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_hair: &ID2D1SolidColorBrush,
+    b_off: &ID2D1SolidColorBrush,
+    b_accent: &ID2D1SolidColorBrush,
+    b_white: &ID2D1SolidColorBrush,
+) {
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        title,
+        D2D_RECT_F {
+            left: x,
+            top: y + 12.0,
+            right: r - 60.0,
+            bottom: y + 32.0,
+        },
+        b_ink1,
+    );
+    let sw = D2D_RECT_F {
+        left: r - 38.0,
+        top: y + 11.0,
+        right: r,
+        bottom: y + 33.0,
+    };
+    let rr = D2D1_ROUNDED_RECT {
+        rect: sw,
+        radiusX: 11.0,
+        radiusY: 11.0,
+    };
+    rt.FillRoundedRectangle(&rr, if on { b_accent } else { b_off });
+    let kx = if on { sw.right - 11.0 } else { sw.left + 11.0 };
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: kx, y: sw.top + 11.0 },
+            radiusX: 8.5,
+            radiusY: 8.5,
+        },
+        b_white,
+    );
+    rt.DrawLine(
+        D2D_POINT_2F { x, y: y + STORAGE_ROW_H - 1.0 },
+        D2D_POINT_2F { x: r, y: y + STORAGE_ROW_H - 1.0 },
+        b_hair,
+        1.0,
+        None,
+    );
+}
+
+/// Draws a crisp 18×18 native Windows application icon (loaded asynchronously via `shell_icons`)
+/// or a clean Kubai vector fallback when no executable icon is available.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_app_icon_slot(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    hwnd: HWND,
+    is_all: bool,
+    source_app: Option<&str>,
+    process_path: Option<&str>,
+    x: f32,
+    y: f32,
+    size: f32,
+    b_rail: &ID2D1SolidColorBrush,
+    b_ink2: &ID2D1SolidColorBrush,
+    b_ink3: &ID2D1SolidColorBrush,
+) {
+    let rect = D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + size,
+        bottom: y + size,
+    };
+    if is_all {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT { rect, radiusX: 4.0, radiusY: 4.0 },
+            b_rail,
+        );
+        icons::draw_kubai_icon(
+            rt,
+            KubaiIcon::LayoutPanelTop,
+            x + 3.0,
+            y + 3.0,
+            size - 6.0,
+            b_ink2,
+            d2d.round_stroke.as_ref(),
+            false,
+        );
+        return;
+    }
+
+    if let Some(exe_path) = shell_icons::resolve_app_exe_path(source_app, process_path) {
+        let cached = d2d.icon_bitmaps.borrow().get(&exe_path).cloned();
+        let bmp = if let Some(b) = cached {
+            Some(b)
+        } else if let Some(rgba) = shell_icons::get_or_request(&exe_path, hwnd, false) {
+            if let Some(created) = shell_icons::create_d2d_bitmap(rt, &rgba) {
+                let mut map = d2d.icon_bitmaps.borrow_mut();
+                if map.len() >= 128 {
+                    map.clear();
+                }
+                map.insert(exe_path, created.clone());
+                Some(created)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(bitmap) = bmp {
+            rt.DrawBitmap(
+                &bitmap,
+                Some(&rect),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+            return;
+        }
+    }
+
+    // Fallback: clean flat badge + subtle app glyph
+    rt.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT { rect, radiusX: 4.0, radiusY: 4.0 },
+        b_rail,
+    );
+    icons::draw_kubai_icon(
+        rt,
+        KubaiIcon::Clipboard,
+        x + 3.0,
+        y + 3.0,
+        size - 6.0,
+        b_ink3,
+        d2d.round_stroke.as_ref(),
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_clear_history_card(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    st: &SettingsState,
+    cx: f32,
+    cr: f32,
+    dark: bool,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_ink2: &ID2D1SolidColorBrush,
+    b_ink3: &ID2D1SolidColorBrush,
+    b_hair: &ID2D1SolidColorBrush,
+    b_sel: &ID2D1SolidColorBrush,
+    b_accent: &ID2D1SolidColorBrush,
+    b_white: &ID2D1SolidColorBrush,
+    b_ok: &ID2D1SolidColorBrush,
+) {
+    let surface_rgba = if dark { [0.095, 0.108, 0.138, 1.0] } else { [0.972, 0.976, 0.984, 1.0] };
+    let rail_rgba = if dark { [0.125, 0.142, 0.180, 1.0] } else { [0.942, 0.949, 0.961, 1.0] };
+    let field_rgba = if dark { [0.072, 0.082, 0.106, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+    let danger_rgba = if dark { [0.97, 0.44, 0.44, 1.0] } else { [0.86, 0.15, 0.15, 1.0] };
+    let danger_soft_rgba = if dark { [0.22, 0.10, 0.12, 1.0] } else { [0.996, 0.945, 0.945, 1.0] };
+    let danger_bd_rgba = if dark { [0.46, 0.18, 0.20, 1.0] } else { [0.988, 0.79, 0.79, 1.0] };
+
+    let b_surface = mk_brush(rt, surface_rgba).unwrap_or_else(|| b_sel.clone());
+    let b_rail = mk_brush(rt, rail_rgba).unwrap_or_else(|| b_sel.clone());
+    let b_field = mk_brush(rt, field_rgba).unwrap_or_else(|| b_white.clone());
+    let b_danger = mk_brush(rt, danger_rgba).unwrap_or_else(|| b_accent.clone());
+    let b_danger_soft = mk_brush(rt, danger_soft_rgba).unwrap_or_else(|| b_sel.clone());
+    let b_danger_bd = mk_brush(rt, danger_bd_rgba).unwrap_or_else(|| b_danger.clone());
+
+    let card_r = D2D_RECT_F {
+        left: cx,
+        top: CLEAR_CARD_TOP,
+        right: cr,
+        bottom: CLEAR_CARD_BOTTOM,
+    };
+    let card_rr = D2D1_ROUNDED_RECT {
+        rect: card_r,
+        radiusX: UiRadius::CARD,
+        radiusY: UiRadius::CARD,
+    };
+    rt.FillRoundedRectangle(&card_rr, &b_surface);
+    rt.DrawRoundedRectangle(&card_rr, b_hair, 1.0, None);
+
+    // Header: "清理历史" + optional quiet "重置"
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        "清理历史",
+        D2D_RECT_F {
+            left: cx + 16.0,
+            top: CLEAR_CARD_TOP + 10.0,
+            right: cr - 80.0,
+            bottom: CLEAR_CARD_HEADER_BOTTOM - 6.0,
+        },
+        b_ink1,
+    );
+    if !st.clear_draft.is_default() {
+        draw_str(
+            rt,
+            &d2d.font_val_right,
+            "重置",
+            clear_reset_btn_rect(cr),
+            b_ink3,
+        );
+    }
+    rt.DrawLine(
+        D2D_POINT_2F { x: cx, y: CLEAR_CARD_HEADER_BOTTOM },
+        D2D_POINT_2F { x: cr, y: CLEAR_CARD_HEADER_BOTTOM },
+        b_hair,
+        1.0,
+        None,
+    );
+
+    let ctrl_l = clear_ctrl_left(cx);
+    let ctrl_r = clear_ctrl_right(cr);
+
+    // Row 1: 时间 (grouped: 全部 | 1 小时内 今天 | 超过 7 天 超过 30 天 超过 90 天)
+    draw_str(
+        rt,
+        &d2d.font_small,
+        "时间",
+        D2D_RECT_F {
+            left: cx + 16.0,
+            top: CLEAR_TIME_TOP + 7.0,
+            right: ctrl_l - 6.0,
+            bottom: CLEAR_TIME_TOP + CLEAR_TIME_H - 4.0,
+        },
+        b_ink3,
+    );
+    let time_rail_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: ctrl_l,
+            top: CLEAR_TIME_TOP,
+            right: ctrl_r,
+            bottom: CLEAR_TIME_TOP + CLEAR_TIME_H,
+        },
+        radiusX: UiRadius::CONTROL,
+        radiusY: UiRadius::CONTROL,
+    };
+    rt.FillRoundedRectangle(&time_rail_rr, &b_rail);
+    let time_cells = clear_time_cell_rects(cx, cr);
+    // Subtle vertical group separators between All | Recent | Older
+    for sep_idx in [1usize, 3usize] {
+        let sx = (time_cells[sep_idx - 1].1.right + time_cells[sep_idx].1.left) * 0.5;
+        rt.DrawLine(
+            D2D_POINT_2F { x: sx, y: CLEAR_TIME_TOP + 7.0 },
+            D2D_POINT_2F { x: sx, y: CLEAR_TIME_TOP + CLEAR_TIME_H - 7.0 },
+            b_hair,
+            1.0,
+            None,
+        );
+    }
+    for (preset, r) in time_cells {
+        let active = st.clear_draft.time == preset;
+        if active {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r,
+                radiusX: UiRadius::CONTROL_INNER,
+                radiusY: UiRadius::CONTROL_INNER,
+            };
+            rt.FillRoundedRectangle(&rr, &b_field);
+            rt.DrawRoundedRectangle(&rr, b_hair, 1.0, None);
+        }
+        draw_str(
+            rt,
+            &d2d.font_seg_center,
+            preset.label(),
+            r,
+            if active { b_ink1 } else { b_ink2 },
+        );
+    }
+
+    // Row 2: 类型 (6 equal cells: 全部 文本 图片 链接 文件 敏感)
+    draw_str(
+        rt,
+        &d2d.font_small,
+        "类型",
+        D2D_RECT_F {
+            left: cx + 16.0,
+            top: CLEAR_TYPE_TOP + 7.0,
+            right: ctrl_l - 6.0,
+            bottom: CLEAR_TYPE_TOP + CLEAR_TYPE_H - 4.0,
+        },
+        b_ink3,
+    );
+    let type_rail_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: ctrl_l,
+            top: CLEAR_TYPE_TOP,
+            right: ctrl_r,
+            bottom: CLEAR_TYPE_TOP + CLEAR_TYPE_H,
+        },
+        radiusX: UiRadius::CONTROL,
+        radiusY: UiRadius::CONTROL,
+    };
+    rt.FillRoundedRectangle(&type_rail_rr, &b_rail);
+    for (ty, r) in clear_type_cell_rects(cx, cr) {
+        let active = st.clear_draft.type_filter == ty;
+        let is_sens = ty == ClearTypeFilter::Sensitive;
+        if active {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r,
+                radiusX: UiRadius::CONTROL_INNER,
+                radiusY: UiRadius::CONTROL_INNER,
+            };
+            rt.FillRoundedRectangle(&rr, if is_sens { &b_danger_soft } else { &b_field });
+            rt.DrawRoundedRectangle(&rr, if is_sens { &b_danger_bd } else { b_hair }, 1.0, None);
+        }
+        draw_str(
+            rt,
+            &d2d.font_seg_center,
+            ty.label(),
+            r,
+            if active && is_sens {
+                &b_danger
+            } else if active {
+                b_ink1
+            } else {
+                b_ink2
+            },
+        );
+    }
+
+    // Row 3: 来源 (flat dropdown trigger with 18×18 native app icon)
+    draw_str(
+        rt,
+        &d2d.font_small,
+        "来源",
+        D2D_RECT_F {
+            left: cx + 16.0,
+            top: CLEAR_SOURCE_TOP + 9.0,
+            right: ctrl_l - 6.0,
+            bottom: CLEAR_SOURCE_TOP + CLEAR_SOURCE_H - 6.0,
+        },
+        b_ink3,
+    );
+    let src_r = clear_source_trigger_rect(cx, cr);
+    let src_rr = D2D1_ROUNDED_RECT {
+        rect: src_r,
+        radiusX: UiRadius::CONTROL,
+        radiusY: UiRadius::CONTROL,
+    };
+    rt.FillRoundedRectangle(&src_rr, &b_field);
+    let src_open = st.is_source_menu_open();
+    rt.DrawRoundedRectangle(
+        &src_rr,
+        if src_open { b_accent } else { b_hair },
+        if src_open { 1.3 } else { 1.0 },
+        None,
+    );
+
+    let (is_all_src, sel_app, sel_path, sel_label, sel_meta) = match &st.clear_draft.source {
+        ClearSourceFilter::All => (
+            true,
+            None,
+            None,
+            ZH.clear_all_apps.to_string(),
+            format!("{} 个来源", st.clear_snap.sources.len()),
+        ),
+        ClearSourceFilter::Unknown => {
+            let stat = st.clear_snap.sources.iter().find(|s| s.key.is_empty());
+            let meta = stat
+                .map(|s| format!("{} 条 · {}", s.matched_count, format_bytes(s.matched_bytes as usize)))
+                .unwrap_or_else(|| "0 条".to_string());
+            (false, None, None, ZH.clear_unknown_app.to_string(), meta)
+        }
+        ClearSourceFilter::App(k) => {
+            if let Some(s) = st.clear_snap.sources.iter().find(|s| s.key == *k) {
+                (
+                    false,
+                    s.source_app.as_deref(),
+                    s.process_path.as_deref(),
+                    friendly_app_name(s.source_app.as_deref()),
+                    format!("{} 条 · {}", s.matched_count, format_bytes(s.matched_bytes as usize)),
+                )
+            } else {
+                (
+                    false,
+                    Some(k.as_str()),
+                    None,
+                    friendly_app_name(Some(k.as_str())),
+                    "0 条".to_string(),
+                )
+            }
+        }
+    };
+    draw_app_icon_slot(
+        rt,
+        d2d,
+        st.hwnd,
+        is_all_src,
+        sel_app,
+        sel_path,
+        src_r.left + 9.0,
+        src_r.top + 8.0,
+        18.0,
+        &b_rail,
+        b_ink2,
+        b_ink3,
+    );
+    draw_str(
+        rt,
+        &d2d.font_bold,
+        &sel_label,
+        D2D_RECT_F {
+            left: src_r.left + 34.0,
+            top: src_r.top + 8.0,
+            right: src_r.right - 138.0,
+            bottom: src_r.bottom - 6.0,
+        },
+        b_ink1,
+    );
+    draw_str(
+        rt,
+        &d2d.font_val_right,
+        &sel_meta,
+        D2D_RECT_F {
+            left: src_r.right - 138.0,
+            top: src_r.top + 9.0,
+            right: src_r.right - 28.0,
+            bottom: src_r.bottom - 6.0,
+        },
+        b_ink3,
+    );
+    icons::draw_kubai_icon(
+        rt,
+        if src_open {
+            KubaiIcon::ChevronUp
+        } else {
+            KubaiIcon::ChevronDown
+        },
+        src_r.right - 22.0,
+        src_r.top + 10.0,
+        14.0,
+        if src_open { b_accent } else { b_ink3 },
+        d2d.round_stroke.as_ref(),
+        false,
+    );
+
+    // Row 4: 保留置顶与收藏 toggle
+    draw_str(
+        rt,
+        &d2d.font_body,
+        ZH.clear_protect,
+        D2D_RECT_F {
+            left: cx + 16.0,
+            top: CLEAR_PROTECT_TOP + 7.0,
+            right: cx + 132.0,
+            bottom: CLEAR_PROTECT_TOP + CLEAR_PROTECT_H - 4.0,
+        },
+        b_ink2,
+    );
+    if !st.clear_draft.protect_pinned_fav {
+        draw_str(
+            rt,
+            &d2d.font_small,
+            ZH.clear_protect_warn,
+            D2D_RECT_F {
+                left: cx + 124.0,
+                top: CLEAR_PROTECT_TOP + 8.0,
+                right: ctrl_r - 50.0,
+                bottom: CLEAR_PROTECT_TOP + CLEAR_PROTECT_H - 4.0,
+            },
+            &b_danger,
+        );
+    }
+    let sw = clear_protect_switch_rect(cr);
+    let sw_rr = D2D1_ROUNDED_RECT {
+        rect: sw,
+        radiusX: 11.0,
+        radiusY: 11.0,
+    };
+    let protect_on = st.clear_draft.protect_pinned_fav;
+    rt.FillRoundedRectangle(&sw_rr, if protect_on { b_accent } else { b_sel });
+    let kx = if protect_on { sw.right - 11.0 } else { sw.left + 11.0 };
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: kx, y: sw.top + 11.0 },
+            radiusX: 8.5,
+            radiusY: 8.5,
+        },
+        b_white,
+    );
+
+    // Footer divider & live summary + two-step confirm button
+    rt.DrawLine(
+        D2D_POINT_2F { x: cx, y: CLEAR_FOOTER_DIV_Y },
+        D2D_POINT_2F { x: cr, y: CLEAR_FOOTER_DIV_Y },
+        b_hair,
+        1.0,
+        None,
+    );
+
+    let p = &st.clear_snap.preview;
+    let btn_r = clear_exec_btn_rect(cr);
+    let summary_text = if p.match_count == 0 {
+        if p.protected_skipped > 0 {
+            format!("{}（{} 条受保护）", ZH.clear_empty, p.protected_skipped)
+        } else {
+            ZH.clear_empty.to_string()
+        }
+    } else if p.protected_skipped > 0 {
+        format!(
+            "{} 条 · {} · 跳过 {} 条",
+            p.match_count,
+            format_bytes(p.estimated_bytes as usize),
+            p.protected_skipped
+        )
+    } else {
+        format!("{} 条 · {}", p.match_count, format_bytes(p.estimated_bytes as usize))
+    };
+    draw_str(
+        rt,
+        if p.match_count > 0 { &d2d.font_bold } else { &d2d.font_small },
+        &summary_text,
+        D2D_RECT_F {
+            left: cx + 16.0,
+            top: CLEAR_FOOTER_BTN_TOP + 7.0,
+            right: btn_r.left - 10.0,
+            bottom: CLEAR_FOOTER_BTN_TOP + CLEAR_FOOTER_BTN_H - 4.0,
+        },
+        if p.match_count > 0 { b_ink1 } else { b_ink3 },
+    );
+
+    let is_full_wipe = st.clear_draft.time == ClearTimePreset::All
+        && st.clear_draft.type_filter == ClearTypeFilter::All
+        && st.clear_draft.source == ClearSourceFilter::All;
+    let btn_rr = D2D1_ROUNDED_RECT {
+        rect: btn_r,
+        radiusX: UiRadius::CONTROL,
+        radiusY: UiRadius::CONTROL,
+    };
+    let (btn_label, btn_fill, btn_bd, btn_txt) = if p.match_count == 0 {
+        (ZH.clear_btn.to_string(), &b_rail, b_hair, b_ink3)
+    } else if st.is_clear_confirming() {
+        let lbl = if is_full_wipe {
+            ZH.clear_confirm_all.to_string()
+        } else {
+            format!("确认清除 {} 条？", p.match_count)
+        };
+        (lbl, &b_danger, &b_danger, b_white)
+    } else {
+        let lbl = if is_full_wipe {
+            format!("清空 ({})", p.match_count)
+        } else {
+            format!("{} {} 条", ZH.clear_btn, p.match_count)
+        };
+        (lbl, &b_danger_soft, &b_danger_bd, &b_danger)
+    };
+    rt.FillRoundedRectangle(&btn_rr, btn_fill);
+    rt.DrawRoundedRectangle(&btn_rr, btn_bd, 1.0, None);
+    draw_str(rt, &d2d.font_seg_center, &btn_label, btn_r, btn_txt);
+
+    // Optional feedback line at bottom of card
+    if let Some(ref msg) = st.clear_snap.feedback {
+        draw_str(
+            rt,
+            &d2d.font_small,
+            msg,
+            D2D_RECT_F {
+                left: cx + 16.0,
+                top: CLEAR_FEEDBACK_TOP,
+                right: cr - 16.0,
+                bottom: CLEAR_CARD_BOTTOM - 6.0,
+            },
+            b_ok,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_source_dropdown_menu(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &SettingsD2d,
+    st: &SettingsState,
+    cx: f32,
+    cr: f32,
+    win_h: f32,
+    dark: bool,
+    b_ink1: &ID2D1SolidColorBrush,
+    b_ink2: &ID2D1SolidColorBrush,
+    b_ink3: &ID2D1SolidColorBrush,
+    b_hair: &ID2D1SolidColorBrush,
+    b_sel: &ID2D1SolidColorBrush,
+    b_accent: &ID2D1SolidColorBrush,
+) {
+    let total_rows = 1 + st.clear_snap.sources.len();
+    let mr = clear_source_menu_rect(cx, cr, win_h, total_rows);
+    let bg_rgba = if dark { [0.095, 0.108, 0.135, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+    let rail_rgba = if dark { [0.14, 0.16, 0.20, 1.0] } else { [0.94, 0.95, 0.965, 1.0] };
+    let accent_soft_rgba = if dark { [0.11, 0.17, 0.28, 1.0] } else { [0.93, 0.955, 0.996, 1.0] };
+
+    let b_bg = mk_brush(rt, bg_rgba).unwrap_or_else(|| b_sel.clone());
+    let b_rail = mk_brush(rt, rail_rgba).unwrap_or_else(|| b_sel.clone());
+    let b_accent_soft = mk_brush(rt, accent_soft_rgba).unwrap_or_else(|| b_sel.clone());
+
+    let menu_rr = D2D1_ROUNDED_RECT {
+        rect: mr,
+        radiusX: UiRadius::CARD,
+        radiusY: UiRadius::CARD,
+    };
+    rt.FillRoundedRectangle(&menu_rr, &b_bg);
+    rt.DrawRoundedRectangle(&menu_rr, b_hair, 1.2, None);
+
+    let vis = total_rows.clamp(1, CLEAR_SOURCE_MENU_MAX_ROWS);
+    let all_matched_cnt: usize = st.clear_snap.sources.iter().map(|s| s.matched_count).sum();
+    let all_matched_bytes: u64 = st.clear_snap.sources.iter().map(|s| s.matched_bytes).sum();
+    let menu_scroll = st.source_menu_scroll();
+    let menu_hover = st.source_menu_hover();
+
+    for slot in 0..vis {
+        let idx = menu_scroll + slot;
+        if idx >= total_rows {
+            break;
+        }
+        let row_top = mr.top + 4.0 + slot as f32 * CLEAR_SOURCE_MENU_ITEM_H;
+        let row_r = D2D_RECT_F {
+            left: mr.left + 4.0,
+            top: row_top,
+            right: mr.right - 4.0,
+            bottom: row_top + CLEAR_SOURCE_MENU_ITEM_H,
+        };
+        let is_selected = if idx == 0 {
+            st.clear_draft.source == ClearSourceFilter::All
+        } else if let Some(s) = st.clear_snap.sources.get(idx - 1) {
+            if s.key.is_empty() {
+                st.clear_draft.source == ClearSourceFilter::Unknown
+            } else {
+                st.clear_draft.source == ClearSourceFilter::App(s.key.clone())
+            }
+        } else {
+            false
+        };
+        let is_hovered = menu_hover == Some(idx);
+
+        if is_selected || is_hovered {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: row_r,
+                    radiusX: UiRadius::CONTROL_INNER,
+                    radiusY: UiRadius::CONTROL_INNER,
+                },
+                if is_selected { &b_accent_soft } else { b_sel },
+            );
+        }
+
+        if idx == 0 {
+            draw_app_icon_slot(
+                rt,
+                d2d,
+                st.hwnd,
+                true,
+                None,
+                None,
+                row_r.left + 6.0,
+                row_r.top + 7.0,
+                18.0,
+                &b_rail,
+                b_ink2,
+                b_ink3,
+            );
+            draw_str(
+                rt,
+                if is_selected { &d2d.font_bold } else { &d2d.font_body },
+                "全部应用",
+                D2D_RECT_F {
+                    left: row_r.left + 30.0,
+                    top: row_r.top + 7.0,
+                    right: row_r.right - 120.0,
+                    bottom: row_r.bottom - 5.0,
+                },
+                if is_selected { b_accent } else { b_ink1 },
+            );
+            let meta = format!(
+                "{} 条 · {}",
+                all_matched_cnt,
+                format_bytes(all_matched_bytes as usize)
+            );
+            draw_str(
+                rt,
+                &d2d.font_val_right,
+                &meta,
+                D2D_RECT_F {
+                    left: row_r.right - 128.0,
+                    top: row_r.top + 8.0,
+                    right: row_r.right - 8.0,
+                    bottom: row_r.bottom - 5.0,
+                },
+                if is_selected { b_accent } else { b_ink3 },
+            );
+        } else if let Some(stat) = st.clear_snap.sources.get(idx - 1) {
+            let dimmed = stat.matched_count == 0;
+            draw_app_icon_slot(
+                rt,
+                d2d,
+                st.hwnd,
+                false,
+                stat.source_app.as_deref(),
+                stat.process_path.as_deref(),
+                row_r.left + 6.0,
+                row_r.top + 7.0,
+                18.0,
+                &b_rail,
+                b_ink2,
+                b_ink3,
+            );
+            let label = friendly_app_name(stat.source_app.as_deref());
+            draw_str(
+                rt,
+                if is_selected { &d2d.font_bold } else { &d2d.font_body },
+                &label,
+                D2D_RECT_F {
+                    left: row_r.left + 30.0,
+                    top: row_r.top + 7.0,
+                    right: row_r.right - 120.0,
+                    bottom: row_r.bottom - 5.0,
+                },
+                if is_selected {
+                    b_accent
+                } else if dimmed {
+                    b_ink3
+                } else {
+                    b_ink1
+                },
+            );
+            let meta = if stat.matched_count == 0 {
+                format!("0 / {} 条", stat.total_count)
+            } else {
+                format!(
+                    "{} 条 · {}",
+                    stat.matched_count,
+                    format_bytes(stat.matched_bytes as usize)
+                )
+            };
+            draw_str(
+                rt,
+                &d2d.font_val_right,
+                &meta,
+                D2D_RECT_F {
+                    left: row_r.right - 128.0,
+                    top: row_r.top + 8.0,
+                    right: row_r.right - 8.0,
+                    bottom: row_r.bottom - 5.0,
+                },
+                if is_selected { b_accent } else { b_ink3 },
+            );
+        }
     }
 }
 
@@ -4634,8 +6287,8 @@ mod tests {
         }
         for (tab, rect) in items {
             let mid_y = (rect.top + rect.bottom) * 0.5;
-            assert_eq!(sidebar_tab_at(mid_y), Some(tab));
-            assert!(rect.bottom < MIN_CLIENT_H_DIP as f32 - 48.0, "sidebar fits above version footer");
+            assert_eq!(nav_tab_at(CLIENT_W_DIP as f32, 80.0, mid_y), Some(tab));
+            assert!(rect.bottom < CLIENT_H_DIP as f32 - 48.0, "sidebar fits above version footer");
         }
     }
 
@@ -4720,10 +6373,10 @@ mod tests {
         let cx = SIDEBAR_W + 24.0;
         let fy = FIXED_ROW_Y + CUSTOM_ROW_H * 0.5;
         let z = widget_row_zones(cr);
-        assert_eq!(classify_widget_list_click(cr, 600.0, fy, (z.vis_l + z.vis_r) * 0.5, 3, 0), WidgetListClick::ToggleFixedVisible);
-        assert_eq!(classify_widget_list_click(cr, 600.0, fy, cx + 60.0, 3, 0), WidgetListClick::OpenFixedDetail);
-        assert_eq!(classify_widget_list_click(cr, 600.0, fy, (z.del_l + z.del_r) * 0.5, 3, 0), WidgetListClick::OpenFixedDetail);
-        assert_eq!(classify_widget_list_hover(cr, 600.0, fy, cx + 60.0, 3, 0), Some(WidgetListHover::FixedRow));
+        assert_eq!(classify_widget_list_click(cx, cr, 600.0, fy, (z.vis_l + z.vis_r) * 0.5, 3, 0), WidgetListClick::ToggleFixedVisible);
+        assert_eq!(classify_widget_list_click(cx, cr, 600.0, fy, cx + 60.0, 3, 0), WidgetListClick::OpenFixedDetail);
+        assert_eq!(classify_widget_list_click(cx, cr, 600.0, fy, (z.del_l + z.del_r) * 0.5, 3, 0), WidgetListClick::OpenFixedDetail);
+        assert_eq!(classify_widget_list_hover(cx, cr, 600.0, fy, cx + 60.0, 3, 0), Some(WidgetListHover::FixedRow));
     }
 
     #[test]
@@ -4732,20 +6385,20 @@ mod tests {
         let cx = SIDEBAR_W + 24.0;
         let z = widget_row_zones(cr);
         let cy = CUSTOM_LIST_Y + CUSTOM_ROW_H * 0.5;
-        assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.del_l + z.del_r) * 0.5, 3, 0), WidgetListClick::DeleteCard(0));
-        assert_eq!(classify_widget_list_click(cr, 600.0, cy, cx + 60.0, 3, 0), WidgetListClick::OpenCardDetail(0));
-        assert_eq!(classify_widget_list_click(cr, 600.0, cy, (z.vis_l + z.vis_r) * 0.5, 3, 0), WidgetListClick::ToggleCardVisible(0));
-        assert_eq!(classify_widget_list_hover(cr, 600.0, cy, (z.del_l + z.del_r) * 0.5, 3, 0), Some(WidgetListHover::UserRowDelete(0)));
-        assert_eq!(classify_widget_list_hover(cr, 600.0, cy, cx + 60.0, 3, 0), Some(WidgetListHover::UserRow(0)));
+        assert_eq!(classify_widget_list_click(cx, cr, 600.0, cy, (z.del_l + z.del_r) * 0.5, 3, 0), WidgetListClick::DeleteCard(0));
+        assert_eq!(classify_widget_list_click(cx, cr, 600.0, cy, cx + 60.0, 3, 0), WidgetListClick::OpenCardDetail(0));
+        assert_eq!(classify_widget_list_click(cx, cr, 600.0, cy, (z.vis_l + z.vis_r) * 0.5, 3, 0), WidgetListClick::ToggleCardVisible(0));
+        assert_eq!(classify_widget_list_hover(cx, cr, 600.0, cy, (z.del_l + z.del_r) * 0.5, 3, 0), Some(WidgetListHover::UserRowDelete(0)));
+        assert_eq!(classify_widget_list_hover(cx, cr, 600.0, cy, cx + 60.0, 3, 0), Some(WidgetListHover::UserRow(0)));
         for (kind, rect) in quick_add_card_rects(cx, cr) {
             let mid_x = (rect.left + rect.right) * 0.5;
             let mid_y = (rect.top + rect.bottom) * 0.5;
-            assert_eq!(classify_widget_list_click(cr, 600.0, mid_y, mid_x, 0, 0), WidgetListClick::AddCard(kind));
-            assert_eq!(classify_widget_list_hover(cr, 600.0, mid_y, mid_x, 0, 0), Some(WidgetListHover::QuickAdd(kind)));
+            assert_eq!(classify_widget_list_click(cx, cr, 600.0, mid_y, mid_x, 0, 0), WidgetListClick::AddCard(kind));
+            assert_eq!(classify_widget_list_hover(cx, cr, 600.0, mid_y, mid_x, 0, 0), Some(WidgetListHover::QuickAdd(kind)));
         }
         let sw = widget_global_switch_rect(cr);
         assert_eq!(
-            classify_widget_list_click(cr, 600.0, (sw.top + sw.bottom) * 0.5, (sw.left + sw.right) * 0.5, 0, 0),
+            classify_widget_list_click(cx, cr, 600.0, (sw.top + sw.bottom) * 0.5, (sw.left + sw.right) * 0.5, 0, 0),
             WidgetListClick::ToggleGlobal
         );
     }
@@ -4763,5 +6416,68 @@ mod tests {
         assert!(widget_list_meta(&sticky).contains("待办"));
         let sys = DesktopWidgetConfig::for_kind(WidgetKind::SystemMonitor, 0);
         assert!(widget_list_meta(&sys).contains("CPU"));
+    }
+
+    #[test]
+    fn storage_clear_card_geometry_fits_default_window_without_overlap() {
+        let layout = compute_settings_layout(CLIENT_W_DIP as f32);
+        let cx = layout.cx;
+        let cr = layout.cr;
+        let win_h = CLIENT_H_DIP as f32;
+
+        // Top 4 compact storage rows end cleanly above CLEAR_CARD_TOP
+        assert!(STORAGE_ROW_TOP + STORAGE_ROW_H * 4.0 < CLEAR_CARD_TOP);
+        // Card bottom fits comfortably inside default client height without needing scroll
+        assert!(CLEAR_CARD_BOTTOM < win_h - 12.0);
+
+        // Time cells are strictly ordered and non-overlapping
+        let time_cells = clear_time_cell_rects(cx, cr);
+        for pair in time_cells.windows(2) {
+            assert!(pair[0].1.right <= pair[1].1.left + 0.01);
+        }
+        assert!(time_cells[5].1.right <= clear_ctrl_right(cr));
+
+        // Type cells are strictly ordered and non-overlapping
+        let type_cells = clear_type_cell_rects(cx, cr);
+        for pair in type_cells.windows(2) {
+            assert!(pair[0].1.right <= pair[1].1.left + 0.01);
+        }
+
+        // Source dropdown menu flips cleanly within window bounds
+        let mr = clear_source_menu_rect(cx, cr, win_h, 8);
+        assert!(mr.top >= 16.0);
+        assert!(mr.bottom <= win_h - 10.0);
+        assert_eq!(
+            clear_source_menu_row_at(cx, cr, win_h, 8, 2, (mr.left + mr.right) * 0.5, mr.top + 8.0),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn responsive_viewport_breakpoints_and_scroll_bounds() {
+        let wide = compute_settings_layout(760.0);
+        assert_eq!(wide.viewport, SettingsViewport::Wide);
+        assert_eq!(wide.nav_w, SIDEBAR_W);
+        assert_eq!(wide.top_bar_h, 0.0);
+        assert!(wide.cr > wide.cx + 400.0);
+
+        let compact = compute_settings_layout(560.0);
+        assert_eq!(compact.viewport, SettingsViewport::Compact);
+        assert_eq!(compact.nav_w, COMPACT_RAIL_W);
+        assert_eq!(compact.top_bar_h, 0.0);
+        assert!(compact.cr > compact.cx + 380.0);
+
+        let narrow = compute_settings_layout(380.0);
+        assert_eq!(narrow.viewport, SettingsViewport::Narrow);
+        assert_eq!(narrow.nav_w, 0.0);
+        assert_eq!(narrow.top_bar_h, NARROW_TOP_BAR_H);
+        assert!(narrow.cr > narrow.cx + 300.0);
+        let tabs = narrow_top_bar_items(380.0);
+        assert_eq!(tabs.len(), 10);
+        for pair in tabs.windows(2) {
+            assert!(pair[0].1.right <= pair[1].1.left + 0.01);
+        }
+        assert!(max_scroll_for_tab(SettingsTab::Storage, 420.0, narrow.top_bar_h) > 100.0);
+        assert_eq!(max_scroll_for_tab(SettingsTab::Privacy, 640.0, wide.top_bar_h), 0.0);
     }
 }

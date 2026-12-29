@@ -24,12 +24,12 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, PostMessageW, WM_APP,
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
 };
 
 static LAST_SELF_SEQ: AtomicU32 = AtomicU32::new(0);
 
-pub const WM_CAPTURE_READY: u32 = WM_APP + 21;
+pub use crate::platform_win::messages::WM_CAPTURE_READY;
 
 struct Request {
     sequence: u32,
@@ -215,6 +215,28 @@ pub fn write_plain_text(hwnd: HWND, fmts: &ClipboardFormats, text: &str) -> bool
                 let _ = CloseClipboard();
                 LAST_SELF_SEQ.store(GetClipboardSequenceNumber(), Ordering::Relaxed);
                 ok1
+            };
+            if ok {
+                return true;
+            }
+        }
+        if attempt == 0 {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    false
+}
+
+/// Clears the Windows system clipboard and updates `LAST_SELF_SEQ` so the listener
+/// does not treat the clear event as a new external capture.
+pub fn clear_system_clipboard(hwnd: HWND, _fmts: &ClipboardFormats) -> bool {
+    for attempt in 0..2 {
+        if open_clipboard_with_retry(hwnd) {
+            let ok = unsafe {
+                let emptied = EmptyClipboard().is_ok();
+                let _ = CloseClipboard();
+                LAST_SELF_SEQ.store(GetClipboardSequenceNumber(), Ordering::Relaxed);
+                emptied
             };
             if ok {
                 return true;

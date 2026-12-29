@@ -405,34 +405,6 @@ pub unsafe fn draw_trash(
     draw_kubai_icon(rt, KubaiIcon::Trash, x, y, 16.0, brush, stroke, false);
 }
 
-/// Draws a 16x16 Kubai `zoom-out` or `zoom-in` icon for the image preview toolbar.
-pub unsafe fn draw_zoom(
-    rt: &ID2D1RenderTarget,
-    x: f32,
-    y: f32,
-    zoom_in: bool,
-    brush: &ID2D1SolidColorBrush,
-    stroke: Option<&ID2D1StrokeStyle>,
-) {
-    let icon = if zoom_in {
-        KubaiIcon::ZoomIn
-    } else {
-        KubaiIcon::ZoomOut
-    };
-    draw_kubai_icon(rt, icon, x, y, 16.0, brush, stroke, false);
-}
-
-/// Draws a 16x16 Kubai `rotate-cw` icon for the image preview toolbar.
-pub unsafe fn draw_rotate(
-    rt: &ID2D1RenderTarget,
-    x: f32,
-    y: f32,
-    brush: &ID2D1SolidColorBrush,
-    stroke: Option<&ID2D1StrokeStyle>,
-) {
-    draw_kubai_icon(rt, KubaiIcon::RotateCw, x, y, 16.0, brush, stroke, false);
-}
-
 /// Draws a 16x16 Kubai `bell` notification icon (filled when active).
 pub unsafe fn draw_bell(
     rt: &ID2D1RenderTarget,

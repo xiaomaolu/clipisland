@@ -23,9 +23,9 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_UPDATE_EVENT: u32 = WM_APP + 24;
+pub use crate::platform_win::messages::WM_UPDATE_EVENT;
 
 pub enum UpdateEvent {
     CheckedUpToDate {

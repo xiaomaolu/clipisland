@@ -7,8 +7,10 @@
 //! Uses a clean two-tab progressive-disclosure layout (`内容` / `外观`) beside a full-height
 //! dot-grid live preview canvas.
 
+use crate::platform_win::d2d_kit;
 use crate::platform_win::element_art::draw_element_art;
 use crate::platform_win::island_window;
+pub use crate::platform_win::messages::WM_WIDGET_DETAIL_ACTION;
 use crate::platform_win::net_monitor::{self, AdapterInfo};
 use crate::platform_win::typography::TypographyContext;
 use crate::platform_win::widget_card_view::{
@@ -31,9 +33,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -55,14 +57,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
     SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
     GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_CAPTURECHANGED, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
     WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
 };
-
-/// WM_APP offset 52 (net sampler uses +50; settings actions use +30..=+37).
-pub const WM_WIDGET_DETAIL_ACTION: u32 = WM_APP + 52;
 
 const DETAIL_CLASS: PCWSTR = w!("ClipIslandWidgetDetailClass");
 const TIMER_PREVIEW_REFRESH: usize = 0x61;
@@ -990,7 +989,8 @@ fn theme_presets_for(kind: WidgetKind) -> &'static [(&'static str, &'static str,
 }
 
 unsafe fn mk_brush(rt: &ID2D1HwndRenderTarget, rgba: [f32; 4]) -> Option<ID2D1SolidColorBrush> {
-    rt.CreateSolidColorBrush(&solid(rgba), None).ok()
+    let target: ID2D1RenderTarget = rt.clone().into();
+    d2d_kit::cached_brush(&target, rgba)
 }
 
 unsafe fn draw_box_brush(
@@ -2798,6 +2798,10 @@ unsafe extern "system" fn detail_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if !ptr.is_null() {
                 let st = Box::from_raw(ptr);
+                if let Some(ref d2d) = st.d2d {
+                    let target: ID2D1RenderTarget = d2d.rt.clone().into();
+                    d2d_kit::release_render_target_brushes(&target);
+                }
                 let _ = DeleteObject(st.font);
                 let _ = DeleteObject(st.field_brush);
                 drop(st);

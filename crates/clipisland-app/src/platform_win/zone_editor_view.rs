@@ -6,6 +6,7 @@
 //! and clipboard work naturally. Saving posts the edited `DesktopZonesConfig` to the parent
 //! settings window, which pushes it through the normal config-sync pipeline.
 
+use crate::platform_win::d2d_kit;
 use crate::platform_win::typography::TypographyContext;
 use crate::ui_model::{ThemePalette, UiRadius};
 use clipisland_core::desktop_zones::{
@@ -20,8 +21,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -42,14 +43,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PostMessageW, RegisterClassW,
     SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, GWLP_USERDATA,
-    HMENU, IDC_ARROW, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND,
+    HMENU, IDC_ARROW, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT,
     WM_SETFONT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP,
     WS_VISIBLE,
 };
 
-/// WM_APP offset 53 (net sampler +50, widget detail +52; settings actions use +30..=+42).
-pub const WM_ZONE_EDITOR_ACTION: u32 = WM_APP + 53;
+pub use crate::platform_win::messages::WM_ZONE_EDITOR_ACTION;
 
 const ZONE_EDITOR_CLASS: PCWSTR = w!("ClipIslandZoneEditorClass");
 const ID_TITLE: i32 = 401;
@@ -531,7 +531,8 @@ fn pt(x: f32, y: f32) -> D2D_POINT_2F {
 }
 
 unsafe fn mk_brush(rt: &ID2D1HwndRenderTarget, rgba: [f32; 4]) -> Option<ID2D1SolidColorBrush> {
-    rt.CreateSolidColorBrush(&solid(rgba), None).ok()
+    let target: ID2D1RenderTarget = rt.clone().into();
+    d2d_kit::cached_brush(&target, rgba)
 }
 
 unsafe fn fill_box(rt: &ID2D1HwndRenderTarget, r: BoxD, radius: f32, brush: &ID2D1SolidColorBrush) {
@@ -1211,6 +1212,10 @@ unsafe extern "system" fn zone_editor_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if !ptr.is_null() {
                 let st = Box::from_raw(ptr);
+                if let Some(ref d2d) = st.d2d {
+                    let target: ID2D1RenderTarget = d2d.rt.clone().into();
+                    d2d_kit::release_render_target_brushes(&target);
+                }
                 let _ = DeleteObject(st.font);
                 let _ = DeleteObject(st.field_brush);
                 drop(st);

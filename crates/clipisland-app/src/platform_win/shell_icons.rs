@@ -27,11 +27,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, PostMessageW, ICONINFO, WM_APP,
-};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, PostMessageW, ICONINFO};
 
-pub const WM_SHELL_ICON_READY: u32 = WM_APP + 47;
+pub use crate::platform_win::messages::WM_SHELL_ICON_READY;
 
 const MAX_CACHED_ICONS: usize = 512;
 const MAX_THUMB_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -295,4 +293,103 @@ pub fn extract_shell_icon_bgra(path: &Path) -> Option<IconRgba> {
         let _ = DestroyIcon(sfi.hIcon);
         result
     }
+}
+
+static APP_PATH_CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+
+/// Resolves a real `.exe` path for a clipboard source application so `get_or_request`
+/// can load its native Windows icon asynchronously.
+///
+/// Priority:
+/// 1. Stored `process_path` recorded at capture time (if it exists on disk)
+/// 2. Cached lookup in Windows `App Paths` registry (`HKCU` then `HKLM`)
+/// 3. `%SystemRoot%\<exe>` and `%SystemRoot%\System32\<exe>`
+pub fn resolve_app_exe_path(
+    source_app: Option<&str>,
+    stored_process_path: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = stored_process_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let exe = source_app.map(str::trim).filter(|s| !s.is_empty())?;
+    let key = exe.to_ascii_lowercase();
+    let cache = APP_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(found) = map.get(&key) {
+            return found.clone();
+        }
+    }
+
+    let resolved = lookup_app_paths_registry(exe).or_else(|| lookup_system_root_exe(exe));
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(key, resolved.clone());
+    }
+    resolved
+}
+
+fn lookup_app_paths_registry(exe: &str) -> Option<PathBuf> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    let subkey = format!(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{}",
+        exe
+    );
+    let wide_subkey: Vec<u16> = OsStr::new(&subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(root, PCWSTR(wide_subkey.as_ptr()), 0, KEY_READ, &mut hkey).is_ok() {
+                let mut val_type = REG_VALUE_TYPE(0);
+                let mut buf = [0u16; 520];
+                let mut byte_len = (buf.len() * 2) as u32;
+                let ok = RegQueryValueExW(
+                    hkey,
+                    PCWSTR::null(),
+                    None,
+                    Some(&mut val_type),
+                    Some(buf.as_mut_ptr() as *mut u8),
+                    Some(&mut byte_len),
+                )
+                .is_ok();
+                let _ = RegCloseKey(hkey);
+                if ok && (val_type == REG_SZ || val_type == REG_EXPAND_SZ) {
+                    let u16_len = (byte_len as usize / 2).min(buf.len());
+                    let s = String::from_utf16_lossy(&buf[..u16_len]);
+                    let cleaned = s.trim_end_matches('\0').trim().trim_matches('"');
+                    if !cleaned.is_empty() {
+                        let p = PathBuf::from(cleaned);
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn lookup_system_root_exe(exe: &str) -> Option<PathBuf> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)?;
+    for candidate in [sys_root.join(exe), sys_root.join("System32").join(exe)] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }

@@ -17,9 +17,9 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME,
     WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_WEATHER_UPDATED: u32 = WM_APP + 54;
+pub use crate::platform_win::messages::WM_WEATHER_UPDATED;
 
 const REFRESH_TTL_MS: i64 = 20 * 60 * 1000;
 const ERROR_RETRY_MS: i64 = 90 * 1000;

@@ -4,9 +4,10 @@
 //! `cfg.height`. Desktop cards and the settings detail preview call the exact same function,
 //! guaranteeing pixel-consistent WYSIWYG. Typography uses `ThemePalette` / `TypographyContext`.
 
+use crate::platform_win::d2d_kit;
 use crate::platform_win::element_art::draw_element_art;
-use crate::platform_win::{net_monitor, sys_monitor, weather_monitor};
 use crate::platform_win::typography::TypographyContext;
+use crate::platform_win::{net_monitor, sys_monitor, weather_monitor};
 use clipisland_core::widgets::{
     format_data_size, format_speed_rate, hex_to_rgba, network_content_top, network_section_weights,
     DesktopWidgetConfig, LatencyDisplay, LossDisplay, TrafficMode, WidgetKind, NET_SECTION_CHART,
@@ -15,7 +16,7 @@ use clipisland_core::widgets::{
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_CAP_STYLE_ROUND,
@@ -23,10 +24,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL,
+    IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -267,10 +267,6 @@ pub fn catmull_rom_smooth(points: &[(f32, f32)], subdivisions: usize) -> Vec<(f3
     out
 }
 
-fn solid(c: [f32; 4]) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: c[3] }
-}
-
 fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: l, top: t, right: r, bottom: b }
 }
@@ -308,7 +304,48 @@ fn card_track_col(bg: [f32; 4], opacity: f32) -> [f32; 4] {
 }
 
 unsafe fn mk_brush(rt: &ID2D1RenderTarget, rgba: [f32; 4]) -> Option<ID2D1SolidColorBrush> {
-    rt.CreateSolidColorBrush(&solid(rgba), None).ok()
+    d2d_kit::cached_brush(rt, rgba)
+}
+
+fn ui_fmt(
+    typo: &TypographyContext,
+    weight: DWRITE_FONT_WEIGHT,
+    size: f32,
+) -> Result<IDWriteTextFormat, ()> {
+    d2d_kit::cached_text_format(
+        typo,
+        d2d_kit::ui_font_kind(weight),
+        size,
+        d2d_kit::CachedAlign::Leading,
+        false,
+    )
+    .ok_or(())
+}
+
+fn ui_fmt_wrap(
+    typo: &TypographyContext,
+    weight: DWRITE_FONT_WEIGHT,
+    size: f32,
+) -> Result<IDWriteTextFormat, ()> {
+    d2d_kit::cached_text_format(
+        typo,
+        d2d_kit::ui_font_kind(weight),
+        size,
+        d2d_kit::CachedAlign::Leading,
+        true,
+    )
+    .ok_or(())
+}
+
+fn mono_fmt(typo: &TypographyContext, size: f32) -> Result<IDWriteTextFormat, ()> {
+    d2d_kit::cached_text_format(
+        typo,
+        d2d_kit::CachedFontKind::Mono,
+        size,
+        d2d_kit::CachedAlign::Leading,
+        false,
+    )
+    .ok_or(())
 }
 
 unsafe fn fill_rr(rt: &ID2D1RenderTarget, r: D2D_RECT_F, rad: f32, brush: &ID2D1SolidColorBrush) {
@@ -359,8 +396,7 @@ unsafe fn draw_text(
             let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
     }
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    rt.DrawText(&wide, fmt, &rect, brush, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    d2d_kit::draw_text_clipped(rt, fmt, text, rect, brush);
 }
 
 unsafe fn draw_value_unit(
@@ -376,13 +412,13 @@ unsafe fn draw_value_unit(
     num_brush: &ID2D1SolidColorBrush,
     unit_brush: &ID2D1SolidColorBrush,
 ) {
-    if let Ok(nf) = typo.create_mono_format(num_size) {
+    if let Ok(nf) = mono_fmt(typo, num_size) {
         let _ = nf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = nf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         draw_text(rt, &nf, num_text, rect(x, y, x + 200.0, bottom), num_brush, 0);
     }
     let unit_x = x + num_text.chars().count() as f32 * num_size * 0.62 + 6.0;
-    if let Ok(uf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, unit_size) {
+    if let Ok(uf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, unit_size) {
         let _ = uf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = uf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         draw_text(rt, &uf, unit_text, rect(unit_x, y + (num_size - unit_size) * 0.85, unit_x + 100.0, bottom), unit_brush, 0);
@@ -499,7 +535,7 @@ unsafe fn draw_curve_panel(
 
     // Clean peak header row (no decorative dots)
     let header_fs = 10.0f32;
-    if let Ok(hf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, header_fs) {
+    if let Ok(hf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, header_fs) {
         let _ = hf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = hf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         let mid = l + w * 0.5;
@@ -582,7 +618,7 @@ unsafe fn draw_curve_panel(
     // Time axis labels at the bottom of the panel
     let font_size = 9.5f32;
     if let (Ok(tf), Some(b_tc)) = (
-        typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, font_size),
+        ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, font_size),
         mk_brush(rt, [title_col[0], title_col[1], title_col[2], title_col[3] * 0.80]),
     ) {
         let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -649,7 +685,7 @@ unsafe fn draw_info_panel(
     let row_h = ((b - t) / rows.len() as f32).max(10.0);
     let fs = (row_h * 0.52).clamp(9.5, 12.5);
     let label_w = 64.0f32.min((r - l) * 0.30);
-    let Ok(f) = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, fs) else { return };
+    let Ok(f) = ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, fs) else { return };
     let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     let muted = [title_col[0], title_col[1], title_col[2], title_col[3] * 0.85];
@@ -715,7 +751,7 @@ unsafe fn draw_latency_panel(
             .clamp(12.0, 24.0);
         let unit_size = (num_size * 0.5).clamp(9.0, 13.0);
         if let (Ok(lf), Some(b_lbl)) = (
-            typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, label_fs),
+            ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, label_fs),
             mk_brush(rt, muted),
         ) {
             let _ = lf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -752,7 +788,7 @@ unsafe fn draw_latency_panel(
         .max()
         .map(|ms| format!("峰值 {ms} ms"))
         .unwrap_or_default();
-    if let Ok(hf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, header_fs) {
+    if let Ok(hf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, header_fs) {
         let _ = hf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = hf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         let mid = l + (r - l) * 0.5;
@@ -790,7 +826,7 @@ unsafe fn draw_latency_curve(
     }
     if pl.history.is_empty() {
         if let (Ok(nf), Some(nb)) = (
-            typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 10.0),
+            ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 10.0),
             mk_brush(rt, [title_col[0], title_col[1], title_col[2], title_col[3] * 0.65]),
         ) {
             let _ = nf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -885,7 +921,7 @@ unsafe fn draw_loss_panel(
             .clamp(12.0, 24.0);
         let unit_size = (num_size * 0.5).clamp(9.0, 13.0);
         if let (Ok(lf), Some(b_lbl)) = (
-            typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, label_fs),
+            ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, label_fs),
             mk_brush(rt, muted),
         ) {
             let _ = lf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -915,7 +951,7 @@ unsafe fn draw_loss_panel(
     let header_fs = 10.0f32;
     let header_h = (header_fs * 1.5).min(h * 0.24).max(12.0);
     let body_t = t + header_h;
-    if let Ok(hf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, header_fs) {
+    if let Ok(hf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, header_fs) {
         let _ = hf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = hf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         let mid = l + (r - l) * 0.5;
@@ -1017,7 +1053,7 @@ pub unsafe fn draw_card_ex(
     if has_header {
         let title_top = oy + 19.0;
         let title_line_h = cfg.title_size * 1.8;
-        if let Ok(tf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, cfg.title_size) {
+        if let Ok(tf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, cfg.title_size) {
             let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             if let Some(b_t) = mk_brush(rt, title_col) {
@@ -1061,7 +1097,7 @@ pub unsafe fn draw_card_ex(
         };
         if let Some(badge) = header_right {
             if let (Ok(bf), Some(b_btxt)) = (
-                typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 11.0),
+                ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 11.0),
                 mk_brush(rt, [title_col[0], title_col[1], title_col[2], title_col[3] * 0.90]),
             ) {
                 let _ = bf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -1082,10 +1118,9 @@ pub unsafe fn draw_card_ex(
             let bottom = oy + card_h - 18.0;
             if bottom > body_top + 6.0 && !cfg.body.is_empty() {
                 if let (Ok(bf), Some(b_txt)) = (
-                    typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, cfg.body_size),
+                    ui_fmt_wrap(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, cfg.body_size),
                     mk_brush(rt, text_col),
                 ) {
-                    let _ = bf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
                     let _ = bf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                     draw_text(rt, &bf, &cfg.body, rect(cl, body_top, cr, bottom), &b_txt, 0);
                 }
@@ -1130,7 +1165,7 @@ pub unsafe fn draw_card_ex(
                         rt.DrawLine(pt(mid_x, st + 2.0), pt(mid_x, sb - 2.0), &b_div, 1.0, None);
                     }
                 }
-                if let Ok(lf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, label_size) {
+                if let Ok(lf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, label_size) {
                     let _ = lf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     let _ = lf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                     if cfg.show_down_speed {
@@ -1180,7 +1215,7 @@ pub unsafe fn draw_card_ex(
                 let num_size = (cfg.body_size * 0.64 * (sec_h / 68.0).clamp(0.6, 1.05)).clamp(13.0, 22.0);
                 let unit_size = (num_size * 0.5).clamp(9.5, 13.0);
                 let lbl_size = 10.5f32;
-                if let Ok(lf) = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, lbl_size) {
+                if let Ok(lf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, lbl_size) {
                     let _ = lf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     let _ = lf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                     if let Some(b_d) = mk_brush(rt, accent) {
@@ -1204,7 +1239,7 @@ pub unsafe fn draw_card_ex(
                 let total_fs = 10.5f32;
                 let total_top = (fb - total_fs * 1.55).max(val_bottom + 1.0);
                 if let (Ok(pf), Some(b_tot)) = (
-                    typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, total_fs),
+                    ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, total_fs),
                     mk_brush(rt, accent),
                 ) {
                     let _ = pf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -1273,7 +1308,7 @@ unsafe fn draw_sticky_note_card(
 ) {
     let line_h = (cfg.body_size * 1.55).clamp(18.0, 32.0);
     let fs = cfg.body_size.clamp(12.0, 22.0);
-    let Ok(font) = typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, fs) else {
+    let Ok(font) = ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, fs) else {
         return;
     };
     let _ = font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -1452,8 +1487,7 @@ unsafe fn draw_weather_card(
         } else {
             "正在获取实时天气…"
         };
-        if let (Ok(f), Some(br)) = (typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 12.0), mk_brush(rt, muted)) {
-            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        if let (Ok(f), Some(br)) = (ui_fmt_wrap(typo, DWRITE_FONT_WEIGHT_NORMAL, 12.0), mk_brush(rt, muted)) {
             let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             draw_text(rt, &f, msg, rect(l, t, r, b), &br, 2);
         }
@@ -1464,7 +1498,7 @@ unsafe fn draw_weather_card(
     let hero_h = (h * 0.42).clamp(48.0, 68.0);
     let temp_str = snap.format_temp(cfg.weather_fahrenheit);
     let temp_fs = (cfg.body_size * 0.98).clamp(30.0, 44.0);
-    if let (Ok(tf), Some(bt)) = (typo.create_mono_format(temp_fs), mk_brush(rt, text_col)) {
+    if let (Ok(tf), Some(bt)) = (mono_fmt(typo, temp_fs), mk_brush(rt, text_col)) {
         let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         draw_text(rt, &tf, &temp_str, rect(l, t, l + 102.0, t + hero_h), &bt, 0);
@@ -1479,8 +1513,8 @@ unsafe fn draw_weather_card(
     let art_cx = r - 24.0;
     if mid_l + 44.0 < art_cx - 22.0 {
         if let (Ok(sf_b), Ok(sf), Some(bt), Some(bm)) = (
-            typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0),
-            typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 10.5),
+            ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0),
+            ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 10.5),
             mk_brush(rt, text_col),
             mk_brush(rt, muted),
         ) {
@@ -1501,7 +1535,7 @@ unsafe fn draw_weather_card(
         let wind = format!("风速 {:.0} km/h", snap.wind_kmh.round());
         let cond = snap.condition_label.clone();
         if let (Ok(pf), Some(bm)) = (
-            typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 10.5),
+            ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 10.5),
             mk_brush(rt, muted),
         ) {
             let _ = pf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -1534,8 +1568,8 @@ unsafe fn draw_weather_card(
             }
         };
         if let (Ok(df), Ok(df_b), Some(bm), Some(bt), Some(b_tr), Some(b_ac), Some(b_wm)) = (
-            typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 10.5),
-            typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5),
+            ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 10.5),
+            ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5),
             mk_brush(rt, muted),
             mk_brush(rt, text_col),
             mk_brush(rt, track),
@@ -1621,9 +1655,9 @@ unsafe fn draw_system_monitor_card(
         let draw_metric_col = |cl_x: f32, cr_x: f32, label: &str, pct: f32, sub: &str, base_col: [f32; 4]| {
             let col = load_tier_color(pct, base_col, opacity);
             if let (Ok(lf), Ok(vf), Ok(sf), Some(bl), Some(bv), Some(bm)) = (
-                typo.create_ui_format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5),
-                typo.create_mono_format(22.0),
-                typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 9.5),
+                ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5),
+                mono_fmt(typo, 22.0),
+                ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 9.5),
                 mk_brush(rt, col),
                 mk_brush(rt, text_col),
                 mk_brush(rt, muted),
@@ -1687,7 +1721,7 @@ unsafe fn draw_system_monitor_card(
                 rt.DrawLine(pt(l, pt_y + ph * 0.5), pt(r, pt_y + ph * 0.5), &bg, 1.0, dash.as_ref());
             }
         }
-        if let (Ok(mf), Some(bm)) = (typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 9.0), mk_brush(rt, muted)) {
+        if let (Ok(mf), Some(bm)) = (ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 9.0), mk_brush(rt, muted)) {
             let _ = mf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             draw_text(rt, &mf, "50%", rect(r - 36.0, pt_y, r, pt_y + 12.0), &bm, 1);
         }
@@ -1730,7 +1764,7 @@ unsafe fn draw_system_monitor_card(
         let fy = y + 4.0;
         let fh = (b - fy).clamp(16.0, 24.0);
         if let (Ok(sf), Some(bt), Some(bm)) = (
-            typo.create_ui_format(DWRITE_FONT_WEIGHT_NORMAL, 10.5),
+            ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 10.5),
             mk_brush(rt, text_col),
             mk_brush(rt, muted),
         ) {

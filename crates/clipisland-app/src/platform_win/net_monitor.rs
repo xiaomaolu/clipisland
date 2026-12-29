@@ -27,7 +27,7 @@ use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_WIDGET_NET_SAMPLE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 50;
+pub use crate::platform_win::messages::WM_WIDGET_NET_SAMPLE;
 
 /// Maximum timestamped points kept (covers up to 2 hours at 1s sampling).
 const MAX_HISTORY_POINTS: usize = 7_200;

@@ -15,12 +15,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetSystemMetrics, GetWindowRect, PostMessageW,
     SetWindowsHookExW, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
     HHOOK, MSLLHOOKSTRUCT, SM_REMOTESESSION, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_MOUSEMOVE,
+    WINEVENT_SKIPOWNPROCESS, WM_MOUSEMOVE,
 };
 
-pub const WM_EDGE_CURSOR: u32 = WM_APP + 20;
-pub const WM_FS_STATE_CHANGED: u32 = WM_APP + 28;
-pub const WM_ANIM_VSYNC: u32 = WM_APP + 29;
+pub use crate::platform_win::messages::{WM_ANIM_VSYNC, WM_EDGE_CURSOR, WM_FS_STATE_CHANGED};
 
 static TARGET_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static LATEST_CURSOR_XY: AtomicU32 = AtomicU32::new(0);
