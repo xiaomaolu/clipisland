@@ -13,9 +13,9 @@ use windows::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::GetSystemTimes;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_SYS_SAMPLE: u32 = WM_APP + 53;
+pub use crate::platform_win::messages::WM_SYS_SAMPLE;
 
 const MAX_HISTORY_SAMPLES: usize = 300;
 

@@ -106,6 +106,7 @@ pub struct NormalizedItem {
     pub link_title: Option<String>,
     pub files: Vec<FileEntry>,
     pub source_app: Option<String>,
+    pub source_process_path: Option<String>,
     pub window_title: Option<String>,
     pub created_at: i64,
     pub sensitive: bool,
@@ -128,6 +129,8 @@ pub struct ClipboardItem {
     pub link_url: Option<String>,
     pub link_title: Option<String>,
     pub source_app: Option<String>,
+    #[serde(default)]
+    pub source_process_path: Option<String>,
     pub window_title: Option<String>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
@@ -183,6 +186,183 @@ pub struct PruneReport {
     pub deleted_ids: Vec<String>,
     pub removed_blobs: usize,
     pub removed_thumbs: usize,
+}
+
+/// Unambiguous time-range presets for clipboard clearing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearTimePreset {
+    All,
+    LastHour,
+    Today,
+    OlderThan7Days,
+    OlderThan30Days,
+    OlderThan90Days,
+}
+
+impl Default for ClearTimePreset {
+    fn default() -> Self {
+        Self::OlderThan30Days
+    }
+}
+
+impl ClearTimePreset {
+    pub const ALL: [ClearTimePreset; 6] = [
+        ClearTimePreset::All,
+        ClearTimePreset::LastHour,
+        ClearTimePreset::Today,
+        ClearTimePreset::OlderThan7Days,
+        ClearTimePreset::OlderThan30Days,
+        ClearTimePreset::OlderThan90Days,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::LastHour => "1 小时内",
+            Self::Today => "今天",
+            Self::OlderThan7Days => "超过 7 天",
+            Self::OlderThan30Days => "超过 30 天",
+            Self::OlderThan90Days => "超过 90 天",
+        }
+    }
+
+    /// Converts the preset into `(from_ts_ms, to_ts_ms)` bounds (inclusive on `from`, exclusive on `to` when older).
+    pub fn to_bounds(&self, now_ms: i64, local_midnight_ms: i64) -> (Option<i64>, Option<i64>) {
+        const HOUR_MS: i64 = 3_600_000;
+        const DAY_MS: i64 = 86_400_000;
+        match self {
+            Self::All => (None, None),
+            Self::LastHour => (Some(now_ms.saturating_sub(HOUR_MS)), None),
+            Self::Today => (Some(local_midnight_ms), None),
+            Self::OlderThan7Days => (None, Some(now_ms.saturating_sub(7 * DAY_MS))),
+            Self::OlderThan30Days => (None, Some(now_ms.saturating_sub(30 * DAY_MS))),
+            Self::OlderThan90Days => (None, Some(now_ms.saturating_sub(90 * DAY_MS))),
+        }
+    }
+}
+
+/// Content-category filter for clipboard clearing (`Text` unifies plain text & rich text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearTypeFilter {
+    All,
+    Text,
+    Image,
+    Link,
+    File,
+    Sensitive,
+}
+
+impl Default for ClearTypeFilter {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+impl ClearTypeFilter {
+    pub const ALL: [ClearTypeFilter; 6] = [
+        ClearTypeFilter::All,
+        ClearTypeFilter::Text,
+        ClearTypeFilter::Image,
+        ClearTypeFilter::Link,
+        ClearTypeFilter::File,
+        ClearTypeFilter::Sensitive,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Text => "文本",
+            Self::Image => "图片",
+            Self::Link => "链接",
+            Self::File => "文件",
+            Self::Sensitive => "敏感",
+        }
+    }
+}
+
+/// Source-application filter for clipboard clearing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearSourceFilter {
+    All,
+    /// Case-insensitive match against `source_app` (stored lowercase key).
+    App(String),
+    /// Items without a recorded source application.
+    Unknown,
+}
+
+impl Default for ClearSourceFilter {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+/// Composable multi-dimensional filter for previewing and executing clipboard history clearing.
+#[derive(Debug, Clone, Default)]
+pub struct ClearFilter {
+    /// Inclusive lower timestamp bound (`created_at >= from_ts_ms`).
+    pub from_ts_ms: Option<i64>,
+    /// Exclusive upper timestamp bound (`created_at < to_ts_ms`).
+    pub to_ts_ms: Option<i64>,
+    pub type_filter: ClearTypeFilter,
+    pub source_filter: ClearSourceFilter,
+    pub keyword: Option<String>,
+    /// When false (default), pinned and favorite items are strictly preserved.
+    pub include_protected: bool,
+}
+
+impl ClearFilter {
+    /// Returns true if no time/type/source/keyword constraints are active (full history wipe).
+    pub fn is_unscoped_all(&self) -> bool {
+        self.from_ts_ms.is_none()
+            && self.to_ts_ms.is_none()
+            && self.type_filter == ClearTypeFilter::All
+            && self.source_filter == ClearSourceFilter::All
+            && self
+                .keyword
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+    }
+}
+
+/// Dry-run preview summary returned before executing a clear operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearPreview {
+    pub match_count: usize,
+    pub estimated_bytes: u64,
+    pub protected_skipped: usize,
+    /// True when the single most-recent clipboard record will be removed.
+    pub includes_latest: bool,
+}
+
+/// Result returned after executing `clear_by_filter`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClearResult {
+    pub report: PruneReport,
+    pub estimated_bytes: u64,
+    pub protected_skipped: usize,
+    pub cleared_latest: bool,
+    pub backup_created: bool,
+}
+
+/// Aggregated per-source-app statistics for the source selector dropdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceAppStat {
+    /// Canonical lowercase key (`""` represents Unknown source).
+    pub key: String,
+    /// Raw process name from DB (e.g. `"chrome.exe"`), `None` for Unknown source.
+    pub source_app: Option<String>,
+    /// Most recent full `.exe` path recorded for native OS icon extraction.
+    pub process_path: Option<String>,
+    /// Number of items matching the current `(time × type × protection)` filter.
+    pub matched_count: usize,
+    /// Estimated bytes of items matching the current filter.
+    pub matched_bytes: u64,
+    /// Total items recorded for this source across all history.
+    pub total_count: usize,
 }
 
 /// Required runtime status fields from PRD Appendix B.

@@ -395,6 +395,28 @@ impl ClipIslandEngine {
         Ok(report)
     }
 
+    pub fn preview_clear(&self, filter: &crate::model::ClearFilter) -> Result<crate::model::ClearPreview> {
+        self.storage.preview_clear(filter)
+    }
+
+    pub fn list_source_app_stats(
+        &self,
+        filter: &crate::model::ClearFilter,
+    ) -> Result<Vec<crate::model::SourceAppStat>> {
+        self.storage.list_source_app_stats(filter)
+    }
+
+    pub fn clear_by_filter(
+        &mut self,
+        filter: &crate::model::ClearFilter,
+    ) -> Result<crate::model::ClearResult> {
+        let result = self
+            .storage
+            .clear_by_filter(filter, self.config.privacy.secure_delete_temp)?;
+        self.refresh_counts();
+        Ok(result)
+    }
+
     pub fn clear_thumb_cache(&self) -> Result<usize> {
         self.storage.clear_thumb_cache()
     }
@@ -514,6 +536,31 @@ impl ClipIslandEngine {
             last_search_ms: self.last_search_ms,
             last_trigger_ms: self.last_trigger_ms,
         }
+    }
+
+    /// O(1) non-blocking performance snapshot for UI thread (skips recursive directory walks).
+    pub fn perf_snapshot_fast(
+        &self,
+        working_set_bytes: u64,
+        handle_count: u32,
+        cached_blob_bytes: u64,
+        cached_thumb_bytes: u64,
+    ) -> PerfSnapshot {
+        let (item_count, db_size_bytes) = self.storage.database_stats().unwrap_or((0, 0));
+        PerfSnapshot {
+            working_set_bytes,
+            handle_count,
+            db_size_bytes,
+            blob_size_bytes: cached_blob_bytes,
+            thumb_cache_bytes: cached_thumb_bytes,
+            item_count,
+            last_search_ms: self.last_search_ms,
+            last_trigger_ms: self.last_trigger_ms,
+        }
+    }
+
+    pub fn storage_dirs(&self) -> (PathBuf, PathBuf) {
+        self.storage.storage_dirs()
     }
 
     pub fn log_path(&self) -> &std::path::Path {
@@ -935,5 +982,158 @@ mod tests {
             })
             .unwrap();
         assert_eq!(found_after_rebuild.total, 1);
+    }
+
+    #[test]
+    fn clear_by_filter_combines_time_type_source_and_preserves_protected() {
+        use crate::model::{
+            CaptureContext, ClearFilter, ClearSourceFilter, ClearTimePreset, ClearTypeFilter,
+        };
+
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+        const DAY_MS: i64 = 86_400_000;
+        let now = 1_760_000_000_000i64;
+        let midnight = now - 4 * 3_600_000;
+
+        // 1. Plain text from Chrome (10 days ago, unprotected)
+        let old_chrome_text = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("old chrome plain text".into()),
+                captured_at_ms: now - 10 * DAY_MS,
+                context: CaptureContext {
+                    source_app: Some("chrome.exe".into()),
+                    process_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            old_chrome_text.source_process_path.as_deref(),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        );
+
+        // 2. Rich text from CHROME.EXE (uppercase, 12 days ago -> grouped with chrome.exe & matched by ClearTypeFilter::Text)
+        let old_chrome_rich = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("old chrome rich text".into()),
+                html: Some("<b>old chrome rich text</b>".into()),
+                captured_at_ms: now - 12 * DAY_MS,
+                context: CaptureContext {
+                    source_app: Some("CHROME.EXE".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_chrome_rich.item_type, ItemType::Rich);
+
+        // 3. Link from Chrome (15 days ago, pinned -> must be skipped by default)
+        let pinned_link = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("https://icons.kubai.design/".into()),
+                captured_at_ms: now - 15 * DAY_MS,
+                context: CaptureContext {
+                    source_app: Some("chrome.exe".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        engine.set_pinned(&pinned_link.id, true).unwrap();
+
+        // 4. Recent item from WeChat (10 min ago, latest item)
+        let recent_wechat = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("recent wechat message".into()),
+                captured_at_ms: now - 600_000,
+                context: CaptureContext {
+                    source_app: Some("WeChat.exe".into()),
+                    process_path: Some(r"C:\Program Files\Tencent\WeChat\WeChat.exe".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+
+        // 5. Unknown source item (2 days ago)
+        let _unknown_item = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("unknown source snippet".into()),
+                captured_at_ms: now - 2 * DAY_MS,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+
+        // Check source stats under `OlderThan7Days + Text`:
+        // Chrome has 2 matched (plain + rich) and inherits stored process_path; WeChat & Unknown have 0 matched.
+        let (from_7d, to_7d) = ClearTimePreset::OlderThan7Days.to_bounds(now, midnight);
+        let text_7d_filter = ClearFilter {
+            from_ts_ms: from_7d,
+            to_ts_ms: to_7d,
+            type_filter: ClearTypeFilter::Text,
+            source_filter: ClearSourceFilter::All,
+            keyword: None,
+            include_protected: false,
+        };
+        let stats = engine.list_source_app_stats(&text_7d_filter).unwrap();
+        assert_eq!(stats.len(), 3); // chrome.exe (merged case-insensitively), wechat.exe, ""
+        assert_eq!(stats[0].key, "chrome.exe");
+        assert_eq!(stats[0].matched_count, 2);
+        assert_eq!(stats[0].total_count, 3);
+        assert_eq!(
+            stats[0].process_path.as_deref(),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        );
+
+        // Preview OlderThan7Days + All + Chrome: 2 unprotected matched, 1 pinned skipped, latest NOT included
+        let chrome_7d_all = ClearFilter {
+            from_ts_ms: from_7d,
+            to_ts_ms: to_7d,
+            type_filter: ClearTypeFilter::All,
+            source_filter: ClearSourceFilter::App("chrome.exe".into()),
+            keyword: None,
+            include_protected: false,
+        };
+        let preview = engine.preview_clear(&chrome_7d_all).unwrap();
+        assert_eq!(preview.match_count, 2);
+        assert_eq!(preview.protected_skipped, 1);
+        assert!(!preview.includes_latest);
+
+        // Execute and verify pinned_link + recent_wechat + unknown_item remain
+        let res = engine.clear_by_filter(&chrome_7d_all).unwrap();
+        assert_eq!(res.report.deleted_ids.len(), 2);
+        assert_eq!(res.protected_skipped, 1);
+        assert!(!res.cleared_latest);
+        assert!(engine.get_raw_item(&pinned_link.id).is_ok());
+        assert!(engine.get_raw_item(&recent_wechat.id).is_ok());
+
+        // LastHour targets recent_wechat and sets includes_latest = true
+        let (from_1h, to_1h) = ClearTimePreset::LastHour.to_bounds(now, midnight);
+        let last_hour_filter = ClearFilter {
+            from_ts_ms: from_1h,
+            to_ts_ms: to_1h,
+            ..Default::default()
+        };
+        let p_latest = engine.preview_clear(&last_hour_filter).unwrap();
+        assert_eq!(p_latest.match_count, 1);
+        assert!(p_latest.includes_latest);
+        let r_latest = engine.clear_by_filter(&last_hour_filter).unwrap();
+        assert!(r_latest.cleared_latest);
+
+        // Unknown source filter clears only the unknown item
+        let unknown_filter = ClearFilter {
+            source_filter: ClearSourceFilter::Unknown,
+            ..Default::default()
+        };
+        let r_unknown = engine.clear_by_filter(&unknown_filter).unwrap();
+        assert_eq!(r_unknown.report.deleted_ids.len(), 1);
+        assert_eq!(engine.list(&ListQuery::default()).unwrap().total, 1); // only pinned_link left
     }
 }

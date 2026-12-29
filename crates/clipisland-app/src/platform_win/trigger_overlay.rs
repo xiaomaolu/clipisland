@@ -1,14 +1,14 @@
+use crate::platform_win::d2d_kit;
 use crate::platform_win::icons::{self, create_round_stroke_style};
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
+pub use crate::platform_win::messages::{WM_TRIGGER_OVERLAY_CHANGED, WM_TRIGGER_OVERLAY_CLOSED};
 use crate::platform_win::typography::TypographyContext;
 use crate::ui_model::{ThemePalette, UiRadius};
 use clipisland_core::config::TriggerConfig;
 use std::cell::RefCell;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
@@ -26,13 +26,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, PostMessageW, RegisterClassW,
     SetCursor, SetForegroundWindow, ShowWindow, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_HAND,
-    IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-
-pub const WM_TRIGGER_OVERLAY_CHANGED: u32 = WM_APP + 45;
-pub const WM_TRIGGER_OVERLAY_CLOSED: u32 = WM_APP + 46;
 
 const OVERLAY_H_DIP: f32 = 176.0;
 const HUD_H: f32 = 86.0;
@@ -551,6 +548,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if let Some(st) = slot.borrow_mut().take() {
                     owner = st.owner_hwnd;
                     if let Some(ref d2d) = st.d2d {
+                        let target: ID2D1RenderTarget = d2d.surface.rt.clone().into();
+                        d2d_kit::release_render_target_brushes(&target);
                         icons::release_factory_cache(&d2d.d2d_factory);
                     }
                 }
@@ -564,17 +563,8 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 }
 
-fn c(rgba: [f32; 4]) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: rgba[0],
-        g: rgba[1],
-        b: rgba[2],
-        a: rgba[3],
-    }
-}
-
 unsafe fn mk_brush(rt: &ID2D1RenderTarget, rgba: [f32; 4]) -> Option<ID2D1SolidColorBrush> {
-    rt.CreateSolidColorBrush(&c(rgba), None).ok()
+    d2d_kit::cached_brush(rt, rgba)
 }
 
 unsafe fn draw_str(
@@ -584,15 +574,7 @@ unsafe fn draw_str(
     rect: D2D_RECT_F,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let w: Vec<u16> = OsStr::new(text).encode_wide().collect();
-    rt.DrawText(
-        &w,
-        fmt,
-        &rect,
-        brush,
-        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-    );
+    d2d_kit::draw_text_clipped(rt, fmt, text, rect, brush);
 }
 
 fn render_overlay(st: &mut OverlayState) {

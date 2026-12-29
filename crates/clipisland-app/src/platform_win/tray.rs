@@ -10,10 +10,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
     TrackPopupMenu, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP,
+    TPM_RIGHTBUTTON,
 };
 
-pub const WM_TRAY_ICON: u32 = WM_APP + 10;
+pub use crate::platform_win::messages::WM_TRAY_ICON;
 
 pub const MENU_ID_OPEN: usize = 1001;
 pub const MENU_ID_PAUSE: usize = 1002;

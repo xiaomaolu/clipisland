@@ -1,6 +1,7 @@
 pub mod autostart;
 pub mod bitmap_cache;
 pub mod clipboard;
+pub mod d2d_kit;
 pub mod desktop_widgets;
 pub mod desktop_zones;
 pub mod dpapi;
@@ -12,6 +13,7 @@ pub mod hotkey;
 pub mod icons;
 pub mod island_window;
 pub mod layered_surface;
+pub mod messages;
 pub mod net_monitor;
 pub mod notifications;
 pub mod ocr;

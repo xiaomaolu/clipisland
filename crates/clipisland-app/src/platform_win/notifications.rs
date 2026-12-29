@@ -22,9 +22,9 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_NOTIFICATIONS_UPDATED: u32 = WM_APP + 25;
+pub use crate::platform_win::messages::WM_NOTIFICATIONS_UPDATED;
 
 pub enum NotificationWorkerEvent {
     Snapshot {

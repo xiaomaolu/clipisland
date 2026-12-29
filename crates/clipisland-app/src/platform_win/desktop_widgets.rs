@@ -11,6 +11,7 @@
 //! - right-click opens a menu (edit, toggle click-through / layer, add, remove, settings).
 //! Geometry is persisted by the owner via [`crate::platform_win::island_window`] helpers.
 
+use crate::platform_win::d2d_kit;
 use crate::platform_win::island_window;
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
 use crate::platform_win::typography::TypographyContext;
@@ -849,7 +850,12 @@ unsafe extern "system" fn widget_wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetCtx;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if !ptr.is_null() {
-                drop(Box::from_raw(ptr));
+                let ctx = Box::from_raw(ptr);
+                if let Some(ref surf) = ctx.surface {
+                    let target: ID2D1RenderTarget = surf.surface.rt.clone().into();
+                    d2d_kit::release_render_target_brushes(&target);
+                }
+                drop(ctx);
             }
             LRESULT(0)
         }

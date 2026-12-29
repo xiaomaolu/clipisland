@@ -9,9 +9,9 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1RenderTarget, D2D1_BITMAP_PROPERTIES,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_PREVIEW_BMP_READY: u32 = WM_APP + 23;
+pub use crate::platform_win::messages::WM_PREVIEW_BMP_READY;
 
 /// Decoded premultiplied BGRA bitmap ready for fast GPU upload on the UI thread.
 pub struct DecodedBgra {
