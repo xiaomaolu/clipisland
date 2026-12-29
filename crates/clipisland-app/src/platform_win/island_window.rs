@@ -5123,6 +5123,16 @@ fn render_and_present(app: &mut AppRuntime) {
     }
     let scale = dpi_scale(app.hwnd);
     sync_monitor_work_area(app);
+    if show_edge_bar {
+        let trig = &app.engine.config().trigger;
+        let bw = (trig.edge_bar_width_px as f32).clamp(24.0, 480.0);
+        let bh = (trig.edge_bar_height_px as f32).clamp(2.0, 16.0);
+        app.ui.edge_bar_envelope_w = bw + 40.0;
+        app.ui.edge_bar_envelope_h = bh + 14.0;
+    } else {
+        app.ui.edge_bar_envelope_w = 0.0;
+        app.ui.edge_bar_envelope_h = 0.0;
+    }
     let (lw, lh) = app.ui.layered_window_logical_size();
     let pw_px = (lw as f32 * scale).round() as i32;
     let ph_px = (lh as f32 * scale).round() as i32;
@@ -5163,7 +5173,9 @@ fn render_and_present(app: &mut AppRuntime) {
     let ox = (panel_anchor_x - iw * 0.5).clamp(IslandUiModel::SHADOW_PAD_X as f32 - 2.0, max_ox);
     // In hidden-icon mode, smoothly emerge vertically from the top edge bar instead of popping below it.
     let oy = if hidden_icon_mode && hidden_fade < 0.999 {
-        lerp(4.0, IslandUiModel::SHADOW_PAD_TOP as f32, hidden_fade)
+        let emerge_top = (2.0 + app.engine.config().trigger.edge_bar_height_px as f32 * 0.5)
+            .clamp(3.0, IslandUiModel::SHADOW_PAD_TOP as f32);
+        lerp(emerge_top, IslandUiModel::SHADOW_PAD_TOP as f32, hidden_fade)
     } else {
         IslandUiModel::SHADOW_PAD_TOP as f32
     };
@@ -5308,7 +5320,7 @@ fn render_and_present(app: &mut AppRuntime) {
     } = brushes;
 
     unsafe {
-        // Hidden-mode sleek luminous blue top-edge indicator bar (dissolves cleanly before the
+        // Hidden-mode sleek luminous top-edge indicator bar (dissolves cleanly before the
         // emerging island panel appears — zero overlap between bar and expanding surface).
         let bar_fade = app.ui.anim.edge_bar_alpha();
         if show_edge_bar && bar_fade > 0.005 {
@@ -5316,14 +5328,14 @@ fn render_and_present(app: &mut AppRuntime) {
             let pulse_e = app.ui.anim.eased_toast();
             let energy = cue_e.max(pulse_e * 0.72);
             let trig = &app.engine.config().trigger;
-            let base_w = if trig.edge_width_px <= 0 {
-                64.0
-            } else {
-                ((trig.edge_width_px as f32 / scale) * 0.52).clamp(44.0, 80.0)
-            };
-            let max_bar_w = (lw as f32 - 18.0).max(48.0);
-            let bar_w = lerp(base_w, (base_w + 18.0).min(max_bar_w), energy);
-            let bar_h = lerp(3.2, 4.4, energy);
+            let base_w = (trig.edge_bar_width_px as f32).clamp(24.0, 480.0);
+            let base_h = (trig.edge_bar_height_px as f32).clamp(2.0, 16.0);
+            let bar_col = trig.edge_bar_rgba(1.0);
+            let grow_w = (base_w * 0.20).clamp(10.0, 24.0);
+            let max_bar_w = (lw as f32 - 16.0).max(base_w);
+            let bar_w = lerp(base_w, (base_w + grow_w).min(max_bar_w), energy);
+            let grow_h = (base_h * 0.28).clamp(1.0, 2.5);
+            let bar_h = lerp(base_h, base_h + grow_h, energy);
             // Keep top anchor fixed at 2.0px so hovering never triggers vertical sub-pixel shimmer
             let bar_top = 2.0;
             let cx = ox + iw * 0.5;
@@ -5332,12 +5344,12 @@ fn render_and_present(app: &mut AppRuntime) {
             let bb = bar_top + bar_h;
             let br_rad = UiRadius::pill(bar_h);
 
-            // Layer 1: Single smooth ambient glow halo (continuous alpha & spread, zero step pop-in)
+            // Layer 1: Single smooth ambient glow halo tinted to the configured bar color
             let outer_a = lerp(0.12, 0.28, energy) * bar_fade;
             if outer_a > 0.004 {
-                if let Some(b_aura) = make_brush(&rt, scale_alpha(pal.accent, outer_a)) {
+                if let Some(b_aura) = make_brush(&rt, scale_alpha(bar_col, outer_a)) {
                     let pad_x = lerp(2.5, 6.0, energy);
-                    let pad_y = lerp(1.0, 2.2, energy);
+                    let pad_y = lerp(1.0, 2.4, energy);
                     let aura_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: (bl - pad_x).max(1.0),
@@ -5352,10 +5364,10 @@ fn render_and_present(app: &mut AppRuntime) {
                 }
             }
 
-            // Layer 2: Crisp electric-blue indicator capsule
-            let idle_alpha = if trig.enabled { 0.76 } else { 0.44 };
+            // Layer 2: Crisp colored indicator capsule
+            let idle_alpha = if trig.enabled { 0.78 } else { 0.44 };
             let bar_alpha = lerp(idle_alpha, 0.98, energy) * bar_fade;
-            if let Some(b_bar) = make_brush(&rt, scale_alpha(pal.accent, bar_alpha)) {
+            if let Some(b_bar) = make_brush(&rt, scale_alpha(bar_col, bar_alpha)) {
                 let bar_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: bl,
@@ -5375,12 +5387,18 @@ fn render_and_present(app: &mut AppRuntime) {
             } else {
                 0.0
             };
-            let sheen_alpha = 0.40 * cue_e * sweep * bar_fade;
+            let sheen_alpha = 0.42 * cue_e * sweep * bar_fade;
             if sheen_alpha > 0.01 {
                 let core_w = (bar_w - 4.0).max(4.0) * sweep;
-                let core_h = (bar_h - 1.6).max(1.4);
+                let core_h = (bar_h * 0.52).clamp(1.2, 6.0);
                 let core_top = bar_top + (bar_h - core_h) * 0.5;
-                if let Some(b_core) = make_brush(&rt, [0.88, 0.96, 1.0, sheen_alpha]) {
+                let sheen_col = [
+                    lerp(bar_col[0], 1.0, 0.80),
+                    lerp(bar_col[1], 1.0, 0.80),
+                    lerp(bar_col[2], 1.0, 0.80),
+                    sheen_alpha,
+                ];
+                if let Some(b_core) = make_brush(&rt, sheen_col) {
                     let core_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: cx - core_w * 0.5,

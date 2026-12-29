@@ -18,7 +18,10 @@ use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
 use crate::platform_win::widget_detail_view::{self, WM_WIDGET_DETAIL_ACTION};
 use crate::platform_win::zone_editor_view::{self, WM_ZONE_EDITOR_ACTION};
 use crate::ui_model::{format_bytes, friendly_app_name, ThemePalette, UiRadius};
-use clipisland_core::config::{AppConfig, IslandPillMode, LayoutMode, ThemeMode, TriggerConfig};
+use clipisland_core::config::{
+    AppConfig, IslandPillMode, LayoutMode, ThemeMode, TriggerConfig, EDGE_BAR_MAX_HEIGHT,
+    EDGE_BAR_MAX_WIDTH, EDGE_BAR_MIN_HEIGHT, EDGE_BAR_MIN_WIDTH,
+};
 use clipisland_core::desktop_zones::DesktopZonesConfig;
 use clipisland_core::model::{
     ClearFilter, ClearPreview, ClearSourceFilter, ClearTimePreset, ClearTypeFilter, PerfSnapshot,
@@ -34,7 +37,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
@@ -52,6 +55,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -189,9 +193,23 @@ fn tab_content_height(tab: SettingsTab) -> f32 {
     }
 }
 
+fn tab_content_height_for(tab: SettingsTab, cfg: &AppConfig) -> f32 {
+    if tab == SettingsTab::Trigger && edge_bar_style_visible(&cfg.trigger) {
+        690.0
+    } else {
+        tab_content_height(tab)
+    }
+}
+
+#[allow(dead_code)]
 fn max_scroll_for_tab(tab: SettingsTab, win_h: f32, top_bar_h: f32) -> f32 {
     let visible_h = (win_h - top_bar_h).max(160.0);
     (tab_content_height(tab) - visible_h).max(0.0)
+}
+
+fn max_scroll_for_tab_cfg(tab: SettingsTab, cfg: &AppConfig, win_h: f32, top_bar_h: f32) -> f32 {
+    let visible_h = (win_h - top_bar_h).max(160.0);
+    (tab_content_height_for(tab, cfg) - visible_h).max(0.0)
 }
 
 fn sidebar_layout() -> (Vec<(&'static str, f32)>, Vec<(SettingsTab, D2D_RECT_F)>) {
@@ -728,7 +746,16 @@ const MODE_CHOICES: &[(&str, i32)] = &[
     ("显示点击", 2),
     ("仅快捷键", 3),
 ];
-const EDGE_BAR_CHOICES: &[(&str, i32)] = &[("蓝条提示 · 动效", 1), ("完全无痕", 0)];
+const EDGE_BAR_CHOICES: &[(&str, i32)] = &[("提示条 · 动效", 1), ("完全无痕", 0)];
+const EDGE_BAR_COLOR_PRESETS: &[(&str, &str)] = &[
+    ("#3D91FF", "电光蓝"),
+    ("#06B6D4", "冰川青"),
+    ("#10B981", "翡翠绿"),
+    ("#F59E0B", "琥珀金"),
+    ("#F43F5E", "珊瑚红"),
+    ("#8B5CF6", "极光紫"),
+    ("#94A3B8", "银曜灰"),
+];
 const SPAN_CHOICES: &[(&str, i32)] = &[
     ("仅图标", ICON_ONLY),
     ("160", 160),
@@ -786,7 +813,7 @@ const TRIGGER_ROWS: [TriggerRow; 6] = [
             if c.show_icon {
                 "以顶部位置为中心 · px（也可桌面拖拽）"
             } else {
-                "隐藏态顶边蓝条 · 悬停光晕与进度动效"
+                "隐藏态顶边光条 · 悬停光晕与进度动效"
             }
         },
         available: |c| !c.show_icon || c.enabled,
@@ -859,6 +886,134 @@ const TRIGGER_ROWS: [TriggerRow; 6] = [
     },
 ];
 
+#[inline]
+fn edge_bar_style_visible(cfg: &TriggerConfig) -> bool {
+    !cfg.show_icon && cfg.show_edge_bar
+}
+
+const EDGE_BAR_WIDTH_ROW_Y: f32 = TRIGGER_ROWS_START_Y + 2.0 * TRIGGER_ROW_H;
+const EDGE_BAR_HEIGHT_ROW_Y: f32 = TRIGGER_ROWS_START_Y + 3.0 * TRIGGER_ROW_H;
+const EDGE_BAR_COLOR_ROW_Y: f32 = TRIGGER_ROWS_START_Y + 4.0 * TRIGGER_ROW_H;
+const EDGE_BAR_SLIDER_VAL_W: f32 = 54.0;
+
+fn trigger_row_y(cfg: &TriggerConfig, row_idx: usize) -> f32 {
+    let extra = if row_idx >= 2 && edge_bar_style_visible(cfg) {
+        3.0 * TRIGGER_ROW_H
+    } else {
+        0.0
+    };
+    TRIGGER_ROWS_START_Y + row_idx as f32 * TRIGGER_ROW_H + extra
+}
+
+fn trigger_row_at_y(cfg: &TriggerConfig, y: f32) -> Option<isize> {
+    (0..TRIGGER_ROWS.len())
+        .find(|&idx| {
+            let ry = trigger_row_y(cfg, idx);
+            y >= ry && y < ry + TRIGGER_ROW_H
+        })
+        .map(|idx| idx as isize)
+}
+
+fn edge_bar_slider_track_rect(cr: f32, row_y: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: cr - CHOICES_WIDTH + 6.0,
+        top: row_y + 22.0,
+        right: cr - EDGE_BAR_SLIDER_VAL_W,
+        bottom: row_y + 28.0,
+    }
+}
+
+fn edge_bar_slider_hit_rect(cr: f32, row_y: f32) -> D2D_RECT_F {
+    let tr = edge_bar_slider_track_rect(cr, row_y);
+    D2D_RECT_F {
+        left: tr.left - 10.0,
+        top: row_y + 6.0,
+        right: tr.right + 10.0,
+        bottom: row_y + 44.0,
+    }
+}
+
+fn edge_bar_width_from_x(cr: f32, x: f32) -> i32 {
+    let tr = edge_bar_slider_track_rect(cr, EDGE_BAR_WIDTH_ROW_Y);
+    let t = ((x - tr.left) / (tr.right - tr.left).max(1.0)).clamp(0.0, 1.0);
+    let v = EDGE_BAR_MIN_WIDTH as f32 + t * (EDGE_BAR_MAX_WIDTH - EDGE_BAR_MIN_WIDTH) as f32;
+    (v.round() as i32).clamp(EDGE_BAR_MIN_WIDTH, EDGE_BAR_MAX_WIDTH)
+}
+
+fn edge_bar_height_from_x(cr: f32, x: f32) -> i32 {
+    let tr = edge_bar_slider_track_rect(cr, EDGE_BAR_HEIGHT_ROW_Y);
+    let t = ((x - tr.left) / (tr.right - tr.left).max(1.0)).clamp(0.0, 1.0);
+    let v = EDGE_BAR_MIN_HEIGHT as f32 + t * (EDGE_BAR_MAX_HEIGHT - EDGE_BAR_MIN_HEIGHT) as f32;
+    (v.round() as i32).clamp(EDGE_BAR_MIN_HEIGHT, EDGE_BAR_MAX_HEIGHT)
+}
+
+fn edge_bar_swatch_center(cr: f32, idx: usize) -> (f32, f32) {
+    let start_x = cr - CHOICES_WIDTH + 12.0;
+    (start_x + idx as f32 * 31.5, EDGE_BAR_COLOR_ROW_Y + 25.0)
+}
+
+fn edge_bar_custom_color_btn_rect(cr: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: cr - 74.0,
+        top: EDGE_BAR_COLOR_ROW_Y + 11.0,
+        right: cr,
+        bottom: EDGE_BAR_COLOR_ROW_Y + 39.0,
+    }
+}
+
+fn edge_bar_preset_at(cr: f32, x: f32, y: f32) -> Option<&'static str> {
+    for (i, &(hex, _)) in EDGE_BAR_COLOR_PRESETS.iter().enumerate() {
+        let (sx, sy) = edge_bar_swatch_center(cr, i);
+        let dx = x - sx;
+        let dy = y - sy;
+        if dx * dx + dy * dy <= 13.5 * 13.5 {
+            return Some(hex);
+        }
+    }
+    None
+}
+
+fn pick_edge_bar_color_hex(hwnd: HWND, current: &str) -> Option<String> {
+    unsafe {
+        let initial = parse_hex_color(current)
+            .map(|c| {
+                let r = (c[0] * 255.0).round() as u32;
+                let g = (c[1] * 255.0).round() as u32;
+                let b = (c[2] * 255.0).round() as u32;
+                r | (g << 8) | (b << 16)
+            })
+            .unwrap_or(0xFF913D);
+        let mut custom = [COLORREF(0); 16];
+        for (i, &(hex, _)) in EDGE_BAR_COLOR_PRESETS.iter().enumerate().take(16) {
+            if let Some(c) = parse_hex_color(hex) {
+                let r = (c[0] * 255.0).round() as u32;
+                let g = (c[1] * 255.0).round() as u32;
+                let b = (c[2] * 255.0).round() as u32;
+                custom[i] = COLORREF(r | (g << 8) | (b << 16));
+            }
+        }
+        let mut cc = CHOOSECOLORW {
+            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: hwnd,
+            rgbResult: COLORREF(initial),
+            lpCustColors: custom.as_mut_ptr(),
+            Flags: CC_RGBINIT | CC_FULLOPEN,
+            ..Default::default()
+        };
+        if ChooseColorW(&mut cc).as_bool() {
+            let c = cc.rgbResult.0;
+            Some(format!(
+                "#{:02X}{:02X}{:02X}",
+                c & 0xFF,
+                (c >> 8) & 0xFF,
+                (c >> 16) & 0xFF
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 fn trigger_preview_screen_rect(cx: f32, cr: f32) -> D2D_RECT_F {
     let total_w = (cr - cx).max(360.0);
     let right_col_w = 184.0;
@@ -882,9 +1037,12 @@ fn trigger_overlay_btn_rect(cx: f32, cr: f32) -> D2D_RECT_F {
 }
 
 fn trigger_choice(cfg: &TriggerConfig, row: isize, right: f32, x: f32, y: f32) -> Option<i32> {
+    if row < 0 {
+        return None;
+    }
     let option = TRIGGER_ROWS.get(row as usize)?;
     let offset = x - (right - CHOICES_WIDTH);
-    let dy = y - (TRIGGER_ROWS_START_Y + row as f32 * TRIGGER_ROW_H);
+    let dy = y - trigger_row_y(cfg, row as usize);
     if !option.enabled(cfg)
         || !(0.0..CHOICES_WIDTH).contains(&offset)
         || !(8.0..42.0).contains(&dy)
@@ -1140,6 +1298,8 @@ enum SettingsInteraction {
     },
     HotkeyRecording(HotkeyField),
     OpacityDrag,
+    EdgeBarWidthDrag,
+    EdgeBarHeightDrag,
     SourceMenu {
         scroll: usize,
         hover_idx: Option<usize>,
@@ -1197,6 +1357,26 @@ impl SettingsState {
     #[inline]
     fn is_dragging_opacity(&self) -> bool {
         matches!(self.interaction, SettingsInteraction::OpacityDrag)
+    }
+
+    #[inline]
+    fn is_dragging_edge_bar_width(&self) -> bool {
+        matches!(self.interaction, SettingsInteraction::EdgeBarWidthDrag)
+    }
+
+    #[inline]
+    fn is_dragging_edge_bar_height(&self) -> bool {
+        matches!(self.interaction, SettingsInteraction::EdgeBarHeightDrag)
+    }
+
+    #[inline]
+    fn is_dragging_any_slider(&self) -> bool {
+        matches!(
+            self.interaction,
+            SettingsInteraction::OpacityDrag
+                | SettingsInteraction::EdgeBarWidthDrag
+                | SettingsInteraction::EdgeBarHeightDrag
+        )
     }
 
     #[inline]
@@ -1898,7 +2078,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             })
                             .unwrap_or((CLIENT_W_DIP as f32, CLIENT_H_DIP as f32));
                         let layout = compute_settings_layout(client_w);
-                        let max_scroll = max_scroll_for_tab(st.tab, win_h, layout.top_bar_h);
+                        let max_scroll =
+                            max_scroll_for_tab_cfg(st.tab, &st.config, win_h, layout.top_bar_h);
                         if max_scroll > 0.0 {
                             let step = (delta as f32 / 120.0) * 44.0;
                             let next = (st.scroll_y - step).clamp(0.0, max_scroll);
@@ -1929,7 +2110,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             let _ = d2d.rt.Resize(&D2D_SIZE_U { width: w, height: h });
                             let sz = d2d.rt.GetSize();
                             let layout = compute_settings_layout(sz.width);
-                            let max_s = max_scroll_for_tab(st.tab, sz.height, layout.top_bar_h);
+                            let max_s = max_scroll_for_tab_cfg(
+                                st.tab,
+                                &st.config,
+                                sz.height,
+                                layout.top_bar_h,
+                            );
                             st.scroll_y = st.scroll_y.clamp(0.0, max_s);
                         }
                     }
@@ -2005,6 +2191,20 @@ unsafe extern "system" fn settings_wnd_proc(
                         let next = opacity_percent_from_x(cr, x);
                         if st.config.appearance.bg_opacity_percent != next {
                             st.config.appearance.bg_opacity_percent = next;
+                            push_config_update(st);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    } else if st.is_dragging_edge_bar_width() && st.tab == SettingsTab::Trigger {
+                        let next = edge_bar_width_from_x(cr, x);
+                        if st.config.trigger.edge_bar_width_px != next {
+                            st.config.trigger.edge_bar_width_px = next;
+                            push_config_update(st);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    } else if st.is_dragging_edge_bar_height() && st.tab == SettingsTab::Trigger {
+                        let next = edge_bar_height_from_x(cr, x);
+                        if st.config.trigger.edge_bar_height_px != next {
+                            st.config.trigger.edge_bar_height_px = next;
                             push_config_update(st);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -2100,7 +2300,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut stopped = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
-                    if st.is_dragging_opacity() {
+                    if st.is_dragging_any_slider() {
                         set_interaction(st, SettingsInteraction::Idle);
                         stopped = true;
                     }
@@ -2190,6 +2390,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut pending_close_detail = false;
             let mut pending_close_zone_editor = false;
             let mut pending_zone_editor: Option<(DesktopZonesConfig, bool)> = None;
+            let mut pending_edge_bar_color_pick: Option<String> = None;
 
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
@@ -2333,9 +2534,53 @@ unsafe extern "system" fn settings_wnd_proc(
                                 }
                                 st.config.trigger.anchor_percent = pct.clamp(5, 95);
                                 changed = true;
-                            } else {
-                                let trig_row =
-                                    ((y - TRIGGER_ROWS_START_Y) / TRIGGER_ROW_H).floor() as isize;
+                            } else if edge_bar_style_visible(&st.config.trigger)
+                                && rect_contains(
+                                    edge_bar_slider_hit_rect(cr, EDGE_BAR_WIDTH_ROW_Y),
+                                    x,
+                                    y,
+                                )
+                            {
+                                set_interaction(st, SettingsInteraction::EdgeBarWidthDrag);
+                                let _ = SetCapture(hwnd);
+                                let next = edge_bar_width_from_x(cr, x);
+                                if st.config.trigger.edge_bar_width_px != next {
+                                    st.config.trigger.edge_bar_width_px = next;
+                                    changed = true;
+                                }
+                            } else if edge_bar_style_visible(&st.config.trigger)
+                                && rect_contains(
+                                    edge_bar_slider_hit_rect(cr, EDGE_BAR_HEIGHT_ROW_Y),
+                                    x,
+                                    y,
+                                )
+                            {
+                                set_interaction(st, SettingsInteraction::EdgeBarHeightDrag);
+                                let _ = SetCapture(hwnd);
+                                let next = edge_bar_height_from_x(cr, x);
+                                if st.config.trigger.edge_bar_height_px != next {
+                                    st.config.trigger.edge_bar_height_px = next;
+                                    changed = true;
+                                }
+                            } else if edge_bar_style_visible(&st.config.trigger)
+                                && (EDGE_BAR_COLOR_ROW_Y..EDGE_BAR_COLOR_ROW_Y + TRIGGER_ROW_H)
+                                    .contains(&y)
+                            {
+                                if let Some(preset_hex) = edge_bar_preset_at(cr, x, y) {
+                                    if !st
+                                        .config
+                                        .trigger
+                                        .edge_bar_color
+                                        .eq_ignore_ascii_case(preset_hex)
+                                    {
+                                        st.config.trigger.edge_bar_color = preset_hex.to_string();
+                                        changed = true;
+                                    }
+                                } else if rect_contains(edge_bar_custom_color_btn_rect(cr), x, y) {
+                                    pending_edge_bar_color_pick =
+                                        Some(st.config.trigger.edge_bar_color.clone());
+                                }
+                            } else if let Some(trig_row) = trigger_row_at_y(&st.config.trigger, y) {
                                 if let Some(choice) =
                                     trigger_choice(&st.config.trigger, trig_row, cr, x, y)
                                 {
@@ -2343,6 +2588,13 @@ unsafe extern "system" fn settings_wnd_proc(
                                         &mut st.config.trigger,
                                         choice,
                                     );
+                                    let max_s = max_scroll_for_tab_cfg(
+                                        st.tab,
+                                        &st.config,
+                                        win_h,
+                                        layout.top_bar_h,
+                                    );
+                                    st.scroll_y = st.scroll_y.clamp(0.0, max_s);
                                     changed = true;
                                 }
                             }
@@ -2830,6 +3082,17 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             if let Some(launch) = pending_launch {
                 apply_widget_launch(hwnd, launch);
+            }
+            if let Some(current_hex) = pending_edge_bar_color_pick {
+                if let Some(picked) = pick_edge_bar_color_hex(hwnd, &current_hex) {
+                    SETTINGS_WIN.with(|slot| {
+                        if let Some(ref mut st) = *slot.borrow_mut() {
+                            st.config.trigger.edge_bar_color = picked;
+                            push_config_update(st);
+                        }
+                    });
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -3417,23 +3680,48 @@ fn paint_settings(st: &SettingsState) -> bool {
                         &b_accent,
                     );
                 } else if cfg.show_edge_bar {
-                    let bw = if cfg.edge_width_px <= 0 {
-                        36.0
-                    } else {
-                        ((cfg.edge_width_px as f32 / 1920.0) * screen_w * 0.65).clamp(22.0, 48.0)
-                    };
+                    let t_w = ((cfg.edge_bar_width_px.clamp(EDGE_BAR_MIN_WIDTH, EDGE_BAR_MAX_WIDTH)
+                        - EDGE_BAR_MIN_WIDTH) as f32
+                        / (EDGE_BAR_MAX_WIDTH - EDGE_BAR_MIN_WIDTH) as f32)
+                        .clamp(0.0, 1.0);
+                    let max_mini_w = (screen_w * 0.68).max(60.0);
+                    let bw = 14.0 + t_w * (max_mini_w - 14.0);
+                    let t_h =
+                        ((cfg.edge_bar_height_px.clamp(EDGE_BAR_MIN_HEIGHT, EDGE_BAR_MAX_HEIGHT)
+                            - EDGE_BAR_MIN_HEIGHT) as f32
+                            / (EDGE_BAR_MAX_HEIGHT - EDGE_BAR_MIN_HEIGHT) as f32)
+                            .clamp(0.0, 1.0);
+                    let bh = 2.0 + t_h * 7.5;
                     let bl = (anchor_x - bw * 0.5).clamp(screen.left + 4.0, screen.right - bw - 4.0);
+                    let brad = bh * 0.5;
+                    if let Some(b_glow) = mk_brush(rt, cfg.edge_bar_rgba(0.24)) {
+                        let glow_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: (bl - 3.0).max(screen.left + 2.0),
+                                top: screen.top + 1.0,
+                                right: (bl + bw + 3.0).min(screen.right - 2.0),
+                                bottom: screen.top + 2.0 + bh + 2.0,
+                            },
+                            radiusX: brad + 1.5,
+                            radiusY: brad + 1.5,
+                        };
+                        rt.FillRoundedRectangle(&glow_rr, &b_glow);
+                    }
                     let bar_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: bl,
                             top: screen.top + 2.0,
                             right: bl + bw,
-                            bottom: screen.top + 5.5,
+                            bottom: screen.top + 2.0 + bh,
                         },
-                        radiusX: 1.75,
-                        radiusY: 1.75,
+                        radiusX: brad,
+                        radiusY: brad,
                     };
-                    rt.FillRoundedRectangle(&bar_rr, &b_accent);
+                    if let Some(b_bar_prev) = mk_brush(rt, cfg.edge_bar_rgba(0.98)) {
+                        rt.FillRoundedRectangle(&bar_rr, &b_bar_prev);
+                    } else {
+                        rt.FillRoundedRectangle(&bar_rr, &b_accent);
+                    }
                 }
 
                 // Subtle helper caption at bottom of mini desktop
@@ -3473,12 +3761,13 @@ fn paint_settings(st: &SettingsState) -> bool {
                     },
                     &b_ink1,
                 );
-                let sub_info = if !cfg.show_icon {
+                let sub_info = if !cfg.show_icon && cfg.show_edge_bar {
                     format!(
-                        "高 {}px · {}",
-                        cfg.edge_height_px,
-                        if cfg.show_edge_bar { "蓝条提示开" } else { "完全无痕" }
+                        "提示条 {}×{}px · 热区高 {}px",
+                        cfg.edge_bar_width_px, cfg.edge_bar_height_px, cfg.edge_height_px
                     )
+                } else if !cfg.show_icon {
+                    format!("高 {}px · 完全无痕", cfg.edge_height_px)
                 } else {
                     format!("热区高度 {}px", cfg.edge_height_px)
                 };
@@ -3523,9 +3812,9 @@ fn paint_settings(st: &SettingsState) -> bool {
                     &b_white,
                 );
 
-                // 6 Compact Trigger Controls below preview card
+                // Compact Trigger Controls below preview card
                 for (index, option) in TRIGGER_ROWS.iter().enumerate() {
-                    let y = TRIGGER_ROWS_START_Y + index as f32 * TRIGGER_ROW_H;
+                    let y = trigger_row_y(cfg, index);
                     let enabled = option.enabled(cfg);
                     let left = cr - CHOICES_WIDTH;
                     let ink = if enabled { &b_ink1 } else { &b_ink3 };
@@ -3592,6 +3881,213 @@ fn paint_settings(st: &SettingsState) -> bool {
                             },
                         );
                     }
+                }
+
+                // Inline Edge-Bar Length, Height & Color controls when hidden-mode indicator bar is active
+                if edge_bar_style_visible(cfg) {
+                    let left = cr - CHOICES_WIDTH;
+                    let b_bar_col = mk_brush(rt, cfg.edge_bar_rgba(1.0))
+                        .unwrap_or_else(|| b_accent.clone());
+
+                    for (row_y, title, note, val, min_v, max_v) in [
+                        (
+                            EDGE_BAR_WIDTH_ROW_Y,
+                            "提示条长度",
+                            "24–480 px · 顶部指示条横向跨度",
+                            cfg.edge_bar_width_px.clamp(EDGE_BAR_MIN_WIDTH, EDGE_BAR_MAX_WIDTH),
+                            EDGE_BAR_MIN_WIDTH,
+                            EDGE_BAR_MAX_WIDTH,
+                        ),
+                        (
+                            EDGE_BAR_HEIGHT_ROW_Y,
+                            "提示条高度",
+                            "2–16 px · 顶部指示条粗细",
+                            cfg.edge_bar_height_px.clamp(EDGE_BAR_MIN_HEIGHT, EDGE_BAR_MAX_HEIGHT),
+                            EDGE_BAR_MIN_HEIGHT,
+                            EDGE_BAR_MAX_HEIGHT,
+                        ),
+                    ] {
+                        draw_str(
+                            rt,
+                            &d2d.font_bold,
+                            title,
+                            D2D_RECT_F {
+                                left: cx,
+                                top: row_y + 5.0,
+                                right: left - 6.0,
+                                bottom: row_y + 23.0,
+                            },
+                            &b_ink1,
+                        );
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            note,
+                            D2D_RECT_F {
+                                left: cx,
+                                top: row_y + 25.0,
+                                right: left - 6.0,
+                                bottom: row_y + 43.0,
+                            },
+                            &b_ink3,
+                        );
+                        let tr = edge_bar_slider_track_rect(cr, row_y);
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: tr,
+                                radiusX: 3.0,
+                                radiusY: 3.0,
+                            },
+                            &b_sel,
+                        );
+                        let frac =
+                            ((val - min_v) as f32 / (max_v - min_v).max(1) as f32).clamp(0.0, 1.0);
+                        let knob_x = tr.left + (tr.right - tr.left) * frac;
+                        let knob_y = (tr.top + tr.bottom) * 0.5;
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: tr.left,
+                                    top: tr.top,
+                                    right: knob_x.max(tr.left + 6.0),
+                                    bottom: tr.bottom,
+                                },
+                                radiusX: 3.0,
+                                radiusY: 3.0,
+                            },
+                            &b_bar_col,
+                        );
+                        let knob = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: knob_x,
+                                y: knob_y,
+                            },
+                            radiusX: 7.5,
+                            radiusY: 7.5,
+                        };
+                        rt.FillEllipse(&knob, &b_white);
+                        rt.DrawEllipse(&knob, &b_bar_col, 2.0, None);
+                        draw_str(
+                            rt,
+                            &d2d.font_val_right,
+                            &format!("{val}px"),
+                            D2D_RECT_F {
+                                left: tr.right + 4.0,
+                                top: row_y + 15.0,
+                                right: cr,
+                                bottom: row_y + 35.0,
+                            },
+                            &b_ink1,
+                        );
+                    }
+
+                    // Color swatch & custom picker row
+                    let cy_row = EDGE_BAR_COLOR_ROW_Y;
+                    draw_str(
+                        rt,
+                        &d2d.font_bold,
+                        "提示条颜色",
+                        D2D_RECT_F {
+                            left: cx,
+                            top: cy_row + 5.0,
+                            right: left - 6.0,
+                            bottom: cy_row + 23.0,
+                        },
+                        &b_ink1,
+                    );
+                    let active_preset = EDGE_BAR_COLOR_PRESETS
+                        .iter()
+                        .find(|&&(hex, _)| cfg.edge_bar_color.eq_ignore_ascii_case(hex));
+                    let color_note = match active_preset {
+                        Some(&(_, name)) => format!("{name} · {}", cfg.edge_bar_color.to_uppercase()),
+                        None => format!("自定义 · {}", cfg.edge_bar_color.to_uppercase()),
+                    };
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        &color_note,
+                        D2D_RECT_F {
+                            left: cx,
+                            top: cy_row + 25.0,
+                            right: left - 6.0,
+                            bottom: cy_row + 43.0,
+                        },
+                        &b_ink3,
+                    );
+                    for (i, &(hex, _)) in EDGE_BAR_COLOR_PRESETS.iter().enumerate() {
+                        let (sx, sy) = edge_bar_swatch_center(cr, i);
+                        let is_sel = cfg.edge_bar_color.eq_ignore_ascii_case(hex);
+                        let rgb = parse_hex_color(hex).unwrap_or([0.24, 0.57, 1.0]);
+                        if let Some(b_sw) = mk_brush(rt, [rgb[0], rgb[1], rgb[2], 1.0]) {
+                            if is_sel {
+                                rt.DrawEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F { x: sx, y: sy },
+                                        radiusX: 12.8,
+                                        radiusY: 12.8,
+                                    },
+                                    &b_sw,
+                                    1.6,
+                                    None,
+                                );
+                            }
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: sx, y: sy },
+                                    radiusX: if is_sel { 9.8 } else { 9.2 },
+                                    radiusY: if is_sel { 9.8 } else { 9.2 },
+                                },
+                                &b_sw,
+                            );
+                            if is_sel {
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F { x: sx, y: sy },
+                                        radiusX: 3.2,
+                                        radiusY: 3.2,
+                                    },
+                                    &b_white,
+                                );
+                            }
+                        }
+                    }
+                    let cbtn = edge_bar_custom_color_btn_rect(cr);
+                    let custom_active = active_preset.is_none();
+                    let cbtn_rr = D2D1_ROUNDED_RECT {
+                        rect: cbtn,
+                        radiusX: UiRadius::CONTROL,
+                        radiusY: UiRadius::CONTROL,
+                    };
+                    rt.FillRoundedRectangle(&cbtn_rr, &b_sel);
+                    rt.DrawRoundedRectangle(
+                        &cbtn_rr,
+                        if custom_active { &b_bar_col } else { &b_hair },
+                        if custom_active { 1.4 } else { 1.0 },
+                        None,
+                    );
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: cbtn.left + 12.5,
+                                y: (cbtn.top + cbtn.bottom) * 0.5,
+                            },
+                            radiusX: 4.5,
+                            radiusY: 4.5,
+                        },
+                        &b_bar_col,
+                    );
+                    draw_str(
+                        rt,
+                        &d2d.font_seg_center,
+                        "自定义",
+                        D2D_RECT_F {
+                            left: cbtn.left + 19.0,
+                            top: cbtn.top,
+                            right: cbtn.right - 3.0,
+                            bottom: cbtn.bottom,
+                        },
+                        if custom_active { &b_ink1 } else { &b_ink2 },
+                    );
                 }
             }
             SettingsTab::Shortcuts => {
@@ -4460,10 +4956,10 @@ fn paint_settings(st: &SettingsState) -> bool {
         rt.SetTransform(&Matrix3x2::identity());
         rt.PopAxisAlignedClip();
 
-        let max_scroll = max_scroll_for_tab(st.tab, win_h, layout.top_bar_h);
+        let max_scroll = max_scroll_for_tab_cfg(st.tab, &st.config, win_h, layout.top_bar_h);
         if max_scroll > 0.5 && !widget_detail_view::is_open() && !zone_editor_view::is_open() {
             let track_h = (win_h - layout.top_bar_h - 12.0).max(40.0);
-            let total_h = tab_content_height(st.tab);
+            let total_h = tab_content_height_for(st.tab, &st.config);
             let thumb_h = ((track_h / total_h) * track_h).clamp(28.0, track_h * 0.75);
             let frac = (st.scroll_y / max_scroll).clamp(0.0, 1.0);
             let thumb_y = layout.top_bar_h + 6.0 + frac * (track_h - thumb_h);
@@ -6482,5 +6978,43 @@ mod tests {
         }
         assert!(max_scroll_for_tab(SettingsTab::Storage, 420.0, narrow.top_bar_h) > 100.0);
         assert_eq!(max_scroll_for_tab(SettingsTab::Privacy, 640.0, wide.top_bar_h), 0.0);
+    }
+
+    #[test]
+    fn edge_bar_sliders_swatches_and_dynamic_row_offsets_align() {
+        let cr = CLIENT_W_DIP as f32 - 28.0;
+        let w_tr = edge_bar_slider_track_rect(cr, EDGE_BAR_WIDTH_ROW_Y);
+        assert_eq!(edge_bar_width_from_x(cr, w_tr.left - 30.0), EDGE_BAR_MIN_WIDTH);
+        assert_eq!(edge_bar_width_from_x(cr, w_tr.left), EDGE_BAR_MIN_WIDTH);
+        assert_eq!(edge_bar_width_from_x(cr, w_tr.right), EDGE_BAR_MAX_WIDTH);
+        assert_eq!(edge_bar_width_from_x(cr, w_tr.right + 30.0), EDGE_BAR_MAX_WIDTH);
+
+        let h_tr = edge_bar_slider_track_rect(cr, EDGE_BAR_HEIGHT_ROW_Y);
+        assert_eq!(edge_bar_height_from_x(cr, h_tr.left - 20.0), EDGE_BAR_MIN_HEIGHT);
+        assert_eq!(edge_bar_height_from_x(cr, h_tr.right), EDGE_BAR_MAX_HEIGHT);
+
+        let custom_btn = edge_bar_custom_color_btn_rect(cr);
+        for (i, &(hex, _)) in EDGE_BAR_COLOR_PRESETS.iter().enumerate() {
+            let (sx, sy) = edge_bar_swatch_center(cr, i);
+            assert_eq!(edge_bar_preset_at(cr, sx, sy), Some(hex));
+            assert!(
+                sx + 13.5 < custom_btn.left,
+                "preset swatch {i} must not overlap custom button"
+            );
+        }
+
+        let mut app_cfg = AppConfig::default();
+        app_cfg.trigger.show_icon = false;
+        app_cfg.trigger.show_edge_bar = true;
+        assert!(edge_bar_style_visible(&app_cfg.trigger));
+        assert_eq!(
+            trigger_row_y(&app_cfg.trigger, 2),
+            TRIGGER_ROWS_START_Y + 5.0 * TRIGGER_ROW_H
+        );
+        assert_eq!(
+            trigger_row_at_y(&app_cfg.trigger, TRIGGER_ROWS_START_Y + 5.0 * TRIGGER_ROW_H + 12.0),
+            Some(2)
+        );
+        assert!(tab_content_height_for(SettingsTab::Trigger, &app_cfg) > tab_content_height(SettingsTab::Trigger));
     }
 }
