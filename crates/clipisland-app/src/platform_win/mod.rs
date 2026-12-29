@@ -24,6 +24,7 @@ pub mod tray;
 pub mod weather_monitor;
 pub mod widget_card_view;
 pub mod widget_detail_view;
+pub mod zone_editor_view;
 pub mod trigger_overlay;
 pub mod typography;
 pub mod updater;

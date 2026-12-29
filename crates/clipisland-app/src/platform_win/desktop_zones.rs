@@ -138,6 +138,7 @@ const MENU_ZONE_ADD_CUSTOM: usize = 0x22E;
 const MENU_ZONE_DELETE: usize = 0x22F;
 const MENU_ZONE_ROLLUP_ALL: usize = 0x230;
 const MENU_ZONE_EXPAND_ALL: usize = 0x231;
+const MENU_ZONE_HIDE: usize = 0x232;
 
 static NATIVE_ICONS_HIDDEN_BY_US: AtomicBool = AtomicBool::new(false);
 
@@ -752,7 +753,7 @@ pub fn sync(app: &AppConfig) {
 
         let grouped = group_entries_by_zone(&mgr.all_entries, &cfg.zones, &cfg.manual_overrides);
 
-        let keep: Vec<&str> = cfg.zones.iter().map(|z| z.id.as_str()).collect();
+        let keep: Vec<&str> = cfg.zones.iter().filter(|z| z.visible).map(|z| z.id.as_str()).collect();
         let mut removed = Vec::new();
         mgr.windows.retain(|e| {
             if keep.iter().any(|id| *id == e.id) {
@@ -769,7 +770,7 @@ pub fn sync(app: &AppConfig) {
             }
         }
 
-        for zone in &cfg.zones {
+        for zone in cfg.zones.iter().filter(|z| z.visible) {
             let zone_entries = grouped.get(&zone.id).cloned().unwrap_or_default();
             if let Some(existing) = mgr.windows.iter().find(|e| e.id == zone.id) {
                 unsafe {
@@ -950,7 +951,7 @@ fn sibling_zone_rects(exclude_id: &str) -> Vec<(i32, i32, i32, i32)> {
         mgr.last_cfg
             .zones
             .iter()
-            .filter(|z| z.id != exclude_id)
+            .filter(|z| z.visible && z.id != exclude_id)
             .map(|z| {
                 let h = if z.rolled_up {
                     ZONE_HEADER_HEIGHT as i32
@@ -1468,8 +1469,12 @@ impl ZoneCtx {
         match self.cfg.rule {
             ZoneRule::Apps => KubaiIcon::LayoutPanelTop,
             ZoneRule::Docs => KubaiIcon::FileText,
-            ZoneRule::Media => KubaiIcon::Image,
-            ZoneRule::Other | ZoneRule::Custom { .. } => KubaiIcon::Folder,
+            ZoneRule::Media | ZoneRule::Images | ZoneRule::Videos => KubaiIcon::Image,
+            ZoneRule::Audio => KubaiIcon::Activity,
+            ZoneRule::Archives | ZoneRule::Folders | ZoneRule::Other | ZoneRule::Custom { .. } => {
+                KubaiIcon::Folder
+            }
+            ZoneRule::Code => KubaiIcon::FileText,
         }
     }
 
@@ -1986,7 +1991,7 @@ impl ZoneCtx {
                         m.last_cfg
                             .zones
                             .iter()
-                            .filter(|z| z.id != self.id)
+                            .filter(|z| z.visible && z.id != self.id)
                             .map(|z| (z.id.clone(), z.title.clone()))
                             .collect()
                     })
@@ -2099,6 +2104,7 @@ impl ZoneCtx {
                 false,
             );
             add_item(MENU_ZONE_RENAME, "重命名此分区...", false);
+            add_item(MENU_ZONE_HIDE, "在桌面隐藏此分区", false);
             add_item(MENU_ZONE_ADD_CUSTOM, "新建自定义分区", false);
             if zone_count > 1 {
                 add_item(MENU_ZONE_DELETE, "删除此分区", false);
@@ -2136,7 +2142,7 @@ impl ZoneCtx {
             add_item(MENU_ZONE_REFRESH, "立即刷新桌面文件", false);
             add_item(MENU_ZONE_RESET_LAYOUT, "重置默认 4 分区布局", false);
             add_item(MENU_ZONE_RESTORE_ICONS, "恢复系统原生桌面图标", false);
-            add_item(MENU_ZONE_SETTINGS, "桌面整理设置...", false);
+            add_item(MENU_ZONE_SETTINGS, "分区与规则设置...", false);
 
             let _ = SetForegroundWindow(self.hwnd);
             let cmd = TrackPopupMenu(
@@ -2165,6 +2171,10 @@ impl ZoneCtx {
                         island_window::update_desktop_zone_config(self.cfg.clone());
                         self.render();
                     }
+                }
+                MENU_ZONE_HIDE => {
+                    self.cfg.visible = false;
+                    island_window::update_desktop_zone_config(self.cfg.clone());
                 }
                 MENU_ZONE_ADD_CUSTOM => {
                     island_window::add_custom_desktop_zone("自定义分区".into());

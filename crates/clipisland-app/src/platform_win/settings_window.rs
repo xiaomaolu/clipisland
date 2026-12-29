@@ -1,11 +1,13 @@
 use crate::kubai_icons::KubaiIcon;
 use crate::platform_win::dwm::{apply_window_material, is_system_dark_mode};
 use crate::platform_win::widget_detail_view::{self, WM_WIDGET_DETAIL_ACTION};
+use crate::platform_win::zone_editor_view::{self, WM_ZONE_EDITOR_ACTION};
 use crate::platform_win::hotkey::{format_hotkey_from_vk, HotkeyRegistrationStatus};
 use crate::platform_win::icons;
 use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
 use crate::ui_model::{format_bytes, ThemePalette, UiRadius};
 use clipisland_core::config::{AppConfig, IslandPillMode, LayoutMode, ThemeMode, TriggerConfig};
+use clipisland_core::desktop_zones::DesktopZonesConfig;
 use clipisland_core::model::PerfSnapshot;
 use clipisland_core::notifications::NotificationListenerStatus;
 use clipisland_core::updater::{UpdateState, CURRENT_VERSION};
@@ -1119,6 +1121,7 @@ pub fn close_settings_window() {
     let existing = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
     if let Some(hwnd) = existing {
         widget_detail_view::close(hwnd);
+        zone_editor_view::close(hwnd);
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -1282,6 +1285,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 });
                 let _ = InvalidateRect(hwnd, None, false);
                 widget_detail_view::sync_bounds(hwnd);
+                zone_editor_view::sync_bounds(hwnd);
             }
             LRESULT(0)
         }
@@ -1316,6 +1320,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
             });
             widget_detail_view::sync_bounds(hwnd);
+            zone_editor_view::sync_bounds(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -1443,6 +1448,11 @@ unsafe extern "system" fn settings_wnd_proc(
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
+            if vk == VK_ESCAPE.0 as u32 && zone_editor_view::is_open() {
+                zone_editor_view::close(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
             let mut handled = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
@@ -1498,6 +1508,8 @@ unsafe extern "system" fn settings_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let mut pending_launch: Option<WidgetLaunch> = None;
             let mut pending_close_detail = false;
+            let mut pending_close_zone_editor = false;
+            let mut pending_zone_editor: Option<(DesktopZonesConfig, bool)> = None;
 
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref mut st) = *slot.borrow_mut() {
@@ -1546,6 +1558,9 @@ unsafe extern "system" fn settings_wnd_proc(
                             if widget_detail_view::is_open() {
                                 pending_close_detail = true;
                             }
+                            if zone_editor_view::is_open() {
+                                pending_close_zone_editor = true;
+                            }
                             st.tab = SettingsTab::About;
                             st.hover_widget = None;
                             let _ = InvalidateRect(hwnd, None, false);
@@ -1554,6 +1569,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         if let Some(next_tab) = sidebar_tab_at(y) {
                             if widget_detail_view::is_open() {
                                 pending_close_detail = true;
+                            }
+                            if zone_editor_view::is_open() {
+                                pending_close_zone_editor = true;
                             }
                             st.tab = next_tab;
                             st.hover_widget = None;
@@ -1797,6 +1815,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                     LPARAM(0),
                                 );
                             }
+                            7 => {
+                                pending_zone_editor = Some((
+                                    st.config.desktop_zones.clone(),
+                                    resolve_dark(&st.config),
+                                ));
+                            }
                             _ => {}
                         },
                         SettingsTab::Notifications => match row {
@@ -1982,9 +2006,31 @@ unsafe extern "system" fn settings_wnd_proc(
             if pending_close_detail {
                 widget_detail_view::close(hwnd);
             }
+            if pending_close_zone_editor {
+                zone_editor_view::close(hwnd);
+            }
+            if let Some((cfg, dark)) = pending_zone_editor {
+                zone_editor_view::open(hwnd, cfg, dark, SIDEBAR_W);
+            }
             if let Some(launch) = pending_launch {
                 apply_widget_launch(hwnd, launch);
             }
+            LRESULT(0)
+        }
+        WM_ZONE_EDITOR_ACTION => {
+            if wparam.0 == 1 {
+                if let Some(mut cfg) = zone_editor_view::take_save_request() {
+                    cfg.normalize();
+                    SETTINGS_WIN.with(|slot| {
+                        if let Some(st) = slot.borrow_mut().as_mut() {
+                            st.config.desktop_zones = cfg;
+                            push_config_update(st);
+                        }
+                    });
+                }
+            }
+            zone_editor_view::close(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_WIDGET_DETAIL_ACTION => {
@@ -2036,11 +2082,13 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_CLOSE => {
             widget_detail_view::close(hwnd);
+            zone_editor_view::close(hwnd);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
             widget_detail_view::close(hwnd);
+            zone_editor_view::close(hwnd);
             SETTINGS_WIN.with(|slot| {
                 if let Some(mut st) = slot.borrow_mut().take() {
                     set_hotkey_recording(&mut st, None);
@@ -2981,7 +3029,7 @@ fn paint_settings(st: &SettingsState) {
                     cr,
                     62.0,
                     "启用桌面智能分区",
-                    "自动按「常用应用 / 文档资料 / 图片素材 / 文件夹与其它」归拢桌面，不移动原文件",
+                    "自动按已配置的分区与规则归拢桌面；显示哪些分区、增删分区、纳入规则均可自定义，不移动原文件",
                     st.config.desktop_zones.enabled,
                     &b_ink1,
                     &b_ink3,
@@ -3061,7 +3109,7 @@ fn paint_settings(st: &SettingsState) {
                     cr,
                     342.0,
                     "重置默认 4 分区布局",
-                    "将常用应用、文档资料、图片素材、文件夹与其它恢复默认位置并展开",
+                    "将默认分区恢复默认位置并展开（保留自定义分区与规则）",
                     "立即重置",
                     &b_ink1,
                     &b_ink3,
@@ -3077,6 +3125,20 @@ fn paint_settings(st: &SettingsState) {
                     "紧急恢复系统原生桌面图标",
                     "如系统桌面图标被隐藏，点击立即强制恢复显示",
                     "立即恢复",
+                    &b_ink1,
+                    &b_ink3,
+                    &b_hair,
+                    &b_accent,
+                );
+                draw_value_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    454.0,
+                    "管理分区与纳入规则",
+                    "选择显示哪些分区、增删分区、选择预设或自定义扩展名/关键词规则",
+                    "打开管理",
                     &b_ink1,
                     &b_ink3,
                     &b_hair,
