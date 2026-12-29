@@ -814,6 +814,9 @@ pub struct IslandUiModel {
     /// Live dynamic telemetry text displayed inside the collapsed island pill (e.g. CPU/RAM, NetSpeed, Weather).
     pub pill_live_text: Option<String>,
     pub pill_live_width: f32,
+    /// Minimum collapsed envelope width/height reserved for wide/tall customized hidden-mode edge bars.
+    pub edge_bar_envelope_w: f32,
+    pub edge_bar_envelope_h: f32,
     pub caret_visible: bool,
     pub dark_mode: bool,
     pub bg_opacity_percent: u8,
@@ -867,6 +870,8 @@ impl Default for IslandUiModel {
             toast_message: None,
             pill_live_text: None,
             pill_live_width: Self::PILL_ICON_WIDTH as f32,
+            edge_bar_envelope_w: 0.0,
+            edge_bar_envelope_h: 0.0,
             caret_visible: true,
             dark_mode: false,
             bg_opacity_percent: 100,
@@ -1324,27 +1329,30 @@ impl IslandUiModel {
         } else {
             Self::PILL_ICON_WIDTH as f32
         };
-        if self.anim.notif_banner_target > 0.5 || self.anim.notif_banner_t > 0.002 {
-            return (
+        let (w, h) = if self.anim.notif_banner_target > 0.5 || self.anim.notif_banner_t > 0.002 {
+            (
                 (Self::PILL_NOTIF_WIDTH as f32).max(base_w),
                 Self::PILL_NOTIF_HEIGHT as f32,
-            );
-        }
-        if self.anim.toast_target > 0.5 || self.anim.toast_t > 0.002 {
-            return (
+            )
+        } else if self.anim.toast_target > 0.5 || self.anim.toast_t > 0.002 {
+            (
                 (Self::PILL_TOAST_WIDTH as f32).max(base_w),
                 Self::PILL_HEIGHT as f32 + 2.0,
-            );
-        }
-        if self.anim.pill_hover_target > 0.5 || self.anim.pill_hover_t > 0.002 {
+            )
+        } else if self.anim.pill_hover_target > 0.5 || self.anim.pill_hover_t > 0.002 {
             let hover_w = if has_live {
                 base_w + 8.0
             } else {
                 Self::PILL_HOVER_WIDTH as f32
             };
-            return (hover_w, Self::PILL_HEIGHT as f32 + 2.0);
-        }
-        (base_w, Self::PILL_HEIGHT as f32)
+            (hover_w, Self::PILL_HEIGHT as f32 + 2.0)
+        } else {
+            (base_w, Self::PILL_HEIGHT as f32)
+        };
+        (
+            w.max(self.edge_bar_envelope_w),
+            h.max(self.edge_bar_envelope_h),
+        )
     }
 
     /// Total layered HWND logical size including shadow margin and optional preview popover.

@@ -788,38 +788,38 @@ fn render_overlay(st: &mut OverlayState) {
             rt.DrawRoundedRectangle(&pill_rr, &b_border, 1.0, stroke);
             icons::draw_brand_mark(&rt, px + 24.0, 22.0, &b_ink1, &b_accent, &b_ink2, stroke);
         } else if st.config.show_edge_bar {
-            let base_w = if st.config.edge_width_px <= 0 {
-                68.0
-            } else {
-                ((st.config.edge_width_px as f32 / scale) * 0.52).clamp(44.0, 82.0)
-            };
+            let base_w = (st.config.edge_bar_width_px as f32).clamp(24.0, 480.0);
+            let base_h = (st.config.edge_bar_height_px as f32).clamp(2.0, 16.0);
+            let bar_col = st.config.edge_bar_rgba(0.96);
+            let glow_col = st.config.edge_bar_rgba(0.28);
             let bx = (anchor_dip - base_w * 0.5).clamp(8.0, (mon_w_dip - base_w - 8.0).max(8.0));
-            // Glow halo + luminous blue top indicator bar
-            if let Some(b_glow) = mk_brush(&rt, [pal.accent[0], pal.accent[1], pal.accent[2], 0.30])
-            {
+            let rad = UiRadius::pill(base_h);
+            if let Some(b_glow) = mk_brush(&rt, glow_col) {
                 let g_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: bx - 5.0,
                         top: 0.5,
                         right: bx + base_w + 5.0,
-                        bottom: 8.5,
+                        bottom: 2.0 + base_h + 2.5,
                     },
-                    radiusX: 4.0,
-                    radiusY: 4.0,
+                    radiusX: rad + 2.0,
+                    radiusY: rad + 2.0,
                 };
                 rt.FillRoundedRectangle(&g_rr, &b_glow);
             }
-            let bar_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: bx,
-                    top: 2.0,
-                    right: bx + base_w,
-                    bottom: 6.2,
-                },
-                radiusX: 2.1,
-                radiusY: 2.1,
-            };
-            rt.FillRoundedRectangle(&bar_rr, &b_accent);
+            if let Some(b_bar) = mk_brush(&rt, bar_col) {
+                let bar_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: bx,
+                        top: 2.0,
+                        right: bx + base_w,
+                        bottom: 2.0 + base_h,
+                    },
+                    radiusX: rad,
+                    radiusY: rad,
+                };
+                rt.FillRoundedRectangle(&bar_rr, &b_bar);
+            }
         }
 
         // 3. Floating Glass Control HUD
@@ -992,14 +992,14 @@ fn render_overlay(st: &mut OverlayState) {
             cursor_r = fw_l - 8.0;
         }
         if !st.config.show_icon {
-            let chip_l = cursor_r - 96.0;
+            let chip_l = cursor_r - 90.0;
             draw_chip(
                 chip_l,
                 cursor_r,
                 if st.config.show_edge_bar {
-                    "蓝条提示: 开"
+                    "提示条: 开"
                 } else {
-                    "蓝条提示: 关"
+                    "提示条: 关"
                 },
                 st.config.show_edge_bar,
                 st.hover == OverlayHit::ToggleBarOrIconOnly,

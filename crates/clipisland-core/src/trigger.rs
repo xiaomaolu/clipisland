@@ -168,8 +168,8 @@ impl EdgeTriggerStateMachine {
         }
 
         // Once the cursor enters the top hot-zone, keep a small vertical exit hysteresis
-        // (+8px) matching the rendered blue edge bar height so 1-4px vertical jitter while
-        // hovering the bar never causes rapid ShowMicroCue <-> HideMicroCue flickering.
+        // (+8px) matching the rendered edge bar height (including taller/wider customized bars)
+        // so 1-4px vertical jitter while hovering the bar never causes rapid flickering.
         let in_edge_with_hysteresis = if edge {
             true
         } else if self.entered_hotzone_at_ms.is_some()
@@ -177,10 +177,23 @@ impl EdgeTriggerStateMachine {
             && !(self.config.show_icon && self.config.icon_only)
         {
             let (left, width) = self.config.edge_bounds(monitor_width);
-            rel_y >= 0
-                && rel_y <= self.config.edge_height_px + 8
-                && monitor_x >= left
-                && monitor_x < left + width
+            let max_y = self
+                .config
+                .edge_height_px
+                .max(if !self.config.show_icon && self.config.show_edge_bar {
+                    self.config.edge_bar_height_px + 2
+                } else {
+                    0
+                })
+                + 8;
+            let in_zone_x = monitor_x >= left && monitor_x < left + width;
+            let in_bar_x = if !self.config.show_icon && self.config.show_edge_bar {
+                let (bl, bw) = self.config.edge_bar_bounds(monitor_width);
+                monitor_x >= bl && monitor_x < bl + bw
+            } else {
+                false
+            };
+            rel_y >= 0 && rel_y <= max_y && (in_zone_x || in_bar_x)
         } else {
             false
         };

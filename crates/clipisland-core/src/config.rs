@@ -97,15 +97,46 @@ impl IslandPillMode {
     }
 }
 
+pub const EDGE_BAR_MIN_WIDTH: i32 = 24;
+pub const EDGE_BAR_MAX_WIDTH: i32 = 480;
+pub const EDGE_BAR_DEFAULT_WIDTH: i32 = 68;
+
+pub const EDGE_BAR_MIN_HEIGHT: i32 = 2;
+pub const EDGE_BAR_MAX_HEIGHT: i32 = 16;
+pub const EDGE_BAR_DEFAULT_HEIGHT: i32 = 4;
+
+pub const EDGE_BAR_DEFAULT_COLOR: &str = "#3D91FF";
+
+fn default_edge_bar_width() -> i32 {
+    EDGE_BAR_DEFAULT_WIDTH
+}
+
+fn default_edge_bar_height() -> i32 {
+    EDGE_BAR_DEFAULT_HEIGHT
+}
+
+fn default_edge_bar_color() -> String {
+    EDGE_BAR_DEFAULT_COLOR.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TriggerConfig {
     /// Independent of edge activation. With both disabled only explicit commands open the island.
     pub show_icon: bool,
-    /// When `show_icon` is false, keep a sleek translucent electric-blue top-edge bar
+    /// When `show_icon` is false, keep a sleek translucent top-edge bar
     /// (click-through, with hover/dwell animation) so the user always knows where ClipIsland sits.
     #[serde(default = "default_true")]
     pub show_edge_bar: bool,
+    /// Visual length of the hidden-mode top-edge indicator bar in logical DIPs (`24..=480`).
+    #[serde(default = "default_edge_bar_width")]
+    pub edge_bar_width_px: i32,
+    /// Visual thickness/height of the hidden-mode top-edge indicator bar in logical DIPs (`2..=16`).
+    #[serde(default = "default_edge_bar_height")]
+    pub edge_bar_height_px: i32,
+    /// Hex color (`#RRGGBB`) of the hidden-mode top-edge indicator bar.
+    #[serde(default = "default_edge_bar_color")]
+    pub edge_bar_color: String,
     pub icon_only: bool,
     /// Live telemetry / dynamic data shown on the collapsed island pill.
     #[serde(default)]
@@ -142,17 +173,48 @@ impl TriggerConfig {
         (left, span)
     }
 
+    /// Returns `(left_px, bar_w_px)` of the visual indicator bar centered on `anchor`.
+    pub fn edge_bar_bounds(&self, width: i32) -> (i32, i32) {
+        let w = width.max(1);
+        let bar_w = self
+            .edge_bar_width_px
+            .clamp(EDGE_BAR_MIN_WIDTH, EDGE_BAR_MAX_WIDTH)
+            .min(w);
+        let left = (self.anchor(w) - bar_w / 2).clamp(0, w - bar_w);
+        (left, bar_w)
+    }
+
+    /// Resolves `edge_bar_color` into `[r, g, b, alpha]` floats (`0.0..=1.0`).
+    pub fn edge_bar_rgba(&self, alpha: f32) -> [f32; 4] {
+        crate::widgets::hex_to_rgba(&self.edge_bar_color, [0.239, 0.569, 1.0], alpha)
+    }
+
     pub fn edge_contains(&self, x: i32, y: i32, width: i32) -> bool {
         if self.show_icon && self.icon_only {
             return false;
         }
         let (left, span) = self.edge_bounds(width);
         let h = self.edge_height_px.clamp(1, 32);
-        (left..left + span).contains(&x) && (0..h).contains(&y)
+        if (left..left + span).contains(&x) && (0..h).contains(&y) {
+            return true;
+        }
+        // When the hidden-mode indicator bar is visible and configured wider/taller than the raw
+        // hot-zone, hovering directly over the visible indicator bar itself also counts.
+        if !self.show_icon && self.show_edge_bar {
+            let (bar_left, bar_w) = self.edge_bar_bounds(width);
+            let bar_hit_h = self
+                .edge_bar_height_px
+                .clamp(EDGE_BAR_MIN_HEIGHT, EDGE_BAR_MAX_HEIGHT)
+                + 3;
+            if (bar_left..bar_left + bar_w).contains(&x) && (0..bar_hit_h).contains(&y) {
+                return true;
+            }
+        }
+        false
     }
 
     /// True when the collapsed window has a visible presence (either the Dynamic Island pill
-    /// or the hidden-mode blue top-edge indicator bar).
+    /// or the hidden-mode top-edge indicator bar).
     pub fn has_visible_collapsed_surface(&self) -> bool {
         self.show_icon || self.show_edge_bar
     }
@@ -164,6 +226,9 @@ impl Default for TriggerConfig {
             enabled: true,
             show_icon: true,
             show_edge_bar: true,
+            edge_bar_width_px: EDGE_BAR_DEFAULT_WIDTH,
+            edge_bar_height_px: EDGE_BAR_DEFAULT_HEIGHT,
+            edge_bar_color: EDGE_BAR_DEFAULT_COLOR.to_string(),
             icon_only: false,
             pill_mode: IslandPillMode::SysMonitor,
             anchor_percent: 50,
@@ -425,6 +490,18 @@ impl AppConfig {
         self.trigger.anchor_percent = self.trigger.anchor_percent.clamp(0, 100);
         self.trigger.edge_width_px = self.trigger.edge_width_px.clamp(0, 16384);
         self.trigger.edge_height_px = self.trigger.edge_height_px.clamp(2, 16);
+        self.trigger.edge_bar_width_px = self
+            .trigger
+            .edge_bar_width_px
+            .clamp(EDGE_BAR_MIN_WIDTH, EDGE_BAR_MAX_WIDTH);
+        self.trigger.edge_bar_height_px = self
+            .trigger
+            .edge_bar_height_px
+            .clamp(EDGE_BAR_MIN_HEIGHT, EDGE_BAR_MAX_HEIGHT);
+        self.trigger.edge_bar_color = crate::widgets::normalize_hex_color(
+            &self.trigger.edge_bar_color,
+            EDGE_BAR_DEFAULT_COLOR,
+        );
         self.trigger.dwell_ms = self.trigger.dwell_ms.clamp(0, 500);
         self.trigger.auto_hide_ms = self.trigger.auto_hide_ms.clamp(100, 1500);
 
@@ -501,5 +578,38 @@ mod tests {
         let legacy: AppearanceConfig =
             serde_json::from_str(r#"{"theme":"light"}"#).expect("parse legacy appearance");
         assert_eq!(legacy.bg_opacity_percent, 100);
+    }
+
+    #[test]
+    fn edge_bar_size_and_color_default_clamp_and_parse_cleanly() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.trigger.edge_bar_width_px, EDGE_BAR_DEFAULT_WIDTH);
+        assert_eq!(cfg.trigger.edge_bar_height_px, EDGE_BAR_DEFAULT_HEIGHT);
+        assert_eq!(cfg.trigger.edge_bar_color, EDGE_BAR_DEFAULT_COLOR);
+
+        // Legacy JSON missing edge_bar_* fields deserializes to crisp defaults
+        let legacy: TriggerConfig =
+            serde_json::from_str(r#"{"show_icon":false,"show_edge_bar":true}"#)
+                .expect("parse legacy trigger");
+        assert_eq!(legacy.edge_bar_width_px, EDGE_BAR_DEFAULT_WIDTH);
+        assert_eq!(legacy.edge_bar_height_px, EDGE_BAR_DEFAULT_HEIGHT);
+        assert_eq!(legacy.edge_bar_color, EDGE_BAR_DEFAULT_COLOR);
+
+        cfg.trigger.edge_bar_width_px = 9999;
+        cfg.trigger.edge_bar_height_px = 0;
+        cfg.trigger.edge_bar_color = "not-a-color".to_string();
+        cfg.normalize();
+        assert_eq!(cfg.trigger.edge_bar_width_px, EDGE_BAR_MAX_WIDTH);
+        assert_eq!(cfg.trigger.edge_bar_height_px, EDGE_BAR_MIN_HEIGHT);
+        assert_eq!(cfg.trigger.edge_bar_color, EDGE_BAR_DEFAULT_COLOR);
+
+        cfg.trigger.edge_bar_color = "#10b981".to_string();
+        cfg.normalize();
+        assert_eq!(cfg.trigger.edge_bar_color, "#10B981");
+        let rgba = cfg.trigger.edge_bar_rgba(0.8);
+        assert!((rgba[0] - 16.0 / 255.0).abs() < 0.01);
+        assert!((rgba[1] - 185.0 / 255.0).abs() < 0.01);
+        assert!((rgba[2] - 129.0 / 255.0).abs() < 0.01);
+        assert!((rgba[3] - 0.8).abs() < 0.001);
     }
 }
