@@ -31,6 +31,10 @@ pub struct EdgeTriggerStateMachine {
     rdp_active: bool,
     preview_pinned: bool,
     search_focused: bool,
+    /// True when expanded explicitly (global hotkey, tray click, or pill click) rather than
+    /// via top-edge hover; suppresses cursor-leave auto-collapse so moving the mouse toward the
+    /// newly opened panel never closes it unexpectedly.
+    explicit_open: bool,
 }
 
 impl EdgeTriggerStateMachine {
@@ -46,6 +50,7 @@ impl EdgeTriggerStateMachine {
             rdp_active: false,
             preview_pinned: false,
             search_focused: false,
+            explicit_open: false,
         }
     }
 
@@ -65,10 +70,24 @@ impl EdgeTriggerStateMachine {
         self.visibility
     }
 
+    pub fn is_explicit_open(&self) -> bool {
+        self.visibility == IslandVisibility::Expanded && self.explicit_open
+    }
+
     pub fn set_visibility(&mut self, visibility: IslandVisibility) {
         self.visibility = visibility;
         self.entered_hotzone_at_ms = None;
         self.left_island_at_ms = None;
+        self.explicit_open = false;
+    }
+
+    /// Transitions to Expanded while recording whether the open was explicit (hotkey / click)
+    /// or hover-driven (top edge dwell / flick).
+    pub fn set_expanded_explicit(&mut self, explicit: bool) {
+        self.visibility = IslandVisibility::Expanded;
+        self.entered_hotzone_at_ms = None;
+        self.left_island_at_ms = None;
+        self.explicit_open = explicit;
     }
 
     pub fn set_environment(&mut self, fullscreen_active: bool, rdp_active: bool) {
@@ -130,7 +149,7 @@ impl EdgeTriggerStateMachine {
         let edge = self.config.edge_contains(monitor_x, rel_y, monitor_width);
         // Auto-hide tracking when expanded
         if self.visibility == IslandVisibility::Expanded {
-            if inside_island_bounds || (self.config.enabled && edge) {
+            if self.explicit_open || inside_island_bounds || (self.config.enabled && edge) {
                 self.left_island_at_ms = None;
             } else if !self.preview_pinned && !self.search_focused {
                 let left_at = *self.left_island_at_ms.get_or_insert(now_ms);
@@ -171,6 +190,7 @@ impl EdgeTriggerStateMachine {
             // Fast upward flick triggers immediately without waiting for dwell
             if edge && self.config.flick_enabled && velocity_up >= self.config.flick_velocity_px_per_sec {
                 self.visibility = IslandVisibility::Expanded;
+                self.explicit_open = false;
                 self.entered_hotzone_at_ms = None;
                 return TriggerAction::Expand { monitor_x };
             }
@@ -178,6 +198,7 @@ impl EdgeTriggerStateMachine {
             if let Some(entered) = self.entered_hotzone_at_ms {
                 if now_ms.saturating_sub(entered) >= self.config.dwell_ms {
                     self.visibility = IslandVisibility::Expanded;
+                    self.explicit_open = false;
                     self.entered_hotzone_at_ms = None;
                     return TriggerAction::Expand { monitor_x };
                 }
@@ -186,6 +207,7 @@ impl EdgeTriggerStateMachine {
                 self.entered_hotzone_at_ms = Some(now_ms);
                 if self.config.dwell_ms == 0 {
                     self.visibility = IslandVisibility::Expanded;
+                    self.explicit_open = false;
                     self.entered_hotzone_at_ms = None;
                     TriggerAction::Expand { monitor_x }
                 } else {
@@ -207,13 +229,15 @@ impl EdgeTriggerStateMachine {
                 if let Some(entered) = self.entered_hotzone_at_ms {
                     if now_ms.saturating_sub(entered) >= self.config.dwell_ms {
                         self.visibility = IslandVisibility::Expanded;
+                        self.explicit_open = false;
                         self.entered_hotzone_at_ms = None;
                         return TriggerAction::Expand { monitor_x };
                     }
                 }
             }
         } else if let Some(left_at) = self.left_island_at_ms {
-            if !self.preview_pinned
+            if !self.explicit_open
+                && !self.preview_pinned
                 && !self.search_focused
                 && now_ms.saturating_sub(left_at) >= self.config.auto_hide_ms
             {
@@ -353,5 +377,25 @@ mod tests {
         // Moving clearly away (y=24) cleanly hides micro-cue
         assert_eq!(sm.on_cursor_move(500, 24, 1920, false, 160), TriggerAction::HideMicroCue);
         assert_eq!(sm.dwell_progress(160), 0.0);
+    }
+
+    #[test]
+    fn explicit_hotkey_expand_does_not_collapse_on_cursor_move_outside() {
+        let mut sm = EdgeTriggerStateMachine::new(TriggerConfig::default());
+        sm.set_expanded_explicit(true);
+        assert!(sm.is_explicit_open());
+
+        // Moving mouse anywhere outside island bounds must NOT start auto-hide or collapse
+        assert_eq!(sm.on_cursor_move(900, 600, 1920, false, 100), TriggerAction::None);
+        assert_eq!(sm.on_cursor_move(910, 580, 1920, false, 600), TriggerAction::None);
+        assert_eq!(sm.on_tick(910, 2_000), TriggerAction::None);
+        assert_eq!(sm.visibility(), IslandVisibility::Expanded);
+
+        // Collapsing resets explicit_open so subsequent edge hovers still auto-hide normally
+        sm.set_visibility(IslandVisibility::Pill);
+        assert!(!sm.is_explicit_open());
+        sm.set_expanded_explicit(false);
+        assert_eq!(sm.on_cursor_move(900, 600, 1920, false, 2_100), TriggerAction::None);
+        assert_eq!(sm.on_tick(900, 2_600), TriggerAction::CollapseToPill);
     }
 }

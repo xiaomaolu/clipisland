@@ -6,6 +6,20 @@ use std::path::Path;
 const FILETIME_UNIX_EPOCH_DIFF_SECS: i64 = 11_644_473_600;
 const FILETIME_TICKS_PER_MS: i64 = 10_000;
 
+/// Visual and interaction role of a notification row when duplicate stacking is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotificationRowRole {
+    /// Standalone notification (`repeat_count == 1`).
+    #[default]
+    Single,
+    /// Collapsed group header (`repeat_count > 1`; clicking expands its individual notifications).
+    CollapsedGroup,
+    /// Expanded group header (`repeat_count > 1`; clicking collapses it back into one stacked row).
+    ExpandedGroupHeader,
+    /// Individual notification displayed underneath an expanded group header.
+    ExpandedGroupChild,
+}
+
 /// One captured Windows system notification (or synthetic local test notification).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemNotification {
@@ -32,6 +46,8 @@ pub struct SystemNotification {
     pub repeat_count: usize,
     /// All underlying notification IDs belonging to this card (for group read/dismiss).
     pub grouped_ids: Vec<i64>,
+    /// Stacking role for UI rendering and click behavior (expand/collapse vs copy single).
+    pub stack_role: NotificationRowRole,
 }
 
 impl SystemNotification {
@@ -45,6 +61,19 @@ impl SystemNotification {
             let body = flatten_whitespace(&self.body).to_ascii_lowercase();
             format!("{app}\x1f{body}")
         }
+    }
+
+    /// True when clicking this row should toggle expanding/collapsing its folded notifications.
+    pub fn is_group_header(&self) -> bool {
+        matches!(
+            self.stack_role,
+            NotificationRowRole::CollapsedGroup | NotificationRowRole::ExpandedGroupHeader
+        )
+    }
+
+    /// True when this row is an expanded child item underneath an expanded group header.
+    pub fn is_group_child(&self) -> bool {
+        self.stack_role == NotificationRowRole::ExpandedGroupChild
     }
 
     /// Returns all IDs represented by this notification card (always non-empty).
@@ -530,6 +559,7 @@ pub fn read_wpn_notifications(
             read: false,
             repeat_count: 1,
             grouped_ids: vec![id],
+            stack_role: NotificationRowRole::Single,
         });
     }
     Ok(out)
@@ -659,6 +689,7 @@ impl NotificationFeed {
             read: false,
             repeat_count: 1,
             grouped_ids: vec![id],
+            stack_role: NotificationRowRole::Single,
         };
         self.items.insert(0, item.clone());
         self.items
@@ -704,31 +735,75 @@ impl NotificationFeed {
         query: &str,
         group_duplicates: bool,
     ) -> Vec<SystemNotification> {
+        self.filtered_grouped_with_expanded(unread_only, query, group_duplicates, &HashSet::new())
+    }
+
+    /// Returns filtered notifications with duplicate stacking and optional inline expansion for
+    /// any group whose `dedup_key()` is present in `expanded_keys`.
+    pub fn filtered_grouped_with_expanded(
+        &self,
+        unread_only: bool,
+        query: &str,
+        group_duplicates: bool,
+        expanded_keys: &HashSet<String>,
+    ) -> Vec<SystemNotification> {
         let raw = self.filtered(unread_only, query);
         if !group_duplicates {
-            return raw;
+            return raw
+                .into_iter()
+                .map(|mut n| {
+                    n.repeat_count = 1;
+                    n.grouped_ids = vec![n.id];
+                    n.stack_role = NotificationRowRole::Single;
+                    n
+                })
+                .collect();
         }
-        let mut out: Vec<SystemNotification> = Vec::with_capacity(raw.len());
+        let mut groups: Vec<(String, Vec<SystemNotification>)> = Vec::new();
         let mut index_by_key: HashMap<String, usize> = HashMap::new();
         for item in raw {
             let key = item.dedup_key();
             if let Some(&idx) = index_by_key.get(&key) {
-                let rep = &mut out[idx];
-                rep.repeat_count = rep.repeat_count.saturating_add(1);
-                rep.grouped_ids.push(item.id);
-                if !item.read {
-                    rep.read = false;
-                }
-                if rep.otp_code.is_none() && item.otp_code.is_some() {
-                    rep.otp_code = item.otp_code;
-                }
+                groups[idx].1.push(item);
             } else {
-                let idx = out.len();
-                let mut rep = item;
-                rep.repeat_count = 1;
-                rep.grouped_ids = vec![rep.id];
-                out.push(rep);
-                index_by_key.insert(key, idx);
+                let idx = groups.len();
+                index_by_key.insert(key.clone(), idx);
+                groups.push((key, vec![item]));
+            }
+        }
+
+        let mut out: Vec<SystemNotification> = Vec::with_capacity(groups.len());
+        for (key, members) in groups {
+            if members.len() <= 1 {
+                if let Some(mut single) = members.into_iter().next() {
+                    single.repeat_count = 1;
+                    single.grouped_ids = vec![single.id];
+                    single.stack_role = NotificationRowRole::Single;
+                    out.push(single);
+                }
+                continue;
+            }
+            let is_expanded = expanded_keys.contains(&key);
+            let mut header = members[0].clone();
+            header.repeat_count = members.len();
+            header.grouped_ids = members.iter().map(|m| m.id).collect();
+            header.read = members.iter().all(|m| m.read);
+            if header.otp_code.is_none() {
+                header.otp_code = members.iter().find_map(|m| m.otp_code.clone());
+            }
+            header.stack_role = if is_expanded {
+                NotificationRowRole::ExpandedGroupHeader
+            } else {
+                NotificationRowRole::CollapsedGroup
+            };
+            out.push(header);
+            if is_expanded {
+                for mut child in members {
+                    child.repeat_count = 1;
+                    child.grouped_ids = vec![child.id];
+                    child.stack_role = NotificationRowRole::ExpandedGroupChild;
+                    out.push(child);
+                }
             }
         }
         out
@@ -936,5 +1011,54 @@ mod tests {
         assert!(feed.dismiss_ids(&grouped[0].grouped_ids));
         assert_eq!(feed.items().len(), 1);
         assert_eq!(feed.items()[0].app_name, "飞书");
+    }
+
+    #[test]
+    fn expands_and_collapses_grouped_notifications_and_dismisses_single_child() {
+        let mut feed = NotificationFeed::new(60);
+        feed.push_local("Antigravity", "", "Agent finished: task 1", 1_000);
+        feed.push_local("Antigravity", "", "Agent finished: task 2", 2_000);
+        feed.push_local("Antigravity", "任务完成", "读一下 介绍", 3_000);
+        feed.push_local("Antigravity", "任务完成", "帮我整理个制作思路", 4_000);
+        feed.push_local("Antigravity", "任务完成", "UI 还要再优化一下", 5_000);
+        feed.push_local("飞书", "项目通知", "构建成功", 3_500);
+
+        let collapsed = feed.filtered_grouped(false, "", true);
+        assert_eq!(collapsed[0].stack_role, NotificationRowRole::CollapsedGroup);
+        assert_eq!(collapsed[0].repeat_count, 3);
+        let group_key = collapsed[0].dedup_key();
+
+        let mut expanded = HashSet::new();
+        expanded.insert(group_key.clone());
+        let rows = feed.filtered_grouped_with_expanded(false, "", true, &expanded);
+        assert_eq!(rows[0].stack_role, NotificationRowRole::ExpandedGroupHeader);
+        assert_eq!(rows[0].repeat_count, 3);
+        assert_eq!(rows[1].stack_role, NotificationRowRole::ExpandedGroupChild);
+        assert_eq!(rows[1].body, "UI 还要再优化一下");
+        assert_eq!(rows[1].grouped_ids.len(), 1);
+        assert_eq!(rows[2].stack_role, NotificationRowRole::ExpandedGroupChild);
+        assert_eq!(rows[2].body, "帮我整理个制作思路");
+        assert_eq!(rows[3].stack_role, NotificationRowRole::ExpandedGroupChild);
+        assert_eq!(rows[3].body, "读一下 介绍");
+
+        // Marking a single child read only marks that one child read
+        assert!(feed.mark_read_ids(&rows[1].effective_ids()));
+        let rows_after_read = feed.filtered_grouped_with_expanded(false, "", true, &expanded);
+        assert!(rows_after_read[1].read);
+        assert!(!rows_after_read[2].read);
+        assert!(!rows_after_read[0].read, "header stays unread while sibling children are unread");
+
+        // Dismissing a single child shrinks group from 3 -> 2
+        assert!(feed.dismiss_ids(&rows[1].effective_ids()));
+        let rows_two = feed.filtered_grouped_with_expanded(false, "", true, &expanded);
+        assert_eq!(rows_two[0].stack_role, NotificationRowRole::ExpandedGroupHeader);
+        assert_eq!(rows_two[0].repeat_count, 2);
+
+        // Dismissing one more leaves a standalone Single item (no redundant group header)
+        assert!(feed.dismiss_ids(&rows_two[1].effective_ids()));
+        let rows_one = feed.filtered_grouped_with_expanded(false, "", true, &expanded);
+        let remaining = rows_one.iter().find(|r| r.title == "任务完成").unwrap();
+        assert_eq!(remaining.stack_role, NotificationRowRole::Single);
+        assert_eq!(remaining.repeat_count, 1);
     }
 }

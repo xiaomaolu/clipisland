@@ -93,6 +93,7 @@ pub enum RowAction {
 pub enum HoverTarget {
     #[default]
     None,
+    HeaderClipboard,
     HeaderShelf,
     HeaderNotifications,
     HeaderPause,
@@ -684,6 +685,7 @@ pub struct IslandUiModel {
     pub selected_index: usize,
     pub scroll_offset: usize,
     pub notifications: Vec<SystemNotification>,
+    pub expanded_notif_groups: HashSet<String>,
     pub unread_notifications: usize,
     pub notif_selected_index: usize,
     pub notif_scroll_offset: usize,
@@ -736,6 +738,7 @@ impl Default for IslandUiModel {
             selected_index: 0,
             scroll_offset: 0,
             notifications: Vec::new(),
+            expanded_notif_groups: HashSet::new(),
             unread_notifications: 0,
             notif_selected_index: 0,
             notif_scroll_offset: 0,
@@ -785,13 +788,13 @@ impl IslandUiModel {
 
     /// Vertical list island geometry
     pub const EXPANDED_WIDTH: i32 = 424;
-    pub const EXPANDED_HEIGHT: i32 = 528;
+    pub const EXPANDED_HEIGHT: i32 = 560;
     pub const PREVIEW_WIDTH: i32 = 392;
     pub const PREVIEW_GAP: i32 = 10;
 
     /// Horizontal panoramic card-shelf island geometry (4 rich cards side-by-side)
     pub const HORIZ_EXPANDED_WIDTH: i32 = 900;
-    pub const HORIZ_EXPANDED_HEIGHT: i32 = 278;
+    pub const HORIZ_EXPANDED_HEIGHT: i32 = 310;
     pub const HORIZ_VISIBLE_CARDS: usize = 4;
     pub const HORIZ_CARD_PAD_X: f32 = 15.0;
     pub const HORIZ_CARD_GAP: f32 = 10.0;
@@ -799,9 +802,10 @@ impl IslandUiModel {
     pub const HORIZ_PREVIEW_WIDTH: i32 = 560;
     pub const HORIZ_PREVIEW_HEIGHT: i32 = 340;
 
-    pub const HEADER_HEIGHT: f32 = 48.0;
+    pub const HEADER_HEIGHT: f32 = 44.0;
     pub const BANNER_HEIGHT: f32 = 32.0;
-    pub const FILTER_HEIGHT: f32 = 38.0;
+    pub const TOOLBAR_HEIGHT: f32 = 40.0;
+    pub const FILTER_HEIGHT: f32 = 34.0;
     pub const FOOTER_HEIGHT: f32 = 36.0;
     pub const ROW_HEIGHT: f32 = 62.0;
 
@@ -881,17 +885,35 @@ impl IslandUiModel {
         self.undo_banner_active || paused || fullscreen || self.batch_mode
     }
 
-    pub fn list_top_y(&self, paused: bool, fullscreen: bool) -> f32 {
+    /// Top Y of the view-specific toolbar (Vertical Row 2: search + contextual tools).
+    pub fn toolbar_top_y(&self, paused: bool, fullscreen: bool) -> f32 {
         let banner = if self.has_status_banner(paused, fullscreen) {
             Self::BANNER_HEIGHT
         } else {
             0.0
         };
+        Self::HEADER_HEIGHT + banner
+    }
+
+    /// Top Y of the filter strip (Vertical Row 3 for Clipboard/Notifications; Horizontal Row 2 for all views).
+    pub fn filter_top_y(&self, paused: bool, fullscreen: bool) -> f32 {
+        let base = self.toolbar_top_y(paused, fullscreen);
         if self.is_horizontal() {
-            // In horizontal mode, search + filter tabs share the single top header row!
-            Self::HEADER_HEIGHT + banner
+            base
         } else {
-            Self::HEADER_HEIGHT + banner + Self::FILTER_HEIGHT
+            base + Self::TOOLBAR_HEIGHT
+        }
+    }
+
+    pub fn list_top_y(&self, paused: bool, fullscreen: bool) -> f32 {
+        let base = self.toolbar_top_y(paused, fullscreen);
+        if self.is_horizontal() {
+            base + Self::FILTER_HEIGHT
+        } else if self.is_shelf_view() {
+            // Shelf view shows its status + Drag-All / Clear toolbar and needs no filter strip.
+            base + Self::TOOLBAR_HEIGHT
+        } else {
+            base + Self::TOOLBAR_HEIGHT + Self::FILTER_HEIGHT
         }
     }
 
@@ -1213,6 +1235,33 @@ impl IslandUiModel {
         self.notifications.get(self.notif_selected_index)
     }
 
+    /// Toggles inline expand/collapse state for a grouped notification stack key.
+    /// Returns `true` when the group is now expanded.
+    pub fn toggle_notif_group_expanded(&mut self, key: &str) -> bool {
+        if !self.expanded_notif_groups.remove(key) {
+            self.expanded_notif_groups.insert(key.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ensures that after expanding a notification group at `header_idx`, the header and at least
+    /// two child rows (or all children if fewer) are immediately visible in the viewport.
+    pub fn ensure_notif_group_visible(&mut self, header_idx: usize, child_count: usize) {
+        let vis = self.visible_rows().max(1);
+        if self.notifications.is_empty() || vis <= 1 {
+            return;
+        }
+        let peek = child_count.min(2).min(vis.saturating_sub(1));
+        let desired_last = (header_idx + peek).min(self.notifications.len().saturating_sub(1));
+        if desired_last >= self.notif_scroll_offset + vis {
+            let max_off = self.notifications.len().saturating_sub(vis);
+            let next = (desired_last + 1).saturating_sub(vis).min(header_idx).min(max_off);
+            self.notif_scroll_offset = next;
+        }
+    }
+
     pub fn move_notif_selection(&mut self, delta: isize) {
         if self.notifications.is_empty() {
             self.notif_selected_index = 0;
@@ -1441,6 +1490,7 @@ impl IslandUiModel {
     /// Returns a concise Chinese tooltip label for hoverable header toolbar buttons.
     pub fn header_tooltip_text(target: HoverTarget, paused: bool) -> Option<&'static str> {
         match target {
+            HoverTarget::HeaderClipboard => Some("剪贴板历史"),
             HoverTarget::HeaderShelf => Some("临时文件中转站 · 拖入文件暂存"),
             HoverTarget::HeaderNotifications => Some("系统消息通知中心"),
             HoverTarget::HeaderPause => Some(if paused {
@@ -1694,6 +1744,7 @@ mod tests {
                 read: false,
                 repeat_count: 1,
                 grouped_ids: vec![id],
+                stack_role: clipisland_core::notifications::NotificationRowRole::Single,
             })
             .collect();
         ui.clamp_notif_selection();
@@ -1705,6 +1756,16 @@ mod tests {
         assert_eq!(ui.notif_scroll_offset, 0);
         ui.move_notif_selection(-1);
         assert_eq!(ui.notif_selected_index, 9);
+
+        // Expanding a group near the bottom nudges scroll so children are immediately visible
+        assert!(ui.toggle_notif_group_expanded("antigravity\x1ftask"));
+        assert!(!ui.toggle_notif_group_expanded("antigravity\x1ftask"));
+        ui.notif_scroll_offset = 0;
+        let vis = ui.visible_rows();
+        let bottom_header = vis.saturating_sub(1);
+        ui.ensure_notif_group_visible(bottom_header, 5);
+        assert!(ui.notif_scroll_offset > 0);
+        assert!(ui.notif_scroll_offset <= bottom_header);
     }
 
     #[test]

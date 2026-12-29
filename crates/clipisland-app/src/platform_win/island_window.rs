@@ -71,7 +71,7 @@ use clipisland_core::config::{AppConfig, IslandPillMode};
 use clipisland_core::desktop_zones::DesktopZoneConfig;
 use clipisland_core::model::{ClipboardItem, ItemType};
 use clipisland_core::notifications::{
-    NotificationFeed, NotificationListenerStatus, SystemNotification,
+    NotificationFeed, NotificationListenerStatus, NotificationRowRole, SystemNotification,
 };
 use clipisland_core::shelf::FileShelf;
 use clipisland_core::smart::{
@@ -128,10 +128,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     GWL_EXSTYLE, IDC_ARROW, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_SHOWNOACTIVATE,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_TRIGGER_TICK: usize = 1;
@@ -291,12 +291,14 @@ struct AppRuntime {
     prev_foreground: HWND,
     boot_instant: Instant,
     last_anim_instant: Instant,
+    last_explicit_expand: Instant,
     anim_timer_running: bool,
     trigger_timer_running: bool,
     caret_timer_running: bool,
     window_visible: bool,
     click_through_active: bool,
     trigger_overlay_open: bool,
+    ole_drag_active: bool,
     drag_candidate: Option<DragCandidate>,
 }
 
@@ -429,12 +431,14 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             prev_foreground: HWND::default(),
             boot_instant: now,
             last_anim_instant: now,
+            last_explicit_expand: now,
             anim_timer_running: false,
             trigger_timer_running: false,
             caret_timer_running: false,
             window_visible: false,
             click_through_active: false,
             trigger_overlay_open: false,
+            ole_drag_active: false,
             drag_candidate: None,
         };
         render_and_present(&mut runtime);
@@ -806,9 +810,27 @@ fn refresh_notifications_view(rt: &mut AppRuntime) {
         ""
     };
     let group_dups = rt.engine.config().notifications.group_duplicates;
-    rt.ui.notifications = rt.notif_feed.filtered_grouped(unread_only, query, group_dups);
+    rt.ui.notifications = rt.notif_feed.filtered_grouped_with_expanded(
+        unread_only,
+        query,
+        group_dups,
+        &rt.ui.expanded_notif_groups,
+    );
+    if rt.notif_feed.items().is_empty() {
+        rt.ui.expanded_notif_groups.clear();
+    }
     rt.ui.unread_notifications = rt.notif_feed.unread_count();
     rt.ui.clamp_notif_selection();
+}
+
+fn toggle_notif_group_at(rt: &mut AppRuntime, idx: usize, notif: &SystemNotification) {
+    let expanded = rt.ui.toggle_notif_group_expanded(&notif.dedup_key());
+    refresh_notifications_view(rt);
+    if expanded {
+        rt.ui.ensure_notif_group_visible(idx, notif.repeat_count);
+    }
+    ensure_anim_timer(rt);
+    render_and_present(rt);
 }
 
 fn sync_notification_watcher(rt: &mut AppRuntime) {
@@ -1347,7 +1369,10 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
     rt.ui.anim.pill_hover_target = 0.0;
     rt.ui.anim.cue_target = 0.0;
     rt.ui.toast_message = None;
-    rt.trigger.set_visibility(IslandVisibility::Expanded);
+    rt.trigger.set_expanded_explicit(acquire_focus);
+    if acquire_focus {
+        rt.last_explicit_expand = Instant::now();
+    }
     restart_results(rt);
     set_caret_timer_active(rt, true);
     ensure_anim_timer(rt);
@@ -2151,8 +2176,15 @@ unsafe extern "system" fn wnd_proc(
 
                     if rt.ui.visibility == IslandVisibility::Expanded {
                         if !inside {
-                            // Cursor left the expanded island/preview completely: start auto-collapse countdown
-                            if !rt.ui.preview_pinned && rt.ui.search_query.is_empty() {
+                            // Cursor left the expanded island/preview completely: start auto-collapse
+                            // countdown only for hover-triggered opens (never hotkey / explicit opens
+                            // or active drag-and-drop gestures).
+                            if !rt.ui.preview_pinned
+                                && rt.ui.search_query.is_empty()
+                                && !rt.trigger.is_explicit_open()
+                                && !rt.ole_drag_active
+                                && !rt.ui.drop_hover_active
+                            {
                                 set_trigger_timer_active(rt, true);
                             }
                             if rt.ui.hover != HoverTarget::None {
@@ -2797,6 +2829,29 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                // WA_INACTIVE: user clicked another window or switched apps.
+                // Use try_borrow_mut so modal context menus / OLE drag loops never re-enter.
+                APP.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ref mut rt) = *guard {
+                            if rt.ui.visibility == IslandVisibility::Expanded
+                                && rt.trigger.is_explicit_open()
+                                && !rt.ui.preview_pinned
+                                && !rt.trigger_overlay_open
+                                && !rt.ole_drag_active
+                                && !rt.ui.drop_hover_active
+                                && rt.last_explicit_expand.elapsed().as_millis() >= 250
+                            {
+                                collapse_to_pill(rt);
+                            }
+                        }
+                    }
+                });
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_HOTKEY => {
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
@@ -3089,11 +3144,18 @@ unsafe extern "system" fn wnd_proc(
             });
 
             if let Some(launch) = drag_to_launch {
+                APP.with(|slot| {
+                    if let Some(ref mut rt) = *slot.borrow_mut() {
+                        rt.ole_drag_active = true;
+                        set_trigger_timer_active(rt, false);
+                    }
+                });
                 match launch {
                     DragLaunch::Clipboard { item_id, payload } => {
                         let dropped = start_ole_drag(payload);
                         APP.with(|slot| {
                             if let Some(ref mut rt) = *slot.borrow_mut() {
+                                rt.ole_drag_active = false;
                                 if dropped {
                                     let _ = rt.engine.mark_used(&item_id);
                                     if !rt.ui.preview_pinned {
@@ -3109,6 +3171,7 @@ unsafe extern "system" fn wnd_proc(
                         let dropped = start_ole_drag(DragPayload::Files(paths.clone()));
                         APP.with(|slot| {
                             if let Some(ref mut rt) = *slot.borrow_mut() {
+                                rt.ole_drag_active = false;
                                 if dropped {
                                     if rt.engine.config().shelf.auto_clear_after_drag {
                                         rt.shelf.remove_paths(&paths);
@@ -3390,6 +3453,10 @@ unsafe extern "system" fn wnd_proc(
                                 rt.ui.caret_visible = true;
                                 restart_results(rt);
                                 render_and_present(rt);
+                            } else if !rt.ui.expanded_notif_groups.is_empty() {
+                                rt.ui.expanded_notif_groups.clear();
+                                refresh_notifications_view(rt);
+                                render_and_present(rt);
                             } else {
                                 rt.ui.active_view = IslandView::Clipboard;
                                 rt.ui.anim.sel_y_initialized = false;
@@ -3407,10 +3474,18 @@ unsafe extern "system" fn wnd_proc(
                             render_and_present(rt);
                         } else if vk == VK_RETURN.0 {
                             if let Some(notif) = rt.ui.selected_notification().cloned() {
-                                copy_notification_item(rt, &notif, !shift);
+                                if notif.is_group_header() {
+                                    let idx = rt.ui.notif_selected_index;
+                                    toggle_notif_group_at(rt, idx, &notif);
+                                } else {
+                                    copy_notification_item(rt, &notif, !shift);
+                                }
                             }
                         } else if vk == VK_DELETE.0 && rt.ui.search_query.is_empty() {
                             if let Some(notif) = rt.ui.selected_notification().cloned() {
+                                if notif.is_group_header() {
+                                    rt.ui.expanded_notif_groups.remove(&notif.dedup_key());
+                                }
                                 rt.notif_feed.dismiss_ids(&notif.effective_ids());
                                 refresh_notifications_view(rt);
                                 render_and_present(rt);
@@ -3540,7 +3615,8 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     let fs = rt.engine.runtime_state().fullscreen_detected;
     let has_banner = rt.ui.has_status_banner(paused, fs);
 
-    // 1. Header icons (+ inline filter tabs & sort in Horizontal mode)
+    // 1. Primary Navigation Bar (Row 1: [ Clipboard | Shelf | Notifications ] + global Settings / Collapse;
+    //    in Horizontal mode the middle also hosts the search field)
     if x >= 0.0 && x < ew && y >= 0.0 && y < IslandUiModel::HEADER_HEIGHT {
         if x >= ew - 38.0 && x <= ew - 10.0 {
             return HoverTarget::HeaderCollapse;
@@ -3548,56 +3624,24 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
         if x >= ew - 70.0 && x <= ew - 42.0 {
             return HoverTarget::HeaderSettings;
         }
-        if x >= ew - 102.0 && x <= ew - 74.0 {
-            return HoverTarget::HeaderBatch;
-        }
-        if x >= ew - 134.0 && x <= ew - 106.0 {
-            return HoverTarget::HeaderPause;
-        }
-        if x >= ew - 166.0 && x <= ew - 138.0 {
-            return HoverTarget::HeaderNotifications;
-        }
-        if x >= ew - 198.0 && x <= ew - 170.0 {
-            return HoverTarget::HeaderShelf;
-        }
-        if horiz {
-            if rt.ui.is_notifications_view() {
-                if x >= 254.0 && x <= 314.0 {
-                    return HoverTarget::NotifFilter(0);
-                }
-                if x >= 320.0 && x <= 394.0 {
-                    return HoverTarget::NotifFilter(1);
-                }
-                if x >= 544.0 && x <= 618.0 {
-                    return HoverTarget::NotifMarkAllRead;
-                }
-                if x >= 624.0 && x <= 690.0 {
-                    return HoverTarget::NotifClearAll;
-                }
-            } else if rt.ui.is_shelf_view() {
-                if x >= 516.0 && x <= 618.0 {
-                    return HoverTarget::ShelfDragAll;
-                }
-                if x >= 624.0 && x <= 690.0 {
-                    return HoverTarget::ShelfClearAll;
-                }
-            } else {
-                if x >= 596.0 && x <= 690.0 {
-                    return HoverTarget::SortBtn;
-                }
-                if x >= 254.0 && x < 254.0 + 56.0 * FilterTab::ALL.len() as f32 {
-                    let idx = ((x - 254.0) / 56.0).floor() as usize;
-                    if idx < FilterTab::ALL.len() {
-                        return HoverTarget::FilterTab(idx);
-                    }
-                }
+        if y >= 6.0 && y <= 38.0 {
+            if x >= 12.0 && x < 92.0 {
+                return HoverTarget::HeaderClipboard;
+            }
+            if x >= 92.0 && x < 170.0 {
+                return HoverTarget::HeaderShelf;
+            }
+            if x >= 170.0 && x <= 252.0 {
+                return HoverTarget::HeaderNotifications;
             }
         }
-        if !rt.ui.search_query.is_empty() {
-            let clear_right = if horiz { 244.0 } else { ew - 206.0 };
-            if x >= clear_right - 24.0 && x <= clear_right {
-                return HoverTarget::SearchClear;
-            }
+        if horiz
+            && !rt.ui.is_shelf_view()
+            && !rt.ui.search_query.is_empty()
+            && x >= 560.0
+            && x <= 584.0
+        {
+            return HoverTarget::SearchClear;
         }
         return HoverTarget::None;
     }
@@ -3615,50 +3659,118 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
         return HoverTarget::None;
     }
 
-    // 3. Filter strip (Vertical mode only; in Horizontal mode tabs live inside Header)
+    // 3. View-specific Toolbar (Vertical Row 2: Search + contextual actions)
     if !horiz {
-        let filter_top = IslandUiModel::HEADER_HEIGHT
-            + if has_banner {
-                IslandUiModel::BANNER_HEIGHT
-            } else {
-                0.0
-            };
-        if x >= 0.0 && x < ew && y >= filter_top && y < filter_top + IslandUiModel::FILTER_HEIGHT {
+        let tb_top = rt.ui.toolbar_top_y(paused, fs);
+        if x >= 0.0 && x < ew && y >= tb_top && y < tb_top + IslandUiModel::TOOLBAR_HEIGHT {
             if rt.ui.is_notifications_view() {
-                if x >= 12.0 && x <= 74.0 {
+                if x >= ew - 54.0 && x <= ew - 10.0 {
+                    return HoverTarget::NotifClearAll;
+                }
+                if x >= ew - 128.0 && x <= ew - 60.0 {
+                    return HoverTarget::NotifMarkAllRead;
+                }
+                if !rt.ui.search_query.is_empty() && x >= ew - 160.0 && x <= ew - 136.0 {
+                    return HoverTarget::SearchClear;
+                }
+                return HoverTarget::None;
+            }
+            if rt.ui.is_shelf_view() {
+                if x >= ew - 54.0 && x <= ew - 10.0 {
+                    return HoverTarget::ShelfClearAll;
+                }
+                if x >= ew - 154.0 && x <= ew - 60.0 {
+                    return HoverTarget::ShelfDragAll;
+                }
+                return HoverTarget::None;
+            }
+            // Clipboard view toolbar: Search + Pause + Batch + Sort
+            if x >= ew - 72.0 && x <= ew - 10.0 {
+                return HoverTarget::SortBtn;
+            }
+            if x >= ew - 104.0 && x <= ew - 76.0 {
+                return HoverTarget::HeaderBatch;
+            }
+            if x >= ew - 136.0 && x <= ew - 108.0 {
+                return HoverTarget::HeaderPause;
+            }
+            if !rt.ui.search_query.is_empty() && x >= ew - 170.0 && x <= ew - 146.0 {
+                return HoverTarget::SearchClear;
+            }
+            return HoverTarget::None;
+        }
+    }
+
+    // 4. Filter / Sub-Bar (Vertical Row 3 for Clipboard & Notifications; Horizontal Row 2 for all views)
+    let filter_top = rt.ui.filter_top_y(paused, fs);
+    let has_filter_row = horiz || !rt.ui.is_shelf_view();
+    if has_filter_row
+        && x >= 0.0
+        && x < ew
+        && y >= filter_top
+        && y < filter_top + IslandUiModel::FILTER_HEIGHT
+    {
+        if horiz {
+            if rt.ui.is_notifications_view() {
+                if x >= 14.0 && x <= 74.0 {
                     return HoverTarget::NotifFilter(0);
                 }
-                if x >= 80.0 && x <= 156.0 {
+                if x >= 80.0 && x <= 158.0 {
                     return HoverTarget::NotifFilter(1);
                 }
                 if x >= ew - 134.0 && x <= ew - 64.0 {
                     return HoverTarget::NotifMarkAllRead;
                 }
-                if x >= ew - 58.0 && x <= ew - 10.0 {
+                if x >= ew - 58.0 && x <= ew - 12.0 {
                     return HoverTarget::NotifClearAll;
                 }
                 return HoverTarget::None;
             }
             if rt.ui.is_shelf_view() {
-                if x >= ew - 154.0 && x <= ew - 64.0 {
+                if x >= ew - 170.0 && x <= ew - 64.0 {
                     return HoverTarget::ShelfDragAll;
                 }
-                if x >= ew - 58.0 && x <= ew - 10.0 {
+                if x >= ew - 58.0 && x <= ew - 12.0 {
                     return HoverTarget::ShelfClearAll;
                 }
                 return HoverTarget::None;
             }
-            if x >= ew - 74.0 {
+            // Horizontal Clipboard sub-bar: 6 Filter Tabs + Pause / Batch / Sort
+            if x >= ew - 74.0 && x <= ew - 12.0 {
                 return HoverTarget::SortBtn;
             }
-            let usable = ew - 84.0;
-            let tab_w = usable / FilterTab::ALL.len() as f32;
-            let idx = ((x - 10.0) / tab_w).floor() as isize;
-            if idx >= 0 && (idx as usize) < FilterTab::ALL.len() {
-                return HoverTarget::FilterTab(idx as usize);
+            if x >= ew - 108.0 && x <= ew - 80.0 {
+                return HoverTarget::HeaderBatch;
+            }
+            if x >= ew - 140.0 && x <= ew - 112.0 {
+                return HoverTarget::HeaderPause;
+            }
+            if x >= 14.0 && x < 14.0 + 60.0 * FilterTab::ALL.len() as f32 {
+                let idx = ((x - 14.0) / 60.0).floor() as usize;
+                if idx < FilterTab::ALL.len() {
+                    return HoverTarget::FilterTab(idx);
+                }
             }
             return HoverTarget::None;
         }
+
+        // Vertical Filter Strip (full width, no cramped sort button!)
+        if rt.ui.is_notifications_view() {
+            if x >= 12.0 && x <= 74.0 {
+                return HoverTarget::NotifFilter(0);
+            }
+            if x >= 80.0 && x <= 158.0 {
+                return HoverTarget::NotifFilter(1);
+            }
+            return HoverTarget::None;
+        }
+        let usable = ew - 24.0;
+        let tab_w = usable / FilterTab::ALL.len() as f32;
+        let idx = ((x - 12.0) / tab_w).floor() as isize;
+        if idx >= 0 && (idx as usize) < FilterTab::ALL.len() {
+            return HoverTarget::FilterTab(idx as usize);
+        }
+        return HoverTarget::None;
     }
 
     // 4. Content area: Notifications OR Shelf OR Clipboard (Horizontal 4-Card Shelf OR Vertical List Rows)
@@ -3873,127 +3985,9 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
     let horiz = rt.ui.is_horizontal();
     let paused = rt.engine.is_paused();
     let fs = rt.engine.runtime_state().fullscreen_detected;
-
-    // 1. Header icons (+ inline filter tabs & sort in Horizontal mode)
-    if x >= 0.0 && x < ew && y >= 0.0 && y < IslandUiModel::HEADER_HEIGHT {
-        if x >= ew - 38.0 {
-            collapse_to_pill(rt);
-        } else if x >= ew - 70.0 {
-            open_settings_from_runtime(rt);
-        } else if x >= ew - 102.0 {
-            if rt.ui.active_view != IslandView::Clipboard {
-                rt.ui.active_view = IslandView::Clipboard;
-                refresh_list(rt);
-            }
-            rt.ui.batch_mode = !rt.ui.batch_mode;
-            if !rt.ui.batch_mode {
-                rt.ui.batch_selected.clear();
-            }
-            render_and_present(rt);
-        } else if x >= ew - 134.0 {
-            let next = !rt.engine.is_paused();
-            rt.engine.set_paused(next);
-            if let Some(ref tray) = rt.tray {
-                tray.update_status(next);
-            }
-            render_and_present(rt);
-        } else if x >= ew - 166.0 {
-            rt.ui.active_view = match rt.ui.active_view {
-                IslandView::Notifications => IslandView::Clipboard,
-                IslandView::Clipboard | IslandView::Shelf => {
-                    set_preview_open(rt, false);
-                    rt.ui.clear_batch();
-                    IslandView::Notifications
-                }
-            };
-            rt.ui.search_clear();
-            rt.ui.anim.sel_y_initialized = false;
-            restart_results(rt);
-            render_and_present(rt);
-        } else if x >= ew - 198.0 {
-            rt.ui.active_view = match rt.ui.active_view {
-                IslandView::Shelf => IslandView::Clipboard,
-                IslandView::Clipboard | IslandView::Notifications => {
-                    set_preview_open(rt, false);
-                    rt.ui.clear_batch();
-                    IslandView::Shelf
-                }
-            };
-            rt.ui.search_clear();
-            rt.ui.anim.sel_y_initialized = false;
-            restart_results(rt);
-            render_and_present(rt);
-        } else if horiz && rt.ui.is_notifications_view() {
-            if x >= 254.0 && x <= 314.0 {
-                rt.ui.notif_filter = NotifFilter::All;
-                restart_results(rt);
-                render_and_present(rt);
-            } else if x >= 320.0 && x <= 394.0 {
-                rt.ui.notif_filter = NotifFilter::Unread;
-                restart_results(rt);
-                render_and_present(rt);
-            } else if x >= 544.0 && x <= 618.0 {
-                rt.notif_feed.mark_all_read();
-                refresh_notifications_view(rt);
-                render_and_present(rt);
-            } else if x >= 624.0 && x <= 690.0 {
-                rt.notif_feed.clear_all();
-                refresh_notifications_view(rt);
-                render_and_present(rt);
-            } else if !rt.ui.search_query.is_empty() && x >= 220.0 && x <= 244.0 {
-                rt.ui.search_clear();
-                rt.ui.caret_visible = true;
-                restart_results(rt);
-                render_and_present(rt);
-            } else {
-                unsafe {
-                    let _ = SetForegroundWindow(rt.hwnd);
-                }
-            }
-        } else if horiz && rt.ui.is_shelf_view() {
-            if x >= 624.0 && x <= 690.0 {
-                rt.shelf.clear();
-                refresh_shelf_view(rt);
-                render_and_present(rt);
-            } else if !rt.ui.search_query.is_empty() && x >= 220.0 && x <= 244.0 {
-                rt.ui.search_clear();
-                rt.ui.caret_visible = true;
-                restart_results(rt);
-                render_and_present(rt);
-            } else {
-                unsafe {
-                    let _ = SetForegroundWindow(rt.hwnd);
-                }
-            }
-        } else if horiz && x >= 596.0 && x <= 690.0 {
-            rt.ui.cycle_sort();
-            restart_results(rt);
-            render_and_present(rt);
-        } else if horiz && x >= 254.0 && x < 254.0 + 56.0 * FilterTab::ALL.len() as f32 {
-            let idx = ((x - 254.0) / 56.0).floor() as usize;
-            if idx < FilterTab::ALL.len() {
-                rt.ui.active_filter = FilterTab::ALL[idx];
-                restart_results(rt);
-                render_and_present(rt);
-            }
-        } else if !rt.ui.search_query.is_empty()
-            && x >= (if horiz { 220.0 } else { ew - 230.0 })
-            && x <= (if horiz { 244.0 } else { ew - 206.0 })
-        {
-            rt.ui.search_clear();
-            rt.ui.caret_visible = true;
-            restart_results(rt);
-            render_and_present(rt);
-        } else {
-            unsafe {
-                let _ = SetForegroundWindow(rt.hwnd);
-            }
-        }
-        return;
-    }
-
-    // 2. Banner clicks
     let has_banner = rt.ui.has_status_banner(paused, fs);
+
+    // 1. Banner clicks (Status / Batch / Undo / Paused)
     if has_banner
         && x >= 0.0
         && x < ew
@@ -4032,59 +4026,99 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
         return;
     }
 
-    // 3. Filter strip + sort (Vertical mode only)
-    if !horiz {
-        let filter_top = IslandUiModel::HEADER_HEIGHT
-            + if has_banner {
-                IslandUiModel::BANNER_HEIGHT
-            } else {
-                0.0
-            };
-        if x >= 0.0 && x < ew && y >= filter_top && y < filter_top + IslandUiModel::FILTER_HEIGHT {
-            if rt.ui.is_notifications_view() {
-                if x >= 12.0 && x <= 74.0 {
-                    rt.ui.notif_filter = NotifFilter::All;
-                    restart_results(rt);
-                } else if x >= 80.0 && x <= 156.0 {
-                    rt.ui.notif_filter = NotifFilter::Unread;
-                    restart_results(rt);
-                } else if x >= ew - 134.0 && x <= ew - 64.0 {
-                    rt.notif_feed.mark_all_read();
-                    refresh_notifications_view(rt);
-                } else if x >= ew - 58.0 && x <= ew - 10.0 {
-                    rt.notif_feed.clear_all();
-                    refresh_notifications_view(rt);
+    // 2. Primary Navigation Bar, View Toolbar, and Filter Strip (shared geometry via hit_test_hover)
+    let list_top = rt.ui.list_top_y(paused, fs);
+    if x >= 0.0 && x < ew && y >= 0.0 && y < list_top {
+        let switch_view = |rt: &mut AppRuntime, target: IslandView| {
+            if rt.ui.active_view == target {
+                return;
+            }
+            if target != IslandView::Clipboard {
+                set_preview_open(rt, false);
+                rt.ui.clear_batch();
+            }
+            rt.ui.active_view = target;
+            rt.ui.search_clear();
+            rt.ui.anim.sel_y_initialized = false;
+            restart_results(rt);
+            render_and_present(rt);
+        };
+        match hit_test_hover(rt, x, y) {
+            HoverTarget::HeaderClipboard => switch_view(rt, IslandView::Clipboard),
+            HoverTarget::HeaderShelf => switch_view(rt, IslandView::Shelf),
+            HoverTarget::HeaderNotifications => switch_view(rt, IslandView::Notifications),
+            HoverTarget::HeaderSettings => open_settings_from_runtime(rt),
+            HoverTarget::HeaderCollapse => collapse_to_pill(rt),
+            HoverTarget::HeaderPause => {
+                let next = !rt.engine.is_paused();
+                rt.engine.set_paused(next);
+                if let Some(ref tray) = rt.tray {
+                    tray.update_status(next);
                 }
                 render_and_present(rt);
-                return;
             }
-            if rt.ui.is_shelf_view() {
-                if x >= ew - 58.0 && x <= ew - 10.0 {
-                    rt.shelf.clear();
-                    refresh_shelf_view(rt);
-                    render_and_present(rt);
+            HoverTarget::HeaderBatch => {
+                if rt.ui.active_view != IslandView::Clipboard {
+                    rt.ui.active_view = IslandView::Clipboard;
+                    refresh_list(rt);
                 }
-                return;
+                rt.ui.batch_mode = !rt.ui.batch_mode;
+                if !rt.ui.batch_mode {
+                    rt.ui.batch_selected.clear();
+                }
+                render_and_present(rt);
             }
-            if x >= ew - 74.0 {
+            HoverTarget::SortBtn => {
                 rt.ui.cycle_sort();
                 restart_results(rt);
-            } else {
-                let usable = ew - 84.0;
-                let tab_w = usable / FilterTab::ALL.len() as f32;
-                let idx = ((x - 10.0) / tab_w).floor() as isize;
-                if idx >= 0 && (idx as usize) < FilterTab::ALL.len() {
-                    rt.ui.active_filter = FilterTab::ALL[idx as usize];
+                render_and_present(rt);
+            }
+            HoverTarget::FilterTab(idx) => {
+                if let Some(&tab) = FilterTab::ALL.get(idx) {
+                    rt.ui.active_filter = tab;
                     restart_results(rt);
+                    render_and_present(rt);
                 }
             }
-            render_and_present(rt);
-            return;
+            HoverTarget::NotifFilter(idx) => {
+                rt.ui.notif_filter = if idx == 1 {
+                    NotifFilter::Unread
+                } else {
+                    NotifFilter::All
+                };
+                restart_results(rt);
+                render_and_present(rt);
+            }
+            HoverTarget::NotifMarkAllRead => {
+                rt.notif_feed.mark_all_read();
+                refresh_notifications_view(rt);
+                render_and_present(rt);
+            }
+            HoverTarget::NotifClearAll => {
+                rt.notif_feed.clear_all();
+                rt.ui.expanded_notif_groups.clear();
+                refresh_notifications_view(rt);
+                render_and_present(rt);
+            }
+            HoverTarget::ShelfClearAll => {
+                rt.shelf.clear();
+                refresh_shelf_view(rt);
+                render_and_present(rt);
+            }
+            HoverTarget::SearchClear => {
+                rt.ui.search_clear();
+                rt.ui.caret_visible = true;
+                restart_results(rt);
+                render_and_present(rt);
+            }
+            _ => unsafe {
+                let _ = SetForegroundWindow(rt.hwnd);
+            },
         }
+        return;
     }
 
-    // 4. Content area: Shelf OR Notifications OR Clipboard (Horizontal cards OR Vertical list rows)
-    let list_top = rt.ui.list_top_y(paused, fs);
+    // 3. Content area: Shelf OR Notifications OR Clipboard (Horizontal cards OR Vertical list rows)
     let list_bottom = eh - IslandUiModel::FOOTER_HEIGHT;
     if rt.ui.is_shelf_view() {
         match hit_test_hover(rt, x, y) {
@@ -4127,6 +4161,9 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                         let cw = IslandUiModel::HORIZ_CARD_WIDTH;
                         if y >= cy_bot - 34.0 && y <= cy_bot - 6.0 {
                             if in_card_x >= cw - 30.0 && in_card_x <= cw - 6.0 {
+                                if notif.is_group_header() {
+                                    rt.ui.expanded_notif_groups.remove(&notif.dedup_key());
+                                }
                                 rt.notif_feed.dismiss_ids(&notif.effective_ids());
                                 refresh_notifications_view(rt);
                                 render_and_present(rt);
@@ -4137,7 +4174,11 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
                                 return;
                             }
                         }
-                        copy_notification_item(rt, &notif, true);
+                        if notif.is_group_header() {
+                            toggle_notif_group_at(rt, idx, &notif);
+                        } else {
+                            copy_notification_item(rt, &notif, true);
+                        }
                     }
                 }
             }
@@ -4147,11 +4188,16 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) {
             if let Some(notif) = rt.ui.notifications.get(idx).cloned() {
                 rt.ui.notif_selected_index = idx;
                 if x >= ew - 40.0 && x <= ew - 14.0 {
+                    if notif.is_group_header() {
+                        rt.ui.expanded_notif_groups.remove(&notif.dedup_key());
+                    }
                     rt.notif_feed.dismiss_ids(&notif.effective_ids());
                     refresh_notifications_view(rt);
                     render_and_present(rt);
                 } else if notif.otp_code.is_some() && x >= ew - 124.0 && x <= ew - 46.0 {
                     copy_notification_item(rt, &notif, true);
+                } else if notif.is_group_header() {
+                    toggle_notif_group_at(rt, idx, &notif);
                 } else {
                     copy_notification_item(rt, &notif, true);
                 }
@@ -4905,187 +4951,210 @@ fn render_and_present(app: &mut AppRuntime) {
                     .unwrap_or_else(|| b_hair.clone())
             };
 
-            // 1. Header: Search magnifying glass + input + blinking caret + clear `×` + toolbar icons
-            draw_search(&rt, ox + 14.0, oy + 16.0, &b_c_ink3, stroke);
-
-            let has_query = !app.ui.search_query.is_empty();
-            let search_display = if has_query {
-                app.ui.search_query.as_str()
-            } else if app.ui.is_notifications_view() {
-                "搜索消息通知"
-            } else if app.ui.is_shelf_view() {
-                "搜索中转站文件"
-            } else {
-                "搜索剪贴板历史"
-            };
-            let search_right_full = if horiz { ox + 244.0 } else { ox + ew - 206.0 };
-            let search_text_right = if has_query {
-                search_right_full - 24.0
-            } else {
-                search_right_full
-            };
-            let search_max_w = (search_text_right - (ox + 36.0)).max(8.0);
-            if has_query && app.ui.search_select_all {
-                let full_w = measure_text_width(
-                    &dwrite_factory,
-                    &d2d.font_body,
-                    &app.ui.search_query,
-                    search_max_w,
-                )
-                .min(search_max_w);
-                let sel_rr = D2D1_ROUNDED_RECT {
+            // Helper closure: renders a crisp rounded search field with magnifying glass, blinking caret,
+            // select-all highlight, and clickable clear `×` button.
+            let draw_search_field = |box_l: f32, box_t: f32, box_r: f32, box_b: f32| {
+                let field_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: ox + 34.0,
-                        top: oy + 14.0,
-                        right: ox + 38.0 + full_w,
-                        bottom: oy + 34.0,
+                        left: box_l,
+                        top: box_t,
+                        right: box_r,
+                        bottom: box_b,
                     },
-                    radiusX: 4.0,
-                    radiusY: 4.0,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
                 };
-                rt.FillRoundedRectangle(&sel_rr, &b_accent_soft);
-            }
-            draw_text(
-                &rt,
-                &d2d.font_body,
-                search_display,
-                D2D_RECT_F {
-                    left: ox + 36.0,
-                    top: oy + 15.0,
-                    right: search_text_right,
-                    bottom: oy + 36.0,
-                },
-                if has_query { &b_c_ink1 } else { &b_c_ink3 },
-            );
+                rt.FillRoundedRectangle(&field_rr, &b_card_bg);
+                rt.DrawRoundedRectangle(&field_rr, &b_card_border, 0.9, None);
 
-            // Blinking accent search caret positioned at the active edit cursor
-            if content_alpha > 0.95 && app.ui.caret_visible {
-                let caret_offset = if has_query {
-                    let mut byte_idx = app.ui.search_cursor.min(app.ui.search_query.len());
-                    while byte_idx > 0 && !app.ui.search_query.is_char_boundary(byte_idx) {
-                        byte_idx -= 1;
-                    }
-                    measure_text_width(
+                let mid_y = (box_t + box_b) * 0.5;
+                draw_search(&rt, box_l + 9.0, mid_y - 7.5, &b_c_ink3, stroke);
+
+                let has_query = !app.ui.search_query.is_empty();
+                let search_display = if has_query {
+                    app.ui.search_query.as_str()
+                } else if app.ui.is_notifications_view() {
+                    "搜索消息通知"
+                } else {
+                    "搜索剪贴板历史"
+                };
+                let text_l = box_l + 30.0;
+                let text_r = if has_query { box_r - 26.0 } else { box_r - 8.0 };
+                let max_w = (text_r - text_l).max(8.0);
+                if has_query && app.ui.search_select_all {
+                    let full_w = measure_text_width(
                         &dwrite_factory,
                         &d2d.font_body,
-                        &app.ui.search_query[..byte_idx],
-                        search_max_w,
+                        &app.ui.search_query,
+                        max_w,
                     )
-                } else {
-                    0.0
-                };
-                let caret_x = (ox + 36.5 + caret_offset).min(search_text_right - 1.0);
-                let caret_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: caret_x,
-                        top: oy + 15.5,
-                        right: caret_x + 1.6,
-                        bottom: oy + 32.5,
-                    },
-                    radiusX: 0.8,
-                    radiusY: 0.8,
-                };
-                rt.FillRoundedRectangle(&caret_rr, &b_accent);
-            }
-
-            // Clickable clear `×` button when search query is non-empty
-            if has_query {
-                let cx_btn = search_right_full - 24.0;
-                let cy_btn = oy + 12.0;
-                if app.ui.hover == HoverTarget::SearchClear {
-                    draw_icon_hover_pill(&rt, cx_btn, cy_btn, 24.0, &b_btn_hov);
-                }
-                draw_close(
-                    &rt,
-                    cx_btn + 4.0,
-                    cy_btn + 4.0,
-                    if app.ui.hover == HoverTarget::SearchClear {
-                        &b_c_ink1
-                    } else {
-                        &b_c_ink3
-                    },
-                    stroke,
-                );
-            }
-
-            // Inline Filter Tabs / Shelf actions inside Header when Horizontal panoramic mode is active
-            if horiz {
-                rt.DrawLine(
-                    D2D_POINT_2F { x: ox + 248.0, y: oy + 14.0 },
-                    D2D_POINT_2F { x: ox + 248.0, y: oy + 34.0 },
-                    &b_hair,
-                    1.0,
-                    None,
-                );
-                if app.ui.is_notifications_view() {
-                    let unread_lbl = if app.ui.unread_notifications > 0 {
-                        format!("未读 ({})", app.ui.unread_notifications)
-                    } else {
-                        "未读".to_string()
-                    };
-                    for (idx, (lbl, l, r)) in [
-                        ("全部", 254.0f32, 314.0f32),
-                        (unread_lbl.as_str(), 320.0, 394.0),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let active = (idx == 0 && app.ui.notif_filter == NotifFilter::All)
-                            || (idx == 1 && app.ui.notif_filter == NotifFilter::Unread);
-                        let hovered = app.ui.hover == HoverTarget::NotifFilter(idx);
-                        let rect = D2D_RECT_F {
-                            left: ox + l,
-                            top: oy + 11.0,
-                            right: ox + r,
-                            bottom: oy + 37.0,
-                        };
-                        if active || hovered {
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT { rect, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
-                                if active { &b_sel } else { &b_hover },
-                            );
-                        }
-                        draw_text(
-                            &rt,
-                            &d2d.font_small_center,
-                            lbl,
-                            rect,
-                            if active { &b_c_ink1 } else { &b_c_ink2 },
-                        );
-                    }
-                    let mark_r = D2D_RECT_F {
-                        left: ox + 544.0,
-                        top: oy + 11.0,
-                        right: ox + 618.0,
-                        bottom: oy + 37.0,
-                    };
-                    if app.ui.hover == HoverTarget::NotifMarkAllRead {
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: mark_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
-                            &b_hover,
-                        );
-                    }
-                    draw_text(
-                        &rt,
-                        &d2d.font_small_center,
-                        "全部已读",
-                        mark_r,
-                        if app.ui.unread_notifications > 0 { &b_accent } else { &b_c_ink3 },
+                    .min(max_w);
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: text_l - 2.0,
+                                top: mid_y - 9.5,
+                                right: text_l + 2.0 + full_w,
+                                bottom: mid_y + 9.5,
+                            },
+                            radiusX: 4.0,
+                            radiusY: 4.0,
+                        },
+                        &b_accent_soft,
                     );
-                    let clear_r = D2D_RECT_F {
-                        left: ox + 624.0,
-                        top: oy + 11.0,
-                        right: ox + 690.0,
-                        bottom: oy + 37.0,
+                }
+                draw_text(
+                    &rt,
+                    &d2d.font_body,
+                    search_display,
+                    D2D_RECT_F {
+                        left: text_l,
+                        top: box_t + 5.5,
+                        right: text_r,
+                        bottom: box_b - 3.0,
+                    },
+                    if has_query { &b_c_ink1 } else { &b_c_ink3 },
+                );
+                if content_alpha > 0.95 && app.ui.caret_visible {
+                    let caret_offset = if has_query {
+                        let mut byte_idx = app.ui.search_cursor.min(app.ui.search_query.len());
+                        while byte_idx > 0 && !app.ui.search_query.is_char_boundary(byte_idx) {
+                            byte_idx -= 1;
+                        }
+                        measure_text_width(
+                            &dwrite_factory,
+                            &d2d.font_body,
+                            &app.ui.search_query[..byte_idx],
+                            max_w,
+                        )
+                    } else {
+                        0.0
                     };
-                    if app.ui.hover == HoverTarget::NotifClearAll {
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: clear_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
-                            &b_hover,
-                        );
+                    let caret_x = (text_l + 0.5 + caret_offset).min(text_r - 1.0);
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: caret_x,
+                                top: mid_y - 8.0,
+                                right: caret_x + 1.6,
+                                bottom: mid_y + 8.0,
+                            },
+                            radiusX: 0.8,
+                            radiusY: 0.8,
+                        },
+                        &b_accent,
+                    );
+                }
+                if has_query {
+                    let cx_btn = box_r - 26.0;
+                    let cy_btn = mid_y - 12.0;
+                    if app.ui.hover == HoverTarget::SearchClear {
+                        draw_icon_hover_pill(&rt, cx_btn, cy_btn, 24.0, &b_btn_hov);
                     }
-                    draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
-                } else if app.ui.is_shelf_view() {
+                    draw_close(
+                        &rt,
+                        cx_btn + 4.0,
+                        cy_btn + 4.0,
+                        if app.ui.hover == HoverTarget::SearchClear {
+                            &b_c_ink1
+                        } else {
+                            &b_c_ink3
+                        },
+                        stroke,
+                    );
+                }
+            };
+
+            // 1. Primary Navigation Bar (Row 1, y=0..44):
+            //    Left: 3-module segmented switcher [ 剪贴板 | 中转站 | 通知• ]
+            //    Middle (Horizontal only): Search field / Shelf subtitle
+            //    Right: Only 2 global window controls [ ⚙ | ^ ]
+            let nav_track_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: ox + 12.0,
+                    top: oy + 8.0,
+                    right: ox + 252.0,
+                    bottom: oy + 36.0,
+                },
+                radiusX: 9.0,
+                radiusY: 9.0,
+            };
+            rt.FillRoundedRectangle(&nav_track_rr, &b_hover);
+            let b_nav_active = make_brush(
+                &rt,
+                if app.ui.dark_mode {
+                    [1.0, 1.0, 1.0, 0.14 * content_alpha]
+                } else {
+                    [1.0, 1.0, 1.0, 0.98 * content_alpha]
+                },
+            )
+            .unwrap_or_else(|| b_sel.clone());
+
+            let nav_items: [(IslandView, HoverTarget, &str, f32, f32); 3] = [
+                (IslandView::Clipboard, HoverTarget::HeaderClipboard, "剪贴板", 14.0, 92.0),
+                (IslandView::Shelf, HoverTarget::HeaderShelf, "中转站", 92.0, 170.0),
+                (IslandView::Notifications, HoverTarget::HeaderNotifications, "通知", 170.0, 250.0),
+            ];
+            for (view, target, label, nl, nr) in nav_items {
+                let active = app.ui.active_view == view;
+                let hovered = app.ui.hover == target;
+                let cell = D2D_RECT_F {
+                    left: ox + nl,
+                    top: oy + 10.0,
+                    right: ox + nr,
+                    bottom: oy + 34.0,
+                };
+                if active {
+                    let pill_rr = D2D1_ROUNDED_RECT {
+                        rect: cell,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    rt.FillRoundedRectangle(&pill_rr, &b_nav_active);
+                    if !app.ui.dark_mode {
+                        rt.DrawRoundedRectangle(&pill_rr, &b_card_border, 0.8, None);
+                    }
+                } else if hovered {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: cell,
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        },
+                        &b_btn_hov,
+                    );
+                }
+                draw_text(
+                    &rt,
+                    &d2d.font_small_center,
+                    label,
+                    cell,
+                    if active { &b_c_ink1 } else { &b_c_ink2 },
+                );
+                // Live indicator dots on Shelf (accent when files staged) and Notifications (red when unread)
+                if view == IslandView::Shelf && !app.shelf.is_empty() {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: ox + nr - 11.0, y: oy + 17.5 },
+                            radiusX: 2.8,
+                            radiusY: 2.8,
+                        },
+                        &b_accent,
+                    );
+                } else if view == IslandView::Notifications && app.ui.unread_notifications > 0 {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: ox + nr - 15.0, y: oy + 17.5 },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        },
+                        &b_danger,
+                    );
+                }
+            }
+
+            if horiz {
+                if app.ui.is_shelf_view() {
                     let shelf_title = if app.shelf.is_empty() {
                         "顶部文件中转站 · 拖入任意临时文件即可暂存".to_string()
                     } else {
@@ -5096,211 +5165,20 @@ fn render_and_present(app: &mut AppRuntime) {
                         &d2d.font_small,
                         &shelf_title,
                         D2D_RECT_F {
-                            left: ox + 258.0,
-                            top: oy + 16.0,
-                            right: ox + 510.0,
-                            bottom: oy + 35.0,
-                        },
-                        &b_c_ink2,
-                    );
-                    let drag_r = D2D_RECT_F {
-                        left: ox + 516.0,
-                        top: oy + 11.0,
-                        right: ox + 618.0,
-                        bottom: oy + 37.0,
-                    };
-                    let has_files = !app.shelf.is_empty();
-                    let drag_hov = app.ui.hover == HoverTarget::ShelfDragAll;
-                    if has_files {
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: drag_r,
-                                radiusX: UiRadius::CONTROL,
-                                radiusY: UiRadius::CONTROL,
-                            },
-                            if drag_hov { &b_accent } else { &b_accent_soft },
-                        );
-                    }
-                    let drag_lbl = if has_files {
-                        format!("全部拖出 ({})", app.shelf.len())
-                    } else {
-                        "全部拖出".to_string()
-                    };
-                    draw_text(
-                        &rt,
-                        &d2d.font_small_center,
-                        &drag_lbl,
-                        drag_r,
-                        if !has_files {
-                            &b_c_ink3
-                        } else if drag_hov {
-                            &b_white
-                        } else {
-                            &b_accent
-                        },
-                    );
-                    let clear_r = D2D_RECT_F {
-                        left: ox + 624.0,
-                        top: oy + 11.0,
-                        right: ox + 690.0,
-                        bottom: oy + 37.0,
-                    };
-                    if app.ui.hover == HoverTarget::ShelfClearAll {
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: clear_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
-                            &b_hover,
-                        );
-                    }
-                    draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
-                } else {
-                    let tab_w = 56.0;
-                    for (idx, tab) in FilterTab::ALL.iter().enumerate() {
-                        let tx = ox + 254.0 + idx as f32 * tab_w;
-                        let ty = oy + 11.0;
-                        let is_active = *tab == app.ui.active_filter;
-                        let is_hovered = app.ui.hover == HoverTarget::FilterTab(idx);
-                        if is_active || is_hovered {
-                            let tab_rr = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: tx + 2.0,
-                                    top: ty,
-                                    right: tx + tab_w - 2.0,
-                                    bottom: ty + 26.0,
-                                },
-                                radiusX: UiRadius::CONTROL,
-                                radiusY: UiRadius::CONTROL,
-                            };
-                            rt.FillRoundedRectangle(&tab_rr, if is_active { &b_sel } else { &b_hover });
-                        }
-                        draw_text(
-                            &rt,
-                            &d2d.font_small_center,
-                            tab.label(),
-                            D2D_RECT_F {
-                                left: tx + 2.0,
-                                top: ty,
-                                right: tx + tab_w - 2.0,
-                                bottom: ty + 26.0,
-                            },
-                            if is_active { &b_c_ink1 } else { &b_c_ink2 },
-                        );
-                    }
-
-                    if app.ui.hover == HoverTarget::SortBtn {
-                        let s_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox + 596.0,
-                                top: oy + 11.0,
-                                right: ox + 690.0,
-                                bottom: oy + 37.0,
-                            },
-                            radiusX: UiRadius::CONTROL,
-                            radiusY: UiRadius::CONTROL,
-                        };
-                        rt.FillRoundedRectangle(&s_rr, &b_hover);
-                    }
-                    let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                    draw_text(
-                        &rt,
-                        &d2d.font_small,
-                        app.ui.sort_label(),
-                        D2D_RECT_F {
-                            left: ox + 600.0,
-                            top: oy + 16.0,
-                            right: ox + 686.0,
-                            bottom: oy + 35.0,
+                            left: ox + 268.0,
+                            top: oy + 14.0,
+                            right: ox + ew - 84.0,
+                            bottom: oy + 32.0,
                         },
                         &b_c_ink3,
                     );
-                    let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                } else {
+                    draw_search_field(ox + 266.0, oy + 7.0, ox + 586.0, oy + 37.0);
                 }
             }
 
-            // Subtle vertical hairline separating search/filters from toolbar icons
-            rt.DrawLine(
-                D2D_POINT_2F { x: ox + ew - 202.0, y: oy + 14.0 },
-                D2D_POINT_2F { x: ox + ew - 202.0, y: oy + 34.0 },
-                &b_hair,
-                1.0,
-                None,
-            );
-
-            // 6 Header icon buttons (28x28 each at y=10): Shelf | Bell | Pause | Batch | Settings | Collapse
-            let hdr_y = oy + 10.0;
-            let shelf_active = app.ui.is_shelf_view();
-            if app.ui.hover == HoverTarget::HeaderShelf || shelf_active {
-                draw_icon_hover_pill(
-                    &rt,
-                    ox + ew - 198.0,
-                    hdr_y,
-                    28.0,
-                    if shelf_active { &b_accent_soft } else { &b_btn_hov },
-                );
-            }
-            draw_inbox(
-                &rt,
-                ox + ew - 192.0,
-                hdr_y + 6.0,
-                shelf_active,
-                if shelf_active { &b_accent } else { &b_c_ink2 },
-                stroke,
-            );
-            if !app.shelf.is_empty() {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: ox + ew - 176.0,
-                            y: hdr_y + 7.5,
-                        },
-                        radiusX: 3.3,
-                        radiusY: 3.3,
-                    },
-                    &b_accent,
-                );
-            }
-
-            let notif_active = app.ui.is_notifications_view();
-            if app.ui.hover == HoverTarget::HeaderNotifications || notif_active {
-                draw_icon_hover_pill(
-                    &rt,
-                    ox + ew - 166.0,
-                    hdr_y,
-                    28.0,
-                    if notif_active { &b_accent_soft } else { &b_btn_hov },
-                );
-            }
-            draw_bell(
-                &rt,
-                ox + ew - 160.0,
-                hdr_y + 6.0,
-                notif_active,
-                if notif_active { &b_accent } else { &b_c_ink2 },
-                stroke,
-            );
-            if app.ui.unread_notifications > 0 {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: ox + ew - 144.0,
-                            y: hdr_y + 7.5,
-                        },
-                        radiusX: 3.3,
-                        radiusY: 3.3,
-                    },
-                    &b_danger,
-                );
-            }
-
-            if app.ui.hover == HoverTarget::HeaderPause || paused {
-                draw_icon_hover_pill(&rt, ox + ew - 134.0, hdr_y, 28.0, if paused { &b_accent_soft } else { &b_btn_hov });
-            }
-            draw_pause_or_play(&rt, ox + ew - 128.0, hdr_y + 6.0, paused, if paused { &b_warn } else { &b_c_ink2 }, stroke);
-
-            if app.ui.hover == HoverTarget::HeaderBatch || app.ui.batch_mode {
-                draw_icon_hover_pill(&rt, ox + ew - 102.0, hdr_y, 28.0, if app.ui.batch_mode { &b_accent_soft } else { &b_btn_hov });
-            }
-            draw_batch(&rt, ox + ew - 96.0, hdr_y + 6.0, if app.ui.batch_mode { &b_accent } else { &b_c_ink2 }, stroke);
-
+            // Right: Only 2 global window controls (Settings + Collapse)
+            let hdr_y = oy + 8.0;
             if app.ui.hover == HoverTarget::HeaderSettings {
                 draw_icon_hover_pill(&rt, ox + ew - 70.0, hdr_y, 28.0, &b_btn_hov);
             }
@@ -5350,56 +5228,16 @@ fn render_and_present(app: &mut AppRuntime) {
                 }
             }
 
-            // 3. Centered Filter Tabs + Sort chip (Vertical mode only)
+            // 3. View-specific Toolbar (Vertical Row 2: Search + contextual view actions)
             if !horiz {
-                let filter_top = oy
-                    + IslandUiModel::HEADER_HEIGHT
-                    + if has_banner {
-                        IslandUiModel::BANNER_HEIGHT
-                    } else {
-                        0.0
-                    };
+                let tb = oy + app.ui.toolbar_top_y(paused, fs);
                 if app.ui.is_notifications_view() {
-                    let unread_lbl = if app.ui.unread_notifications > 0 {
-                        format!("未读 ({})", app.ui.unread_notifications)
-                    } else {
-                        "未读".to_string()
-                    };
-                    for (idx, (lbl, l, r)) in [
-                        ("全部", 12.0f32, 74.0f32),
-                        (unread_lbl.as_str(), 80.0, 156.0),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let active = (idx == 0 && app.ui.notif_filter == NotifFilter::All)
-                            || (idx == 1 && app.ui.notif_filter == NotifFilter::Unread);
-                        let hovered = app.ui.hover == HoverTarget::NotifFilter(idx);
-                        let rect = D2D_RECT_F {
-                            left: ox + l,
-                            top: filter_top + 6.0,
-                            right: ox + r,
-                            bottom: filter_top + 32.0,
-                        };
-                        if active || hovered {
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT { rect, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
-                                if active { &b_sel } else { &b_hover },
-                            );
-                        }
-                        draw_text(
-                            &rt,
-                            &d2d.font_small_center,
-                            lbl,
-                            rect,
-                            if active { &b_c_ink1 } else { &b_c_ink2 },
-                        );
-                    }
+                    draw_search_field(ox + 12.0, tb + 5.0, ox + ew - 134.0, tb + 35.0);
                     let mark_r = D2D_RECT_F {
-                        left: ox + ew - 134.0,
-                        top: filter_top + 6.0,
-                        right: ox + ew - 64.0,
-                        bottom: filter_top + 32.0,
+                        left: ox + ew - 128.0,
+                        top: tb + 6.0,
+                        right: ox + ew - 60.0,
+                        bottom: tb + 34.0,
                     };
                     if app.ui.hover == HoverTarget::NotifMarkAllRead {
                         rt.FillRoundedRectangle(
@@ -5415,10 +5253,10 @@ fn render_and_present(app: &mut AppRuntime) {
                         if app.ui.unread_notifications > 0 { &b_accent } else { &b_c_ink3 },
                     );
                     let clear_r = D2D_RECT_F {
-                        left: ox + ew - 58.0,
-                        top: filter_top + 6.0,
+                        left: ox + ew - 54.0,
+                        top: tb + 6.0,
                         right: ox + ew - 10.0,
-                        bottom: filter_top + 32.0,
+                        bottom: tb + 34.0,
                     };
                     if app.ui.hover == HoverTarget::NotifClearAll {
                         rt.FillRoundedRectangle(
@@ -5435,27 +5273,23 @@ fn render_and_present(app: &mut AppRuntime) {
                         &shelf_lbl,
                         D2D_RECT_F {
                             left: ox + 14.0,
-                            top: filter_top + 11.0,
+                            top: tb + 11.0,
                             right: ox + ew - 160.0,
-                            bottom: filter_top + 30.0,
+                            bottom: tb + 31.0,
                         },
                         &b_c_ink2,
                     );
                     let has_files = !app.shelf.is_empty();
                     let drag_r = D2D_RECT_F {
                         left: ox + ew - 154.0,
-                        top: filter_top + 6.0,
-                        right: ox + ew - 64.0,
-                        bottom: filter_top + 32.0,
+                        top: tb + 6.0,
+                        right: ox + ew - 60.0,
+                        bottom: tb + 34.0,
                     };
                     let drag_hov = app.ui.hover == HoverTarget::ShelfDragAll;
                     if has_files {
                         rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: drag_r,
-                                radiusX: UiRadius::CONTROL,
-                                radiusY: UiRadius::CONTROL,
-                            },
+                            &D2D1_ROUNDED_RECT { rect: drag_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
                             if drag_hov { &b_accent } else { &b_accent_soft },
                         );
                     }
@@ -5473,10 +5307,10 @@ fn render_and_present(app: &mut AppRuntime) {
                         },
                     );
                     let clear_r = D2D_RECT_F {
-                        left: ox + ew - 58.0,
-                        top: filter_top + 6.0,
+                        left: ox + ew - 54.0,
+                        top: tb + 6.0,
                         right: ox + ew - 10.0,
-                        bottom: filter_top + 32.0,
+                        bottom: tb + 34.0,
                     };
                     if app.ui.hover == HoverTarget::ShelfClearAll {
                         rt.FillRoundedRectangle(
@@ -5486,66 +5320,306 @@ fn render_and_present(app: &mut AppRuntime) {
                     }
                     draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
                 } else {
-                    let usable_w = ew - 84.0;
-                    let tab_w = usable_w / FilterTab::ALL.len() as f32;
-                    for (idx, tab) in FilterTab::ALL.iter().enumerate() {
-                        let tx = ox + 10.0 + idx as f32 * tab_w;
-                        let ty = filter_top + 6.0;
-                        let is_active = *tab == app.ui.active_filter;
-                        let is_hovered = app.ui.hover == HoverTarget::FilterTab(idx);
-                        if is_active || is_hovered {
-                            let tab_rr = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: tx + 1.0,
-                                    top: ty,
-                                    right: tx + tab_w - 3.0,
-                                    bottom: ty + 26.0,
-                                },
-                                radiusX: UiRadius::CONTROL,
-                                radiusY: UiRadius::CONTROL,
-                            };
-                            rt.FillRoundedRectangle(&tab_rr, if is_active { &b_sel } else { &b_hover });
-                        }
-                        draw_text(
+                    // Clipboard view toolbar: Search + contextual Pause / Batch / Sort
+                    draw_search_field(ox + 12.0, tb + 5.0, ox + ew - 144.0, tb + 35.0);
+                    if app.ui.hover == HoverTarget::HeaderPause || paused {
+                        draw_icon_hover_pill(
                             &rt,
-                            &d2d.font_small_center,
-                            tab.label(),
-                            D2D_RECT_F {
-                                left: tx + 1.0,
-                                top: ty,
-                                right: tx + tab_w - 3.0,
-                                bottom: ty + 26.0,
-                            },
-                            if is_active { &b_c_ink1 } else { &b_c_ink2 },
+                            ox + ew - 136.0,
+                            tb + 6.0,
+                            28.0,
+                            if paused { &b_accent_soft } else { &b_btn_hov },
                         );
                     }
-                    if app.ui.hover == HoverTarget::SortBtn {
-                        let s_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox + ew - 70.0,
-                                top: filter_top + 6.0,
-                                right: ox + ew - 10.0,
-                                bottom: filter_top + 32.0,
-                            },
-                            radiusX: UiRadius::CONTROL,
-                            radiusY: UiRadius::CONTROL,
-                        };
-                        rt.FillRoundedRectangle(&s_rr, &b_hover);
+                    draw_pause_or_play(
+                        &rt,
+                        ox + ew - 130.0,
+                        tb + 12.0,
+                        paused,
+                        if paused { &b_warn } else { &b_c_ink2 },
+                        stroke,
+                    );
+                    if app.ui.hover == HoverTarget::HeaderBatch || app.ui.batch_mode {
+                        draw_icon_hover_pill(
+                            &rt,
+                            ox + ew - 104.0,
+                            tb + 6.0,
+                            28.0,
+                            if app.ui.batch_mode { &b_accent_soft } else { &b_btn_hov },
+                        );
                     }
-                    let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    draw_batch(
+                        &rt,
+                        ox + ew - 98.0,
+                        tb + 12.0,
+                        if app.ui.batch_mode { &b_accent } else { &b_c_ink2 },
+                        stroke,
+                    );
+                    let sort_r = D2D_RECT_F {
+                        left: ox + ew - 72.0,
+                        top: tb + 6.0,
+                        right: ox + ew - 10.0,
+                        bottom: tb + 34.0,
+                    };
+                    if app.ui.hover == HoverTarget::SortBtn {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: sort_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                            &b_hover,
+                        );
+                    }
+                    draw_text(&rt, &d2d.font_small_center, app.ui.sort_label(), sort_r, &b_c_ink2);
+                }
+            }
+
+            // 4. Filter / Sub-Bar (Vertical Row 3 for Clipboard & Notifications; Horizontal Row 2 for all views)
+            let filter_top = oy + app.ui.filter_top_y(paused, fs);
+            if horiz {
+                if app.ui.is_notifications_view() {
+                    let unread_lbl = if app.ui.unread_notifications > 0 {
+                        format!("未读 ({})", app.ui.unread_notifications)
+                    } else {
+                        "未读".to_string()
+                    };
+                    for (idx, (lbl, l, r)) in [
+                        ("全部", 14.0f32, 74.0f32),
+                        (unread_lbl.as_str(), 80.0, 158.0),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let active = (idx == 0 && app.ui.notif_filter == NotifFilter::All)
+                            || (idx == 1 && app.ui.notif_filter == NotifFilter::Unread);
+                        let hovered = app.ui.hover == HoverTarget::NotifFilter(idx);
+                        let rect = D2D_RECT_F {
+                            left: ox + l,
+                            top: filter_top + 4.0,
+                            right: ox + r,
+                            bottom: filter_top + 30.0,
+                        };
+                        if active || hovered {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                                if active { &b_sel } else { &b_hover },
+                            );
+                        }
+                        draw_text(&rt, &d2d.font_small_center, lbl, rect, if active { &b_c_ink1 } else { &b_c_ink2 });
+                    }
+                    let mark_r = D2D_RECT_F {
+                        left: ox + ew - 134.0,
+                        top: filter_top + 4.0,
+                        right: ox + ew - 64.0,
+                        bottom: filter_top + 30.0,
+                    };
+                    if app.ui.hover == HoverTarget::NotifMarkAllRead {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: mark_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                            &b_hover,
+                        );
+                    }
+                    draw_text(
+                        &rt,
+                        &d2d.font_small_center,
+                        "全部已读",
+                        mark_r,
+                        if app.ui.unread_notifications > 0 { &b_accent } else { &b_c_ink3 },
+                    );
+                    let clear_r = D2D_RECT_F {
+                        left: ox + ew - 58.0,
+                        top: filter_top + 4.0,
+                        right: ox + ew - 12.0,
+                        bottom: filter_top + 30.0,
+                    };
+                    if app.ui.hover == HoverTarget::NotifClearAll {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: clear_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                            &b_hover,
+                        );
+                    }
+                    draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
+                } else if app.ui.is_shelf_view() {
+                    let shelf_hint = if app.shelf.is_empty() {
+                        "将任意文件拖放到此区域即可暂存"
+                    } else {
+                        "拖出任意文件卡片即可发送到目标应用"
+                    };
                     draw_text(
                         &rt,
                         &d2d.font_small,
-                        app.ui.sort_label(),
+                        shelf_hint,
                         D2D_RECT_F {
-                            left: ox + ew - 72.0,
-                            top: filter_top + 11.0,
-                            right: ox + ew - 14.0,
-                            bottom: filter_top + 30.0,
+                            left: ox + 16.0,
+                            top: filter_top + 9.0,
+                            right: ox + ew - 180.0,
+                            bottom: filter_top + 28.0,
                         },
                         &b_c_ink3,
                     );
-                    let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    let has_files = !app.shelf.is_empty();
+                    let drag_r = D2D_RECT_F {
+                        left: ox + ew - 170.0,
+                        top: filter_top + 4.0,
+                        right: ox + ew - 64.0,
+                        bottom: filter_top + 30.0,
+                    };
+                    let drag_hov = app.ui.hover == HoverTarget::ShelfDragAll;
+                    if has_files {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: drag_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                            if drag_hov { &b_accent } else { &b_accent_soft },
+                        );
+                    }
+                    let drag_lbl = if has_files {
+                        format!("全部拖出 ({})", app.shelf.len())
+                    } else {
+                        "全部拖出".to_string()
+                    };
+                    draw_text(
+                        &rt,
+                        &d2d.font_small_center,
+                        &drag_lbl,
+                        drag_r,
+                        if !has_files {
+                            &b_c_ink3
+                        } else if drag_hov {
+                            &b_white
+                        } else {
+                            &b_accent
+                        },
+                    );
+                    let clear_r = D2D_RECT_F {
+                        left: ox + ew - 58.0,
+                        top: filter_top + 4.0,
+                        right: ox + ew - 12.0,
+                        bottom: filter_top + 30.0,
+                    };
+                    if app.ui.hover == HoverTarget::ShelfClearAll {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: clear_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                            &b_hover,
+                        );
+                    }
+                    draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
+                } else {
+                    // Horizontal Clipboard Sub-Bar: 6 filter pills + Pause / Batch / Sort
+                    let tab_w = 60.0;
+                    for (idx, tab) in FilterTab::ALL.iter().enumerate() {
+                        let tx = ox + 14.0 + idx as f32 * tab_w;
+                        let is_active = *tab == app.ui.active_filter;
+                        let is_hovered = app.ui.hover == HoverTarget::FilterTab(idx);
+                        let rect = D2D_RECT_F {
+                            left: tx + 2.0,
+                            top: filter_top + 4.0,
+                            right: tx + tab_w - 2.0,
+                            bottom: filter_top + 30.0,
+                        };
+                        if is_active || is_hovered {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                                if is_active { &b_sel } else { &b_hover },
+                            );
+                        }
+                        draw_text(&rt, &d2d.font_small_center, tab.label(), rect, if is_active { &b_c_ink1 } else { &b_c_ink2 });
+                    }
+                    if app.ui.hover == HoverTarget::HeaderPause || paused {
+                        draw_icon_hover_pill(
+                            &rt,
+                            ox + ew - 140.0,
+                            filter_top + 3.0,
+                            28.0,
+                            if paused { &b_accent_soft } else { &b_btn_hov },
+                        );
+                    }
+                    draw_pause_or_play(
+                        &rt,
+                        ox + ew - 134.0,
+                        filter_top + 9.0,
+                        paused,
+                        if paused { &b_warn } else { &b_c_ink2 },
+                        stroke,
+                    );
+                    if app.ui.hover == HoverTarget::HeaderBatch || app.ui.batch_mode {
+                        draw_icon_hover_pill(
+                            &rt,
+                            ox + ew - 108.0,
+                            filter_top + 3.0,
+                            28.0,
+                            if app.ui.batch_mode { &b_accent_soft } else { &b_btn_hov },
+                        );
+                    }
+                    draw_batch(
+                        &rt,
+                        ox + ew - 102.0,
+                        filter_top + 9.0,
+                        if app.ui.batch_mode { &b_accent } else { &b_c_ink2 },
+                        stroke,
+                    );
+                    let sort_r = D2D_RECT_F {
+                        left: ox + ew - 74.0,
+                        top: filter_top + 4.0,
+                        right: ox + ew - 12.0,
+                        bottom: filter_top + 30.0,
+                    };
+                    if app.ui.hover == HoverTarget::SortBtn {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: sort_r, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                            &b_hover,
+                        );
+                    }
+                    draw_text(&rt, &d2d.font_small_center, app.ui.sort_label(), sort_r, &b_c_ink2);
+                }
+            } else if !app.ui.is_shelf_view() {
+                if app.ui.is_notifications_view() {
+                    let unread_lbl = if app.ui.unread_notifications > 0 {
+                        format!("未读 ({})", app.ui.unread_notifications)
+                    } else {
+                        "未读".to_string()
+                    };
+                    for (idx, (lbl, l, r)) in [
+                        ("全部", 12.0f32, 74.0f32),
+                        (unread_lbl.as_str(), 80.0, 158.0),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let active = (idx == 0 && app.ui.notif_filter == NotifFilter::All)
+                            || (idx == 1 && app.ui.notif_filter == NotifFilter::Unread);
+                        let hovered = app.ui.hover == HoverTarget::NotifFilter(idx);
+                        let rect = D2D_RECT_F {
+                            left: ox + l,
+                            top: filter_top + 4.0,
+                            right: ox + r,
+                            bottom: filter_top + 30.0,
+                        };
+                        if active || hovered {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                                if active { &b_sel } else { &b_hover },
+                            );
+                        }
+                        draw_text(&rt, &d2d.font_small_center, lbl, rect, if active { &b_c_ink1 } else { &b_c_ink2 });
+                    }
+                } else {
+                    // Full-width spacious 6 filter pills for Vertical Clipboard view
+                    let usable_w = ew - 24.0;
+                    let tab_w = usable_w / FilterTab::ALL.len() as f32;
+                    for (idx, tab) in FilterTab::ALL.iter().enumerate() {
+                        let tx = ox + 12.0 + idx as f32 * tab_w;
+                        let is_active = *tab == app.ui.active_filter;
+                        let is_hovered = app.ui.hover == HoverTarget::FilterTab(idx);
+                        let rect = D2D_RECT_F {
+                            left: tx + 1.5,
+                            top: filter_top + 4.0,
+                            right: tx + tab_w - 1.5,
+                            bottom: filter_top + 30.0,
+                        };
+                        if is_active || is_hovered {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect, radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL },
+                                if is_active { &b_sel } else { &b_hover },
+                            );
+                        }
+                        draw_text(&rt, &d2d.font_small_center, tab.label(), rect, if is_active { &b_c_ink1 } else { &b_c_ink2 });
+                    }
                 }
             }
 
@@ -5958,8 +6032,8 @@ fn render_and_present(app: &mut AppRuntime) {
                         } else {
                             &b_card_bg
                         };
-                        // Subtle stacked under-card layer when repetitive notifications are folded
-                        if notif.repeat_count > 1 {
+                        // Subtle stacked under-card layer when repetitive notifications are collapsed
+                        if notif.stack_role == NotificationRowRole::CollapsedGroup {
                             let stack_rr = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
                                     left: cx + 7.0,
@@ -5974,6 +6048,22 @@ fn render_and_present(app: &mut AppRuntime) {
                             rt.DrawRoundedRectangle(&stack_rr, &b_card_border, 0.7, None);
                         }
                         rt.FillRoundedRectangle(&card_rr, fill_brush);
+                        // Subtle left accent thread rail for expanded child cards
+                        if notif.is_group_child() {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: cx + 3.0,
+                                        top: card_top + 12.0,
+                                        right: cx + 6.0,
+                                        bottom: card_bot - 12.0,
+                                    },
+                                    radiusX: 1.5,
+                                    radiusY: 1.5,
+                                },
+                                &b_accent_soft,
+                            );
+                        }
 
                         // Top meta: unread indicator + app name + stack badge + relative time
                         let mut app_left = cx + 12.0;
@@ -5992,10 +6082,14 @@ fn render_and_present(app: &mut AppRuntime) {
                             app_left = cx + 25.0;
                         }
                         let rel_time = format_relative_time(notif.arrived_at_ms, now_ms);
-                        let app_label = if notif.repeat_count > 1 {
-                            format!("{} ×{}", notif.app_name, notif.repeat_count)
-                        } else {
-                            notif.app_name.clone()
+                        let app_label = match notif.stack_role {
+                            NotificationRowRole::CollapsedGroup => {
+                                format!("{} ×{} ▸", notif.app_name, notif.repeat_count)
+                            }
+                            NotificationRowRole::ExpandedGroupHeader => {
+                                format!("{} ×{} ▾", notif.app_name, notif.repeat_count)
+                            }
+                            _ => notif.app_name.clone(),
                         };
                         draw_text(
                             &rt,
@@ -6007,7 +6101,11 @@ fn render_and_present(app: &mut AppRuntime) {
                                 right: cx + cw - 58.0,
                                 bottom: card_top + 27.0,
                             },
-                            if notif.read { &b_c_ink3 } else { &b_accent },
+                            if notif.read && notif.stack_role != NotificationRowRole::ExpandedGroupHeader {
+                                &b_c_ink3
+                            } else {
+                                &b_accent
+                            },
                         );
                         let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                         draw_text(
@@ -6045,7 +6143,11 @@ fn render_and_present(app: &mut AppRuntime) {
 
                         // Wrapped body
                         let body_text = if notif.body.is_empty() {
-                            "点击复制通知内容"
+                            match notif.stack_role {
+                                NotificationRowRole::CollapsedGroup => "点击展开查看全部聚合消息",
+                                NotificationRowRole::ExpandedGroupHeader => "已展开全部聚合消息，点击收起",
+                                _ => "点击复制通知内容",
+                            }
                         } else {
                             notif.body.as_str()
                         };
@@ -6087,17 +6189,32 @@ fn render_and_present(app: &mut AppRuntime) {
                                 if otp_hov { &b_white } else { &b_accent },
                             );
                         } else {
+                            let footer_hint = match notif.stack_role {
+                                NotificationRowRole::CollapsedGroup => {
+                                    format!("点击展开 {} 条", notif.repeat_count)
+                                }
+                                NotificationRowRole::ExpandedGroupHeader => {
+                                    "已展开 · 点击收起".to_string()
+                                }
+                                _ => {
+                                    if notif.read {
+                                        "点击复制".to_string()
+                                    } else {
+                                        "未读 · 点击复制".to_string()
+                                    }
+                                }
+                            };
                             draw_text(
                                 &rt,
                                 &d2d.font_small,
-                                if notif.read { "点击复制" } else { "未读 · 点击复制" },
+                                &footer_hint,
                                 D2D_RECT_F {
                                     left: cx + 12.0,
                                     top: card_bot - 26.0,
                                     right: cx + cw - 36.0,
                                     bottom: card_bot - 8.0,
                                 },
-                                &b_c_ink3,
+                                if notif.is_group_header() { &b_accent } else { &b_c_ink3 },
                             );
                         }
 
@@ -6185,10 +6302,15 @@ fn render_and_present(app: &mut AppRuntime) {
                                 if i == notif_idx
                         );
 
-                        if is_sel || is_hov {
+                        let is_child = notif.is_group_child();
+                        let is_exp_hdr =
+                            notif.stack_role == NotificationRowRole::ExpandedGroupHeader;
+
+                        if is_sel || is_hov || is_exp_hdr {
+                            let row_left = if is_child { ox + 22.0 } else { ox + 8.0 };
                             let rr = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
-                                    left: ox + 8.0,
+                                    left: row_left,
                                     top: ry + 2.0,
                                     right: ox + ew - 10.0,
                                     bottom: ry + IslandUiModel::ROW_HEIGHT - 2.0,
@@ -6196,34 +6318,71 @@ fn render_and_present(app: &mut AppRuntime) {
                                 radiusX: UiRadius::ITEM,
                                 radiusY: UiRadius::ITEM,
                             };
-                            rt.FillRoundedRectangle(&rr, if is_sel { &b_sel } else { &b_hover });
+                            let fill = if is_sel {
+                                &b_sel
+                            } else if is_hov {
+                                &b_hover
+                            } else {
+                                &b_card_bg
+                            };
+                            rt.FillRoundedRectangle(&rr, fill);
                         }
 
-                        // Leading bell icon + unread indicator dot
-                        draw_bell(
-                            &rt,
-                            ox + 20.0,
-                            ry + 23.0,
-                            !notif.read,
-                            if notif.read { &b_c_ink3 } else { &b_accent },
-                            stroke,
-                        );
-                        if !notif.read {
+                        if is_child {
+                            // Subtle vertical thread connector rail for expanded children
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: ox + 27.0,
+                                        top: ry + 4.0,
+                                        right: ox + 29.0,
+                                        bottom: ry + IslandUiModel::ROW_HEIGHT - 4.0,
+                                    },
+                                    radiusX: 1.0,
+                                    radiusY: 1.0,
+                                },
+                                &b_hair,
+                            );
+                            // Clean status dot (accent if unread, subtle muted if read)
                             rt.FillEllipse(
                                 &D2D1_ELLIPSE {
                                     point: D2D_POINT_2F {
-                                        x: ox + 35.0,
-                                        y: ry + 24.0,
+                                        x: ox + 41.0,
+                                        y: ry + 22.0,
                                     },
-                                    radiusX: 2.8,
-                                    radiusY: 2.8,
+                                    radiusX: if notif.read { 2.2 } else { 3.0 },
+                                    radiusY: if notif.read { 2.2 } else { 3.0 },
                                 },
-                                &b_accent,
+                                if notif.read { &b_c_ink3 } else { &b_accent },
                             );
+                        } else {
+                            // Leading bell icon + unread indicator dot
+                            draw_bell(
+                                &rt,
+                                ox + 20.0,
+                                ry + 23.0,
+                                !notif.read,
+                                if notif.read && !is_exp_hdr { &b_c_ink3 } else { &b_accent },
+                                stroke,
+                            );
+                            if !notif.read {
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F {
+                                            x: ox + 35.0,
+                                            y: ry + 24.0,
+                                        },
+                                        radiusX: 2.8,
+                                        radiusY: 2.8,
+                                    },
+                                    &b_accent,
+                                );
+                            }
                         }
 
                         let has_otp = notif.otp_code.is_some();
-                        let text_left = ox + 46.0;
+                        let is_group_hdr = notif.is_group_header();
+                        let text_left = if is_child { ox + 52.0 } else { ox + 46.0 };
                         let text_right = if has_otp {
                             ox + ew - 130.0
                         } else if is_sel || is_hov {
@@ -6232,7 +6391,25 @@ fn render_and_present(app: &mut AppRuntime) {
                             ox + ew - 18.0
                         };
 
-                        // Row 1: Title (or app name) + source app tag + repeat stack count
+                        // Dedicated right-aligned count + chevron pill for grouped rows so long
+                        // titles never truncate the ×N ▸ / ×N ▾ affordance.
+                        let badge_text = if is_group_hdr {
+                            let arrow = if is_exp_hdr { "▾" } else { "▸" };
+                            Some(format!("×{} {arrow}", notif.repeat_count))
+                        } else {
+                            None
+                        };
+                        let badge_w = badge_text
+                            .as_ref()
+                            .map(|t| (t.chars().count() as f32 * 7.5 + 14.0).clamp(44.0, 68.0))
+                            .unwrap_or(0.0);
+                        let title_right = if is_group_hdr {
+                            (text_right - badge_w - 8.0).max(text_left + 40.0)
+                        } else {
+                            text_right
+                        };
+
+                        // Row 1: Headline (children prioritize distinct body; headers show app/topic)
                         let base_title = if notif.title.is_empty() {
                             notif.app_name.clone()
                         } else if notif.title == notif.app_name {
@@ -6240,10 +6417,15 @@ fn render_and_present(app: &mut AppRuntime) {
                         } else {
                             format!("{} · {}", notif.app_name, notif.title)
                         };
-                        let title_line = if notif.repeat_count > 1 {
-                            format!("{base_title}  ×{}", notif.repeat_count)
-                        } else {
-                            base_title
+                        let title_line = match notif.stack_role {
+                            NotificationRowRole::ExpandedGroupChild => {
+                                if !notif.body.is_empty() {
+                                    notif.body.clone()
+                                } else {
+                                    base_title.clone()
+                                }
+                            }
+                            _ => base_title.clone(),
                         };
                         draw_text(
                             &rt,
@@ -6252,23 +6434,65 @@ fn render_and_present(app: &mut AppRuntime) {
                             D2D_RECT_F {
                                 left: text_left,
                                 top: ry + 10.0,
-                                right: text_right,
+                                right: title_right,
                                 bottom: ry + 31.0,
                             },
                             &b_c_ink1,
                         );
+                        if let Some(ref bt) = badge_text {
+                            let pill_rect = D2D_RECT_F {
+                                left: text_right - badge_w,
+                                top: ry + 11.0,
+                                right: text_right,
+                                bottom: ry + 30.0,
+                            };
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: pill_rect,
+                                    radiusX: 9.5,
+                                    radiusY: 9.5,
+                                },
+                                if is_exp_hdr { &b_accent_soft } else { &b_btn_hov },
+                            );
+                            draw_text(
+                                &rt,
+                                &d2d.font_small_center,
+                                bt,
+                                pill_rect,
+                                if is_exp_hdr { &b_accent } else { &b_c_ink2 },
+                            );
+                        }
 
-                        // Row 2: Body preview + relative time
+                        // Row 2: Body preview / expand hint + relative time
                         let rel_time = format_relative_time(notif.arrived_at_ms, now_ms);
-                        let stack_prefix = if notif.repeat_count > 1 {
-                            format!("已聚合 {} 条 · ", notif.repeat_count)
-                        } else {
-                            String::new()
-                        };
-                        let sub_line = if notif.body.is_empty() {
-                            format!("{stack_prefix}{rel_time}   点击复制")
-                        } else {
-                            format!("{stack_prefix}{}   ·   {rel_time}", notif.body)
+                        let sub_line = match notif.stack_role {
+                            NotificationRowRole::CollapsedGroup => {
+                                if notif.body.is_empty() {
+                                    format!("已聚合 {} 条 · 点击展开   ·   {rel_time}", notif.repeat_count)
+                                } else {
+                                    format!(
+                                        "已聚合 {} 条 · 点击展开 · {}   ·   {rel_time}",
+                                        notif.repeat_count, notif.body
+                                    )
+                                }
+                            }
+                            NotificationRowRole::ExpandedGroupHeader => {
+                                format!("已展开 {} 条 · 点击收起   ·   最新于 {rel_time}", notif.repeat_count)
+                            }
+                            NotificationRowRole::ExpandedGroupChild => {
+                                if !notif.title.is_empty() && !notif.body.is_empty() {
+                                    format!("{}   ·   {rel_time}   点击复制", notif.title)
+                                } else {
+                                    format!("{rel_time}   ·   点击复制")
+                                }
+                            }
+                            NotificationRowRole::Single => {
+                                if notif.body.is_empty() {
+                                    format!("{rel_time}   点击复制")
+                                } else {
+                                    format!("{}   ·   {rel_time}", notif.body)
+                                }
+                            }
                         };
                         draw_text(
                             &rt,
@@ -6280,7 +6504,7 @@ fn render_and_present(app: &mut AppRuntime) {
                                 right: text_right,
                                 bottom: ry + 52.0,
                             },
-                            &b_c_ink3,
+                            if is_exp_hdr { &b_accent } else { &b_c_ink3 },
                         );
 
                         // Optional 1-click OTP copy pill
@@ -7166,18 +7390,32 @@ fn render_and_present(app: &mut AppRuntime) {
                 );
             }
 
-            // Delayed 400ms header icon tooltip pill
+            // Delayed 400ms header/toolbar icon tooltip pill
             if content_alpha > 0.9 && !app.ui.drop_hover_active {
                 if let Some(tip_target) = app.ui.active_tooltip {
                     if let Some(tip_text) = IslandUiModel::header_tooltip_text(tip_target, paused) {
-                        let icon_cx = match tip_target {
-                            HoverTarget::HeaderShelf => ox + ew - 184.0,
-                            HoverTarget::HeaderNotifications => ox + ew - 152.0,
-                            HoverTarget::HeaderPause => ox + ew - 120.0,
-                            HoverTarget::HeaderBatch => ox + ew - 88.0,
-                            HoverTarget::HeaderSettings => ox + ew - 56.0,
-                            HoverTarget::HeaderCollapse => ox + ew - 24.0,
-                            _ => ox + ew - 88.0,
+                        let tb_tip_y = oy + app.ui.toolbar_top_y(paused, fs) + 38.0;
+                        let (icon_cx, tip_t) = match tip_target {
+                            HoverTarget::HeaderClipboard => (ox + 53.0, oy + 40.0),
+                            HoverTarget::HeaderShelf => (ox + 131.0, oy + 40.0),
+                            HoverTarget::HeaderNotifications => (ox + 210.0, oy + 40.0),
+                            HoverTarget::HeaderSettings => (ox + ew - 56.0, oy + 40.0),
+                            HoverTarget::HeaderCollapse => (ox + ew - 24.0, oy + 40.0),
+                            HoverTarget::HeaderPause => {
+                                if horiz {
+                                    (ox + ew - 126.0, oy + app.ui.filter_top_y(paused, fs) + 34.0)
+                                } else {
+                                    (ox + ew - 122.0, tb_tip_y)
+                                }
+                            }
+                            HoverTarget::HeaderBatch => {
+                                if horiz {
+                                    (ox + ew - 94.0, oy + app.ui.filter_top_y(paused, fs) + 34.0)
+                                } else {
+                                    (ox + ew - 90.0, tb_tip_y)
+                                }
+                            }
+                            _ => (ox + ew - 88.0, oy + 40.0),
                         };
                         let text_w = measure_text_width(
                             &dwrite_factory,
@@ -7188,7 +7426,6 @@ fn render_and_present(app: &mut AppRuntime) {
                         let tip_w = (text_w + 18.0).clamp(52.0, 240.0);
                         let tip_h = 24.0;
                         let tip_l = (icon_cx - tip_w * 0.5).clamp(ox + 8.0, ox + ew - tip_w - 8.0);
-                        let tip_t = oy + 42.0;
                         let tip_rect = D2D_RECT_F {
                             left: tip_l,
                             top: tip_t,
