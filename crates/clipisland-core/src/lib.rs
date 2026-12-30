@@ -765,11 +765,67 @@ impl ClipIslandEngine {
     pub fn note_counts(&self) -> Result<notes::NoteCounts> {
         let active = self.storage.list_notes_raw(false, &self.privacy)?;
         let trash = self.storage.list_notes_raw(true, &self.privacy)?.len();
+        let open_todo_items = active
+            .iter()
+            .map(|n| {
+                let (done, total) = n.todo_counts();
+                total.saturating_sub(done)
+            })
+            .sum();
         Ok(notes::NoteCounts {
             all: active.len(),
             open_todos: active.iter().filter(|n| n.has_open_todo()).count(),
+            open_todo_items,
             trash,
         })
+    }
+
+    /// Lists all unfinished checklist items across active notes, high-priority (`!`) first.
+    pub fn list_open_todos(&self, query: &str) -> Result<Vec<notes::TodoAggregateItem>> {
+        let active = self.storage.list_notes_raw(false, &self.privacy)?;
+        Ok(notes::collect_open_todos(&active, query))
+    }
+
+    /// Toggles checked state of checklist line `line_idx` inside `note_id`, returning the updated note.
+    pub fn toggle_note_todo_checked(&mut self, note_id: &str, line_idx: usize) -> Result<notes::Note> {
+        let note = self
+            .get_note(note_id)?
+            .ok_or_else(|| CoreError::NotFound(note_id.to_string()))?;
+        let next_body = notes::toggle_todo_checked_line(&note.body, line_idx)
+            .ok_or_else(|| CoreError::InvalidArgument("target line is not a checklist item".into()))?;
+        self.save_note_content(note_id, None, &next_body)?;
+        self.get_note(note_id)?
+            .ok_or_else(|| CoreError::NotFound(note_id.to_string()))
+    }
+
+    /// Toggles `!` high-priority marker of checklist line `line_idx` inside `note_id`, returning the updated note.
+    pub fn toggle_note_todo_priority(&mut self, note_id: &str, line_idx: usize) -> Result<notes::Note> {
+        let note = self
+            .get_note(note_id)?
+            .ok_or_else(|| CoreError::NotFound(note_id.to_string()))?;
+        let next_body = notes::toggle_todo_priority_line(&note.body, line_idx)
+            .ok_or_else(|| CoreError::InvalidArgument("target line is not a checklist item".into()))?;
+        self.save_note_content(note_id, None, &next_body)?;
+        self.get_note(note_id)?
+            .ok_or_else(|| CoreError::NotFound(note_id.to_string()))
+    }
+
+    pub fn list_note_versions(&self, note_id: &str) -> Result<Vec<notes::NoteVersion>> {
+        self.storage.list_note_versions(note_id, &self.privacy)
+    }
+
+    pub fn restore_note_version(&mut self, note_id: &str, version_id: &str) -> Result<notes::Note> {
+        let now = Utc::now().timestamp_millis();
+        self.storage
+            .restore_note_version(note_id, version_id, &self.privacy, now)
+    }
+
+    pub fn export_note_markdown(&self, note_id: &str) -> Result<PathBuf> {
+        self.storage.export_note_markdown(note_id, &self.privacy)
+    }
+
+    pub fn export_all_notes_zip(&self) -> Result<(PathBuf, usize)> {
+        self.storage.export_all_notes_zip(&self.privacy)
     }
 
     pub fn get_note(&self, id: &str) -> Result<Option<notes::Note>> {

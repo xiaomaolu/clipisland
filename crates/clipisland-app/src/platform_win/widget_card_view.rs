@@ -1541,6 +1541,8 @@ unsafe fn draw_sticky_note_card(
         return;
     };
     let b_white = mk_brush(rt, [1.0, 1.0, 1.0, 0.96 * opacity]);
+    let b_prio = mk_brush(rt, [0.92, 0.28, 0.22, opacity]);
+    let b_prio_bg = mk_brush(rt, [0.92, 0.28, 0.22, 0.14 * opacity]);
 
     let mut y = t;
     let lines: Vec<&str> = cfg.body.lines().collect();
@@ -1556,17 +1558,35 @@ unsafe fn draw_sticky_note_card(
         let cx = l + rad + 2.0;
         let cy = y + line_h * 0.5;
         if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+            let (high, clean) = clipisland_core::notes::parse_todo_priority(rest);
+            let ring_brush = if high {
+                b_prio.as_ref().unwrap_or(&b_ring)
+            } else {
+                &b_ring
+            };
             rt.DrawEllipse(
                 &D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rad, radiusY: rad },
-                &b_ring,
-                1.4,
+                ring_brush,
+                if high { 1.7 } else { 1.4 },
                 None,
             );
-            draw_text(rt, &font, rest, rect(l + rad * 2.0 + 10.0, y, r, y + line_h), &b_txt, 0);
+            let mut text_x = l + rad * 2.0 + 10.0;
+            if high {
+                let badge = rect(text_x, cy - 7.5, text_x + 15.0, cy + 7.5);
+                if let Some(ref bg) = b_prio_bg {
+                    fill_rr(rt, badge, 4.0, bg);
+                }
+                if let Some(ref bp) = b_prio {
+                    draw_text(rt, &font, "!", badge, bp, 1);
+                }
+                text_x += 19.0;
+            }
+            draw_text(rt, &font, clean, rect(text_x, y, r, y + line_h), &b_txt, 0);
         } else if let Some(rest) = trimmed
             .strip_prefix("- [x] ")
             .or_else(|| trimmed.strip_prefix("- [X] "))
         {
+            let (_, clean) = clipisland_core::notes::parse_todo_priority(rest);
             rt.FillEllipse(
                 &D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rad, radiusY: rad },
                 &b_acc,
@@ -1575,7 +1595,7 @@ unsafe fn draw_sticky_note_card(
                 rt.DrawLine(pt(cx - 3.2, cy + 0.2), pt(cx - 0.8, cy + 2.6), bw, 1.6, None);
                 rt.DrawLine(pt(cx - 0.8, cy + 2.6), pt(cx + 3.4, cy - 2.4), bw, 1.6, None);
             }
-            draw_text(rt, &font, rest, rect(l + rad * 2.0 + 10.0, y, r, y + line_h), &b_done, 0);
+            draw_text(rt, &font, clean, rect(l + rad * 2.0 + 10.0, y, r, y + line_h), &b_done, 0);
         } else {
             draw_text(rt, &font, line, rect(l, y, r, y + line_h), &b_txt, 0);
         }

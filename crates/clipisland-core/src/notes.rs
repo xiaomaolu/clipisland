@@ -21,6 +21,8 @@ pub const NOTE_MAX_TITLE_CHARS: usize = WIDGET_MAX_TITLE_CHARS;
 pub const NOTE_TRASH_RETENTION_DAYS: i64 = 30;
 /// Hard cap on stored notes (active + trash) to keep in-memory search cheap.
 pub const MAX_NOTES: usize = 5_000;
+/// Maximum historical snapshots kept per note.
+pub const NOTE_MAX_VERSIONS: usize = 10;
 const DAY_MS: i64 = 86_400_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,11 +40,42 @@ pub struct Note {
     pub deleted_at: Option<i64>,
 }
 
+/// Historical snapshot of a note saved automatically before edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteVersion {
+    pub id: String,
+    pub note_id: String,
+    pub title: String,
+    pub body: String,
+    pub saved_at: i64,
+}
+
+impl NoteVersion {
+    pub fn preview(&self, max_chars: usize) -> String {
+        preview_body(&self.body, max_chars)
+    }
+
+    pub fn char_count(&self) -> usize {
+        self.body.chars().filter(|c| !c.is_control()).count()
+    }
+}
+
+/// Single open checklist item surfaced in the cross-note Todo Aggregate view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoAggregateItem {
+    pub note_id: String,
+    pub note_title: String,
+    pub line_idx: usize,
+    pub text: String,
+    pub high_priority: bool,
+    pub note_updated_at: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NoteFilter {
     #[default]
     All,
-    /// Notes with at least one unchecked `- [ ] ` line.
+    /// Cross-note unfinished todo aggregate view (also matches notes with open todos in `filter_notes`).
     OpenTodos,
     Trash,
 }
@@ -52,6 +85,7 @@ pub enum NoteFilter {
 pub struct NoteCounts {
     pub all: usize,
     pub open_todos: usize,
+    pub open_todo_items: usize,
     pub trash: usize,
 }
 
@@ -64,6 +98,100 @@ fn checklist_state(line: &str) -> Option<(bool, &str)> {
     } else {
         None
     }
+}
+
+/// Parses an optional high-priority marker (`!` or `！`) at the start of a checklist item's text.
+/// Returns `(is_high_priority, display_text)`.
+pub fn parse_todo_priority(rest: &str) -> (bool, &str) {
+    let trimmed = rest.trim_start();
+    if let Some(after) = trimmed.strip_prefix('!').or_else(|| trimmed.strip_prefix('！')) {
+        let clean = after.trim_start();
+        if !clean.is_empty() {
+            return (true, clean);
+        }
+    }
+    (false, trimmed)
+}
+
+/// Toggles `- [ ] ` <-> `- [x] ` on `line_idx`, preserving indentation and `!` priority marker.
+pub fn toggle_todo_checked_line(body: &str, line_idx: usize) -> Option<String> {
+    let norm = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = norm.lines().map(String::from).collect();
+    let line = lines.get_mut(line_idx)?;
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+        *line = format!("{indent}- [x] {rest}");
+    } else if let Some(rest) = trimmed
+        .strip_prefix("- [x] ")
+        .or_else(|| trimmed.strip_prefix("- [X] "))
+    {
+        *line = format!("{indent}- [ ] {rest}");
+    } else {
+        return None;
+    }
+    Some(lines.join("\n"))
+}
+
+/// Toggles the high-priority `! ` marker on a checklist line at `line_idx`.
+pub fn toggle_todo_priority_line(body: &str, line_idx: usize) -> Option<String> {
+    let norm = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = norm.lines().map(String::from).collect();
+    let line = lines.get_mut(line_idx)?;
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    let (prefix, rest) = if let Some(r) = trimmed.strip_prefix("- [ ] ") {
+        ("- [ ] ", r)
+    } else if let Some(r) = trimmed
+        .strip_prefix("- [x] ")
+        .or_else(|| trimmed.strip_prefix("- [X] "))
+    {
+        ("- [x] ", r)
+    } else {
+        return None;
+    };
+    let (is_high, clean) = parse_todo_priority(rest);
+    if is_high {
+        *line = format!("{indent}{prefix}{clean}");
+    } else if !clean.is_empty() {
+        *line = format!("{indent}{prefix}! {clean}");
+    } else {
+        return None;
+    }
+    Some(lines.join("\n"))
+}
+
+fn preview_body(body: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let piece = match checklist_state(line) {
+            Some((true, rest)) => {
+                let (_, clean) = parse_todo_priority(rest);
+                format!("☑ {clean}")
+            }
+            Some((false, rest)) => {
+                let (high, clean) = parse_todo_priority(rest);
+                if high {
+                    format!("☐ ! {clean}")
+                } else {
+                    format!("☐ {clean}")
+                }
+            }
+            None => line.to_string(),
+        };
+        if !out.is_empty() {
+            out.push_str("  ");
+        }
+        out.push_str(&piece);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    clip_chars(&out, max_chars)
 }
 
 fn clip_chars(s: &str, max: usize) -> String {
@@ -96,7 +224,7 @@ impl Note {
     }
 
     /// Title shown in lists: explicit title (unless it is the generic default), else the first
-    /// non-empty body line stripped of checklist markers.
+    /// non-empty body line stripped of checklist and priority markers.
     pub fn display_title(&self) -> String {
         let t = self.title.trim();
         if !t.is_empty() && t != "便签" {
@@ -104,7 +232,12 @@ impl Note {
         }
         self.body
             .lines()
-            .map(|l| checklist_state(l).map(|(_, rest)| rest).unwrap_or(l).trim())
+            .map(|l| {
+                checklist_state(l)
+                    .map(|(_, rest)| parse_todo_priority(rest).1)
+                    .unwrap_or(l)
+                    .trim()
+            })
             .find(|l| !l.is_empty())
             .map(|l| clip_chars(l, 40))
             .unwrap_or_else(|| if t.is_empty() { "无标题便签".to_string() } else { t.to_string() })
@@ -125,32 +258,21 @@ impl Note {
         (done, total)
     }
 
+    /// Number of unfinished high-priority (`!`) checklist items in this note.
+    pub fn high_priority_open_todos(&self) -> usize {
+        self.body
+            .lines()
+            .filter(|l| matches!(checklist_state(l), Some((false, rest)) if parse_todo_priority(rest).0))
+            .count()
+    }
+
     pub fn has_open_todo(&self) -> bool {
         has_unfinished_todo(&self.body)
     }
 
     /// Single-line body preview (checklist markers rendered as ☐/☑).
     pub fn preview(&self, max_chars: usize) -> String {
-        let mut out = String::new();
-        for line in self.body.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let piece = match checklist_state(line) {
-                Some((true, rest)) => format!("☑ {}", rest.trim()),
-                Some((false, rest)) => format!("☐ {}", rest.trim()),
-                None => line.to_string(),
-            };
-            if !out.is_empty() {
-                out.push_str("  ");
-            }
-            out.push_str(&piece);
-            if out.chars().count() >= max_chars {
-                break;
-            }
-        }
-        clip_chars(&out, max_chars)
+        preview_body(&self.body, max_chars)
     }
 
     /// Case-insensitive match of every whitespace-separated term against title + body.
@@ -162,6 +284,47 @@ impl Note {
         let hay = format!("{}\n{}", self.title, self.body).to_lowercase();
         q.split_whitespace().all(|term| hay.contains(&term.to_lowercase()))
     }
+}
+
+/// Collects all unfinished checklist items across active notes, sorted with high-priority (`!`)
+/// items first, then by note `updated_at` descending and line index ascending.
+pub fn collect_open_todos(notes: &[Note], query: &str) -> Vec<TodoAggregateItem> {
+    let q = query.trim().to_lowercase();
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    let mut out = Vec::new();
+    for note in notes.iter().filter(|n| n.deleted_at.is_none()) {
+        let note_title = note.display_title();
+        for (line_idx, line) in note.body.lines().enumerate() {
+            let Some((false, rest)) = checklist_state(line) else {
+                continue;
+            };
+            let (high_priority, clean) = parse_todo_priority(rest);
+            if clean.is_empty() {
+                continue;
+            }
+            if !terms.is_empty() {
+                let hay = format!("{clean}\n{note_title}").to_lowercase();
+                if !terms.iter().all(|t| hay.contains(t)) {
+                    continue;
+                }
+            }
+            out.push(TodoAggregateItem {
+                note_id: note.id.clone(),
+                note_title: note_title.clone(),
+                line_idx,
+                text: clean.to_string(),
+                high_priority,
+                note_updated_at: note.updated_at,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.high_priority
+            .cmp(&a.high_priority)
+            .then_with(|| b.note_updated_at.cmp(&a.note_updated_at))
+            .then_with(|| a.line_idx.cmp(&b.line_idx))
+    });
+    out
 }
 
 pub fn has_unfinished_todo(body: &str) -> bool {
@@ -245,6 +408,17 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_notes_deleted ON notes(deleted_at);
+
+        CREATE TABLE IF NOT EXISTS note_versions (
+            id TEXT PRIMARY KEY,
+            note_id TEXT NOT NULL,
+            title BLOB NOT NULL,
+            body BLOB NOT NULL,
+            saved_at INTEGER NOT NULL,
+            FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_note_versions_note_time
+            ON note_versions(note_id, saved_at DESC);
         ",
     )
     .map_err(se)
@@ -296,6 +470,128 @@ fn decode_row(privacy: &PrivacyService, row: RawNoteRow) -> Result<Note> {
     })
 }
 
+/// Formats a note as a clean UTF-8 Markdown document.
+pub fn format_note_markdown(note: &Note) -> String {
+    let title = note.display_title();
+    let body = note.body.trim_end();
+    if body.is_empty() {
+        format!("# {title}\n")
+    } else {
+        format!("# {title}\n\n{body}\n")
+    }
+}
+
+/// Produces a filesystem-safe stem for exported `.md` filenames.
+pub fn sanitize_export_stem(title: &str) -> String {
+    let cleaned: String = title
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(40)
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ' || c == '_');
+    if trimmed.is_empty() {
+        "note".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Builds a standard PKZIP archive (Deflate + UTF-8 filenames) using `flate2`.
+pub fn write_zip_archive(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    use flate2::write::DeflateEncoder;
+    use flate2::{Compression, Crc};
+    use std::io::Write;
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    let mut count: u16 = 0;
+
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len().min(u16::MAX as usize) as u16;
+
+        let mut crc = Crc::new();
+        crc.update(data);
+        let crc32 = crc.sum();
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data)?;
+        let compressed = encoder.finish()?;
+
+        // Fall back to STORE if deflate didn't shrink (e.g. tiny files)
+        let (method, payload): (u16, &[u8]) = if compressed.len() < data.len() {
+            (8, &compressed)
+        } else {
+            (0, data)
+        };
+
+        let local_offset = out.len() as u32;
+        let comp_size = payload.len() as u32;
+        let uncomp_size = data.len() as u32;
+        let flags: u16 = 1 << 11; // UTF-8 filename flag (EFS)
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&name_bytes[..name_len as usize]);
+        out.extend_from_slice(payload);
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&flags.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc32.to_le_bytes());
+        central.extend_from_slice(&comp_size.to_le_bytes());
+        central.extend_from_slice(&uncomp_size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(&name_bytes[..name_len as usize]);
+
+        count = count.saturating_add(1);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of central directory record
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk with cd
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+    Ok(out)
+}
+
 impl SqliteStorage {
     pub fn insert_note(&self, note: &Note, privacy: &PrivacyService) -> Result<()> {
         let total: i64 = self
@@ -339,7 +635,64 @@ impl SqliteStorage {
         row.map(|r| decode_row(privacy, r)).transpose()
     }
 
-    /// Updates title/body (title `None` keeps the stored title). Returns `false` if missing.
+    fn record_note_version_snapshot(
+        &self,
+        note: &Note,
+        privacy: &PrivacyService,
+        saved_at: i64,
+    ) -> Result<()> {
+        if note.title.trim().is_empty() && note.body.trim().is_empty() {
+            return Ok(());
+        }
+        // Skip duplicate consecutive snapshot with identical title + body.
+        let latest: Option<(Vec<u8>, Vec<u8>)> = self
+            .conn()
+            .query_row(
+                "SELECT title, body FROM note_versions WHERE note_id = ?1
+                 ORDER BY saved_at DESC, rowid DESC LIMIT 1",
+                params![note.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(se)?;
+        if let Some((lt, lb)) = latest {
+            if dec(privacy, &lt)? == note.title && dec(privacy, &lb)? == note.body {
+                return Ok(());
+            }
+        }
+        let ver_id = uuid::Uuid::new_v4().to_string();
+        self.conn()
+            .execute(
+                "INSERT INTO note_versions (id, note_id, title, body, saved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    ver_id,
+                    note.id,
+                    enc(privacy, &note.title)?,
+                    enc(privacy, &note.body)?,
+                    saved_at
+                ],
+            )
+            .map_err(se)?;
+        // Trim to the most recent NOTE_MAX_VERSIONS snapshots.
+        self.conn()
+            .execute(
+                "DELETE FROM note_versions
+                 WHERE note_id = ?1
+                   AND id NOT IN (
+                       SELECT id FROM note_versions
+                       WHERE note_id = ?1
+                       ORDER BY saved_at DESC, rowid DESC
+                       LIMIT ?2
+                   )",
+                params![note.id, NOTE_MAX_VERSIONS as i64],
+            )
+            .map_err(se)?;
+        Ok(())
+    }
+
+    /// Updates title/body (title `None` keeps the stored title). Automatically snapshots the
+    /// previous version (up to 10 kept) when content actually changes. Returns `false` if missing.
     pub fn update_note_content(
         &self,
         id: &str,
@@ -348,24 +701,141 @@ impl SqliteStorage {
         privacy: &PrivacyService,
         now_ms: i64,
     ) -> Result<bool> {
-        let body = clip_chars(&body.replace("\r\n", "\n"), NOTE_MAX_BODY_CHARS);
+        let Some(existing) = self.get_note(id, privacy)? else {
+            return Ok(false);
+        };
+        let next_body = clip_chars(&body.replace("\r\n", "\n").replace('\r', "\n"), NOTE_MAX_BODY_CHARS);
+        let next_title = match title {
+            Some(t) => clip_chars(t.trim(), NOTE_MAX_TITLE_CHARS),
+            None => existing.title.clone(),
+        };
+        let content_changed = existing.title != next_title || existing.body != next_body;
+        if content_changed {
+            let _ = self.record_note_version_snapshot(&existing, privacy, existing.updated_at.max(1));
+        }
         let n = match title {
-            Some(t) => self.conn().execute(
+            Some(_) => self.conn().execute(
                 "UPDATE notes SET title = ?1, body = ?2, updated_at = ?3 WHERE id = ?4",
                 params![
-                    enc(privacy, &clip_chars(t.trim(), NOTE_MAX_TITLE_CHARS))?,
-                    enc(privacy, &body)?,
+                    enc(privacy, &next_title)?,
+                    enc(privacy, &next_body)?,
                     now_ms,
                     id
                 ],
             ),
             None => self.conn().execute(
                 "UPDATE notes SET body = ?1, updated_at = ?2 WHERE id = ?3",
-                params![enc(privacy, &body)?, now_ms, id],
+                params![enc(privacy, &next_body)?, now_ms, id],
             ),
         }
         .map_err(se)?;
         Ok(n > 0)
+    }
+
+    /// Lists up to 10 saved historical versions of `note_id`, newest first.
+    pub fn list_note_versions(
+        &self,
+        note_id: &str,
+        privacy: &PrivacyService,
+    ) -> Result<Vec<NoteVersion>> {
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "SELECT id, note_id, title, body, saved_at FROM note_versions
+                 WHERE note_id = ?1
+                 ORDER BY saved_at DESC, rowid DESC
+                 LIMIT ?2",
+            )
+            .map_err(se)?;
+        let rows = stmt
+            .query_map(params![note_id, NOTE_MAX_VERSIONS as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(se)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, nid, title, body, saved_at) = row.map_err(se)?;
+            out.push(NoteVersion {
+                id,
+                note_id: nid,
+                title: dec(privacy, &title)?,
+                body: dec(privacy, &body)?,
+                saved_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Restores a historical version back into the note (saving the pre-restore state as a version).
+    pub fn restore_note_version(
+        &self,
+        note_id: &str,
+        version_id: &str,
+        privacy: &PrivacyService,
+        now_ms: i64,
+    ) -> Result<Note> {
+        let ver: Option<(Vec<u8>, Vec<u8>)> = self
+            .conn()
+            .query_row(
+                "SELECT title, body FROM note_versions WHERE id = ?1 AND note_id = ?2",
+                params![version_id, note_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(se)?;
+        let Some((vt, vb)) = ver else {
+            return Err(CoreError::NotFound(version_id.to_string()));
+        };
+        let title = dec(privacy, &vt)?;
+        let body = dec(privacy, &vb)?;
+        if !self.update_note_content(note_id, Some(&title), &body, privacy, now_ms)? {
+            return Err(CoreError::NotFound(note_id.to_string()));
+        }
+        self.get_note(note_id, privacy)?
+            .ok_or_else(|| CoreError::NotFound(note_id.to_string()))
+    }
+
+    /// Exports a single note as UTF-8 `.md` into `{exports_dir}`.
+    pub fn export_note_markdown(
+        &self,
+        id: &str,
+        privacy: &PrivacyService,
+    ) -> Result<std::path::PathBuf> {
+        let note = self
+            .get_note(id, privacy)?
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+        std::fs::create_dir_all(&self.layout().exports_dir)?;
+        let stem = sanitize_export_stem(&note.display_title());
+        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let dest = self.layout().exports_dir.join(format!("{stem}-{ts}.md"));
+        std::fs::write(&dest, format_note_markdown(&note).as_bytes())?;
+        Ok(dest)
+    }
+
+    /// Exports all active (non-trashed) notes as a UTF-8 `.zip` of `.md` files into `{exports_dir}`.
+    pub fn export_all_notes_zip(
+        &self,
+        privacy: &PrivacyService,
+    ) -> Result<(std::path::PathBuf, usize)> {
+        let notes = self.list_notes_raw(false, privacy)?;
+        std::fs::create_dir_all(&self.layout().exports_dir)?;
+        let mut entries = Vec::with_capacity(notes.len());
+        for (idx, note) in notes.iter().enumerate() {
+            let stem = sanitize_export_stem(&note.display_title());
+            let filename = format!("{:03}_{stem}.md", idx + 1);
+            entries.push((filename, format_note_markdown(note).into_bytes()));
+        }
+        let zip_bytes = write_zip_archive(&entries)?;
+        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let dest = self.layout().exports_dir.join(format!("clipisland-notes-{ts}.zip"));
+        std::fs::write(&dest, zip_bytes)?;
+        Ok((dest, notes.len()))
     }
 
     /// All notes in the active list (`trash = false`) or the recycle bin (`trash = true`),
@@ -430,27 +900,31 @@ impl SqliteStorage {
             .map_err(se)
     }
 
-    /// Re-encrypts (or decrypts) note title/body when toggling `privacy.encrypt_db`.
+    /// Re-encrypts (or decrypts) note and version title/body when toggling `privacy.encrypt_db`.
     pub fn migrate_notes_encryption(
         &self,
         old_privacy: &PrivacyService,
         new_privacy: &PrivacyService,
     ) -> Result<usize> {
-        let rows: Vec<(String, Vec<u8>, Vec<u8>)> = {
-            let mut stmt = self.conn().prepare("SELECT id, title, body FROM notes").map_err(se)?;
-            let mapped = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map_err(se)?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>().map_err(se)?
-        };
         let mut n = 0;
-        for (id, title, body) in rows {
-            let t = new_privacy.encrypt_bytes(&old_privacy.decrypt_bytes(&title)?)?;
-            let b = new_privacy.encrypt_bytes(&old_privacy.decrypt_bytes(&body)?)?;
-            self.conn()
-                .execute("UPDATE notes SET title = ?1, body = ?2 WHERE id = ?3", params![t, b, id])
-                .map_err(se)?;
-            n += 1;
+        for table in ["notes", "note_versions"] {
+            let rows: Vec<(String, Vec<u8>, Vec<u8>)> = {
+                let mut stmt = self
+                    .conn()
+                    .prepare(&format!("SELECT id, title, body FROM {table}"))
+                    .map_err(se)?;
+                let mapped = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(se)?;
+                mapped.collect::<rusqlite::Result<Vec<_>>>().map_err(se)?
+            };
+            let update_sql = format!("UPDATE {table} SET title = ?1, body = ?2 WHERE id = ?3");
+            for (id, title, body) in rows {
+                let t = new_privacy.encrypt_bytes(&old_privacy.decrypt_bytes(&title)?)?;
+                let b = new_privacy.encrypt_bytes(&old_privacy.decrypt_bytes(&body)?)?;
+                self.conn().execute(&update_sql, params![t, b, id]).map_err(se)?;
+                n += 1;
+            }
         }
         Ok(n)
     }
@@ -727,5 +1201,122 @@ mod tests {
         let (small_total, small_preview) = format_todo_confirm_preview("- [ ] a\n- [ ] b", 5);
         assert_eq!(small_total, 2);
         assert_eq!(small_preview, "- [ ] a\n- [ ] b");
+    }
+
+    #[test]
+    fn priority_parsing_toggling_and_todo_aggregate_sorting() {
+        assert_eq!(parse_todo_priority("! 紧急修复"), (true, "紧急修复"));
+        assert_eq!(parse_todo_priority("！马上处理"), (true, "马上处理"));
+        assert_eq!(parse_todo_priority("普通任务!"), (false, "普通任务!"));
+        assert_eq!(parse_todo_priority("! "), (false, "! "));
+
+        let body = "- [ ] 普通\n- [ ] ! 紧急";
+        let toggled_prio = toggle_todo_priority_line(body, 0).unwrap();
+        assert_eq!(toggled_prio, "- [ ] ! 普通\n- [ ] ! 紧急");
+        let untoggled = toggle_todo_priority_line(&toggled_prio, 1).unwrap();
+        assert_eq!(untoggled, "- [ ] ! 普通\n- [ ] 紧急");
+        let checked = toggle_todo_checked_line(&untoggled, 0).unwrap();
+        assert_eq!(checked, "- [x] ! 普通\n- [ ] 紧急");
+
+        let n1 = Note::new("旧便签", "- [ ] 普通A\n- [ ] ! 高优A", None, 1_000);
+        let n2 = Note::new("新便签", "- [ ] 普通B\n- [x] ! 已完成", None, 2_000);
+        let mut trashed = Note::new("已删", "- [ ] ! 不应出现", None, 3_000);
+        trashed.deleted_at = Some(3_000);
+
+        assert_eq!(n1.high_priority_open_todos(), 1);
+        let todos = collect_open_todos(&[n1, n2, trashed], "");
+        assert_eq!(todos.len(), 3);
+        assert!(todos[0].high_priority);
+        assert_eq!(todos[0].text, "高优A");
+        assert_eq!(todos[1].text, "普通B"); // newer note before older note
+        assert_eq!(todos[2].text, "普通A");
+
+        let filtered = collect_open_todos(
+            &[Note::new("工作", "- [ ] 发周报\n- [ ] ! 改 Bug", None, 1)],
+            "bug",
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].text, "改 Bug");
+    }
+
+    #[test]
+    fn note_versions_keep_last_10_restore_and_migrate_encryption() {
+        use crate::privacy::PlainKeyProtector;
+        let dir = tempdir().unwrap();
+        let s = storage(dir.path());
+        let p = plain();
+
+        let n = Note::new("方案", "v0", None, 100);
+        s.insert_note(&n, &p).unwrap();
+
+        for i in 1..=12 {
+            s.update_note_content(&n.id, None, &format!("v{i}"), &p, 100 + i * 10)
+                .unwrap();
+        }
+        let versions = s.list_note_versions(&n.id, &p).unwrap();
+        assert_eq!(versions.len(), NOTE_MAX_VERSIONS);
+        // Latest snapshot before v12 was v11; oldest retained is v2.
+        assert_eq!(versions[0].body, "v11");
+        assert_eq!(versions[9].body, "v2");
+
+        // Restore v2; current v12 is saved as the newest snapshot.
+        let restored = s
+            .restore_note_version(&n.id, &versions[9].id, &p, 500)
+            .unwrap();
+        assert_eq!(restored.body, "v2");
+        let after = s.list_note_versions(&n.id, &p).unwrap();
+        assert_eq!(after.len(), NOTE_MAX_VERSIONS);
+        assert_eq!(after[0].body, "v12");
+
+        // Encryption migration covers note_versions as well.
+        let mut cfg = PrivacyConfig::default();
+        cfg.encrypt_db = true;
+        let mut encp = PrivacyService::new(cfg);
+        encp.init_encryption(&s.layout().key_path, &PlainKeyProtector)
+            .unwrap();
+        s.migrate_notes_encryption(&p, &encp).unwrap();
+        let raw: Vec<u8> = s
+            .conn()
+            .query_row(
+                "SELECT body FROM note_versions WHERE note_id = ?1 LIMIT 1",
+                params![n.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("v12"));
+        assert_eq!(s.list_note_versions(&n.id, &encp).unwrap()[0].body, "v12");
+    }
+
+    #[test]
+    fn export_single_markdown_and_zip_archive() {
+        let dir = tempdir().unwrap();
+        let s = storage(dir.path());
+        let p = plain();
+
+        let n1 = Note::new("会议/纪要:一", "- [ ] ! 确认发布时间\n- [ ] 同步文档", None, 1_000);
+        let n2 = Note::new("第二条", "普通正文内容", None, 2_000);
+        let mut n3 = Note::new("回收站", "不应导出", None, 3_000);
+        n3.deleted_at = Some(3_000);
+        s.insert_note(&n1, &p).unwrap();
+        s.insert_note(&n2, &p).unwrap();
+        s.insert_note(&n3, &p).unwrap();
+
+        let md_path = s.export_note_markdown(&n1.id, &p).unwrap();
+        assert!(md_path.is_file());
+        let md = std::fs::read_to_string(&md_path).unwrap();
+        assert!(md.starts_with("# 会议/纪要:一\n\n"));
+        assert!(md.contains("- [ ] ! 确认发布时间"));
+
+        let (zip_path, count) = s.export_all_notes_zip(&p).unwrap();
+        assert_eq!(count, 2);
+        let bytes = std::fs::read(&zip_path).unwrap();
+        // Verify PKZIP local header + central directory + EOCD signatures.
+        assert_eq!(&bytes[0..4], &0x0403_4b50u32.to_le_bytes());
+        let eocd_pos = bytes
+            .windows(4)
+            .rposition(|w| w == 0x0605_4b50u32.to_le_bytes())
+            .expect("EOCD present");
+        let total_entries = u16::from_le_bytes([bytes[eocd_pos + 10], bytes[eocd_pos + 11]]);
+        assert_eq!(total_entries, 2);
     }
 }
