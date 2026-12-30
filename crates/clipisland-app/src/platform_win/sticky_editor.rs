@@ -1,24 +1,25 @@
-//! Inline editor overlay for Sticky Note desktop cards.
+//! Standalone rounded popup editor window for Sticky Note desktop cards.
 //!
-//! A borderless top-level host window with a native multiline EDIT child is placed over the
-//! card's body, matching the note's background and text colors. It is not a child of the
-//! layered card window (child controls are unreliable inside UpdateLayeredWindow surfaces):
-//! the host becomes foreground while editing and commits on Esc / Ctrl+Enter / focus loss.
+//! Single-clicking a Sticky Note card opens a spacious, DWM-rounded popup editor beside the card
+//! (inspired by modern desktop sticky note sheets: colored status dot + title header, `+ 待办` and
+//! `×` controls, comfortable multiline editor, and live `{N} 字 · 自动保存` status footer).
+//! Changes auto-commit cleanly on `×`, `Esc`, `Ctrl+Enter`, or clicking outside (`WA_INACTIVE`).
 
 use crate::platform_win::dwm;
 use crate::platform_win::island_window;
 use clipisland_core::widgets::{
-    hex_to_rgba, network_content_top, ChecklistEnterOp, DesktopWidgetConfig, DesktopWidgetsConfig,
+    hex_to_rgba, ChecklistEnterOp, DesktopWidgetConfig, DesktopWidgetsConfig,
     WIDGET_MAX_BODY_CHARS,
 };
 use std::cell::RefCell;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT,
-    PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
+    EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -29,7 +30,7 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    GetKeyState, ReleaseCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -37,72 +38,170 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN,
     GWLP_WNDPROC, HMENU, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CTLCOLOREDIT, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
-use crate::platform_win::widget_card_view::compute_layout;
 
-const HOST_CLASS: PCWSTR = w!("ClipIslandStickyInlineEditorHost");
+const HOST_CLASS: PCWSTR = w!("ClipIslandStickyPopupEditorHost");
 const EDIT_ID: i32 = 1;
+const EN_CHANGE_CODE: usize = 0x0300;
+const HTCAPTION_HIT: usize = 2;
+
+const HEADER_H_DIP: f32 = 42.0;
+const FOOTER_H_DIP: f32 = 34.0;
+const SIDE_PAD_DIP: f32 = 18.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderHover {
+    None,
+    AddTodo,
+    Close,
+}
 
 struct EditorState {
     host: HWND,
     edit: HWND,
     card: HWND,
     card_id: String,
-    card_geom: (i32, i32, i32, i32),
+    title: String,
     old_edit_proc: isize,
     font: HFONT,
+    header_font: HFONT,
     hint_font: HFONT,
     brush: HBRUSH,
+    btn_hover_brush: HBRUSH,
     accent_brush: HBRUSH,
+    accent_pen: HPEN,
     divider_brush: HBRUSH,
     bg: COLORREF,
     fg: COLORREF,
     hint: COLORREF,
+    accent_col: COLORREF,
+    char_count: usize,
+    hover: HeaderHover,
     opening: bool,
 }
 
 thread_local! {
-    static EDITOR: RefCell<Option<EditorState>> = RefCell::new(None);
+    static EDITOR: RefCell<Option<EditorState>> = const { RefCell::new(None) };
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn delete_gdi_resources(
     font: HFONT,
+    header_font: HFONT,
     hint_font: HFONT,
     brush: HBRUSH,
+    btn_hover_brush: HBRUSH,
     accent_brush: HBRUSH,
+    accent_pen: HPEN,
     divider_brush: HBRUSH,
 ) {
     for obj in [
         font.0,
+        header_font.0,
         hint_font.0,
         brush.0,
+        btn_hover_brush.0,
         accent_brush.0,
+        accent_pen.0,
         divider_brush.0,
     ] {
         if !obj.is_null() {
-            let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(obj));
+            let _ = DeleteObject(HGDIOBJ(obj));
         }
     }
 }
 
-unsafe fn compute_overlay_bounds(card: HWND, cfg: &DesktopWidgetConfig) -> (f32, i32, i32, i32, i32) {
-    let dpi = GetDpiForWindow(card).max(96) as f32 / 96.0;
-    let plan = compute_layout(cfg);
-    let left_dip = plan.content_left - 6.0;
-    let right_dip = plan.content_right + 6.0;
-    let top_dip = network_content_top(cfg) - 5.0;
-    let bottom_dip = (cfg.height as f32 - 8.0).max(top_dip + 40.0);
-    let x = cfg.x + (left_dip * dpi).round() as i32;
-    let y = cfg.y + (top_dip * dpi).round() as i32;
-    let w = (((right_dip - left_dip) * dpi).round() as i32).max(140);
-    let h = (((bottom_dip - top_dip) * dpi).round() as i32).max(60);
-    (dpi, x, y, w, h)
+fn count_visible_chars(s: &str) -> usize {
+    s.chars().filter(|c| !c.is_control()).count()
 }
 
-/// Whether an inline editor is currently open for `card`.
+/// Computes spacious standalone popup bounds `(dpi, x, y, w, h)` placed neatly beside `card`
+/// (preferring right side, falling back to left side, and clamping inside the monitor work area).
+unsafe fn compute_popup_bounds(card: HWND, cfg: &DesktopWidgetConfig) -> (f32, i32, i32, i32, i32) {
+    let dpi = GetDpiForWindow(card).max(96) as f32 / 96.0;
+    let w_dip = cfg.width.clamp(360, 460) as f32;
+    let h_dip = cfg.height.clamp(420, 560) as f32;
+    let w = (w_dip * dpi).round() as i32;
+    let h = (h_dip * dpi).round() as i32;
+    let card_w = (cfg.width as f32 * dpi).round() as i32;
+    let gap = (12.0 * dpi).round() as i32;
+    let margin = (12.0 * dpi).round() as i32;
+
+    let monitor = MonitorFromWindow(card, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+        let work = mi.rcWork;
+        let work_w = (work.right - work.left).max(w + margin * 2);
+        let work_h = (work.bottom - work.top).max(h + margin * 2);
+        let final_w = w.min(work_w - margin * 2).max(260);
+        let final_h = h.min(work_h - margin * 2).max(240);
+
+        let right_x = cfg.x + card_w + gap;
+        let left_x = cfg.x - final_w - gap;
+        let raw_x = if right_x + final_w <= work.right - margin {
+            right_x
+        } else if left_x >= work.left + margin {
+            left_x
+        } else {
+            cfg.x
+        };
+        let x = raw_x.clamp(work.left + margin, (work.right - final_w - margin).max(work.left));
+        let y = cfg
+            .y
+            .clamp(work.top + margin, (work.bottom - final_h - margin).max(work.top));
+        (dpi, x, y, final_w, final_h)
+    } else {
+        (dpi, cfg.x + card_w + gap, cfg.y.max(24), w, h)
+    }
+}
+
+fn edit_child_rect(dpi: f32, host_w: i32, host_h: i32) -> (i32, i32, i32, i32) {
+    let pad_x = (SIDE_PAD_DIP * dpi).round() as i32;
+    let top = ((HEADER_H_DIP + 4.0) * dpi).round() as i32;
+    let bot_pad = ((FOOTER_H_DIP + 4.0) * dpi).round() as i32;
+    let ew = (host_w - pad_x * 2).max(80);
+    let eh = (host_h - top - bot_pad).max(60);
+    (pad_x, top, ew, eh)
+}
+
+fn header_button_rects(dpi: f32, host_w: i32) -> (RECT, RECT, i32) {
+    let hdr_h = (HEADER_H_DIP * dpi).round() as i32;
+    let btn_top = (8.0 * dpi).round() as i32;
+    let btn_bot = (34.0 * dpi).round() as i32;
+    let close_rc = RECT {
+        left: host_w - (38.0 * dpi).round() as i32,
+        top: btn_top,
+        right: host_w - (10.0 * dpi).round() as i32,
+        bottom: btn_bot,
+    };
+    let todo_rc = RECT {
+        left: host_w - (98.0 * dpi).round() as i32,
+        top: btn_top,
+        right: host_w - (42.0 * dpi).round() as i32,
+        bottom: btn_bot,
+    };
+    (todo_rc, close_rc, hdr_h)
+}
+
+fn hit_test_header(dpi: f32, host_w: i32, x: i32, y: i32) -> HeaderHover {
+    let (todo_rc, close_rc, _) = header_button_rects(dpi, host_w);
+    if x >= close_rc.left && x <= close_rc.right && y >= close_rc.top && y <= close_rc.bottom {
+        HeaderHover::Close
+    } else if x >= todo_rc.left && x <= todo_rc.right && y >= todo_rc.top && y <= todo_rc.bottom {
+        HeaderHover::AddTodo
+    } else {
+        HeaderHover::None
+    }
+}
+
+/// Whether a popup editor is currently open for `card`.
 pub fn is_editing_for(card: HWND) -> bool {
     EDITOR.with(|cell| {
         cell.borrow()
@@ -112,16 +211,16 @@ pub fn is_editing_for(card: HWND) -> bool {
     })
 }
 
-/// Synchronizes any active inline editor against `widgets` BEFORE `desktop_widgets::sync` borrows
+/// Synchronizes any active popup editor against `widgets` BEFORE `desktop_widgets::sync` borrows
 /// `MANAGER`. Returns `true` if committing a hidden/disabled card already triggered a nested
-/// `desktop_widgets::sync` with the freshly saved body (so the caller need not re-apply stale state).
+/// `desktop_widgets::sync` with the freshly saved body.
 pub fn sync_before_widgets(widgets: &DesktopWidgetsConfig) -> bool {
     let active = EDITOR.with(|cell| {
         cell.borrow()
             .as_ref()
-            .map(|s| (s.card, s.card_id.clone(), s.card_geom, s.host, s.edit))
+            .map(|s| (s.card, s.card_id.clone()))
     });
-    let Some((card, card_id, prev_geom, host, edit)) = active else {
+    let Some((card, card_id)) = active else {
         return false;
     };
     let Some(cfg) = widgets.all_cards().find(|w| w.id == card_id) else {
@@ -134,41 +233,10 @@ pub fn sync_before_widgets(widgets: &DesktopWidgetsConfig) -> bool {
         }
         return false;
     }
-    let next_geom = (cfg.x, cfg.y, cfg.width, cfg.height);
-    if next_geom != prev_geom {
-        unsafe {
-            let (dpi, x, y, w, h) = compute_overlay_bounds(card, cfg);
-            let hint_h = (22.0 * dpi).round() as i32;
-            let pad = (6.0 * dpi).round() as i32;
-            let _ = SetWindowPos(
-                host,
-                HWND_TOPMOST,
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            let _ = MoveWindow(
-                edit,
-                pad,
-                pad,
-                (w - pad * 2).max(40),
-                (h - pad * 2 - hint_h).max(24),
-                true,
-            );
-            let _ = InvalidateRect(host, None, true);
-        }
-        EDITOR.with(|cell| {
-            if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.card == card) {
-                s.card_geom = next_geom;
-            }
-        });
-    }
     false
 }
 
-/// Commits any open inline editor and closes its overlay. Safe to call at any time.
+/// Commits any open popup editor and closes its window. Safe to call at any time.
 pub fn finish_all() {
     let state = EDITOR.with(|cell| cell.borrow_mut().take());
     if let Some(state) = state {
@@ -176,7 +244,7 @@ pub fn finish_all() {
     }
 }
 
-/// Commits and closes the inline editor belonging to `card`, if open.
+/// Commits and closes the popup editor belonging to `card`, if open.
 pub fn finish_for_card(card: HWND) {
     let state = take_matching(|s| s.card == card);
     if let Some(state) = state {
@@ -184,8 +252,7 @@ pub fn finish_for_card(card: HWND) {
     }
 }
 
-/// Discards the inline editor belonging to `card` without saving (card is being destroyed or
-/// hidden because the note itself was deleted).
+/// Discards the popup editor belonging to `card` without saving.
 pub fn discard_for_card(card: HWND) {
     let state = take_matching(|s| s.card == card);
     if let Some(state) = state {
@@ -194,9 +261,12 @@ pub fn discard_for_card(card: HWND) {
             let _ = DestroyWindow(state.host);
             delete_gdi_resources(
                 state.font,
+                state.header_font,
                 state.hint_font,
                 state.brush,
+                state.btn_hover_brush,
                 state.accent_brush,
+                state.accent_pen,
                 state.divider_brush,
             );
         }
@@ -215,11 +285,6 @@ fn take_matching(predicate: impl Fn(&EditorState) -> bool) -> Option<EditorState
 }
 
 fn commit_state(state: EditorState) -> bool {
-    // Read the text and destroy the overlay BEFORE touching the config: persisting the body
-    // triggers desktop_widgets::sync, which re-renders the card underneath.
-    // Restore the original EDIT proc first: state has already been taken out of EDITOR, so a
-    // nested WM_GETTEXT handled by our subclass would otherwise fall back to DefWindowProc and
-    // read the initial caption instead of the edited control text.
     unsafe {
         let _ = SetWindowLongPtrW(state.edit, GWLP_WNDPROC, state.old_edit_proc);
     }
@@ -229,9 +294,12 @@ fn commit_state(state: EditorState) -> bool {
         let _ = DestroyWindow(state.host);
         delete_gdi_resources(
             state.font,
+            state.header_font,
             state.hint_font,
             state.brush,
+            state.btn_hover_brush,
             state.accent_brush,
+            state.accent_pen,
             state.divider_brush,
         );
     }
@@ -266,9 +334,6 @@ fn show_save_error(message: &str) {
 }
 
 unsafe fn edit_text(edit: HWND) -> String {
-    // Read through WM_GETTEXTLENGTH / WM_GETTEXT instead of GetWindowTextW: the latter can
-    // return the EDIT control's initial caption rather than the live buffer after
-    // EM_REPLACESEL / WM_CHAR edits.
     let len = SendMessageW(edit, 0x000E, WPARAM(0), LPARAM(0)).0.max(0) as usize;
     if len == 0 {
         return String::new();
@@ -292,8 +357,7 @@ fn rgb_to_colorref(rgb: [f32; 3]) -> COLORREF {
     COLORREF(r | (g << 8) | (b << 16))
 }
 
-/// Opens (or refocuses) the inline editor for a Sticky Note card. Returns `true` when the
-/// overlay is visible. Any editor open for another card is committed first.
+/// Opens (or refocuses) the standalone rounded popup editor for a Sticky Note card.
 pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
     if !cfg.kind.is_sticky_note() {
         return false;
@@ -315,7 +379,7 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
             return false;
         }
 
-        let (dpi, x, y, w, h) = compute_overlay_bounds(card, cfg);
+        let (dpi, x, y, w, h) = compute_popup_bounds(card, cfg);
 
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
@@ -327,30 +391,66 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         };
         let _ = RegisterClassW(&wc);
 
-        let bg_f = hex_to_rgba(&cfg.bg_color, [0.96, 0.95, 0.92], 1.0);
-        let fg_f = hex_to_rgba(&cfg.text_color, [0.10, 0.11, 0.13], 1.0);
-        let acc_f = hex_to_rgba(&cfg.accent_color, [0.239, 0.569, 1.0], 1.0);
-        let bg = rgb_to_colorref([bg_f[0], bg_f[1], bg_f[2]]);
-        let fg = rgb_to_colorref([fg_f[0], fg_f[1], fg_f[2]]);
+        let bg_f = hex_to_rgba(&cfg.bg_color, [0.94, 0.95, 0.99], 1.0);
+        let fg_f = hex_to_rgba(&cfg.text_color, [0.10, 0.11, 0.14], 1.0);
+        let acc_f = hex_to_rgba(&cfg.accent_color, [0.27, 0.49, 0.96], 1.0);
+        let dark = 0.299 * bg_f[0] + 0.587 * bg_f[1] + 0.114 * bg_f[2] < 0.54;
+
+        // Softly harmonize bright saturated card tints into a comfortable writing sheet surface
+        let sheet_rgb = if dark {
+            [
+                (bg_f[0] * 0.88 + 0.04).clamp(0.0, 1.0),
+                (bg_f[1] * 0.88 + 0.045).clamp(0.0, 1.0),
+                (bg_f[2] * 0.88 + 0.055).clamp(0.0, 1.0),
+            ]
+        } else {
+            [
+                (bg_f[0] * 0.42 + 0.58 * 0.965).clamp(0.0, 1.0),
+                (bg_f[1] * 0.42 + 0.58 * 0.972).clamp(0.0, 1.0),
+                (bg_f[2] * 0.42 + 0.58 * 0.992).clamp(0.0, 1.0),
+            ]
+        };
+        let fg_rgb = if dark {
+            [
+                fg_f[0].max(0.88),
+                fg_f[1].max(0.89),
+                fg_f[2].max(0.92),
+            ]
+        } else {
+            [
+                fg_f[0].min(0.16),
+                fg_f[1].min(0.18),
+                fg_f[2].min(0.22),
+            ]
+        };
+
+        let bg = rgb_to_colorref(sheet_rgb);
+        let fg = rgb_to_colorref(fg_rgb);
         let hint = rgb_to_colorref([
-            bg_f[0] * 0.52 + fg_f[0] * 0.48,
-            bg_f[1] * 0.52 + fg_f[1] * 0.48,
-            bg_f[2] * 0.52 + fg_f[2] * 0.48,
+            sheet_rgb[0] * 0.50 + fg_rgb[0] * 0.50,
+            sheet_rgb[1] * 0.50 + fg_rgb[1] * 0.50,
+            sheet_rgb[2] * 0.50 + fg_rgb[2] * 0.50,
         ]);
+        let btn_hov_col = rgb_to_colorref([
+            sheet_rgb[0] * 0.86 + fg_rgb[0] * 0.14,
+            sheet_rgb[1] * 0.86 + fg_rgb[1] * 0.14,
+            sheet_rgb[2] * 0.86 + fg_rgb[2] * 0.14,
+        ]);
+        let accent_col = rgb_to_colorref([acc_f[0], acc_f[1], acc_f[2]]);
         let accent_border = rgb_to_colorref([
-            bg_f[0] * 0.32 + acc_f[0] * 0.68,
-            bg_f[1] * 0.32 + acc_f[1] * 0.68,
-            bg_f[2] * 0.32 + acc_f[2] * 0.68,
+            sheet_rgb[0] * 0.55 + acc_f[0] * 0.45,
+            sheet_rgb[1] * 0.55 + acc_f[1] * 0.45,
+            sheet_rgb[2] * 0.55 + acc_f[2] * 0.45,
         ]);
         let divider_col = rgb_to_colorref([
-            bg_f[0] * 0.87 + fg_f[0] * 0.13,
-            bg_f[1] * 0.87 + fg_f[1] * 0.13,
-            bg_f[2] * 0.87 + fg_f[2] * 0.13,
+            sheet_rgb[0] * 0.86 + fg_rgb[0] * 0.14,
+            sheet_rgb[1] * 0.86 + fg_rgb[1] * 0.14,
+            sheet_rgb[2] * 0.86 + fg_rgb[2] * 0.14,
         ]);
-        let dark = 0.299 * bg_f[0] + 0.587 * bg_f[1] + 0.114 * bg_f[2] < 0.56;
 
+        let body_pt = cfg.body_size.clamp(14.5, 22.0);
         let font = CreateFontW(
-            -((cfg.body_size.clamp(12.0, 22.0) * dpi).round().max(12.0) as i32),
+            -((body_pt * dpi).round().max(14.0) as i32),
             0,
             0,
             0,
@@ -365,11 +465,24 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
             0,
             w!("Microsoft YaHei UI"),
         );
-        if font.0.is_null() {
-            return false;
-        }
+        let header_font = CreateFontW(
+            -((13.0 * dpi).round().max(12.0) as i32),
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w!("Microsoft YaHei UI"),
+        );
         let hint_font = CreateFontW(
-            -((11.0 * dpi).round().max(10.0) as i32),
+            -((12.0 * dpi).round().max(11.0) as i32),
             0,
             0,
             0,
@@ -384,25 +497,37 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
             0,
             w!("Microsoft YaHei UI"),
         );
-        if hint_font.0.is_null() {
-            let _ = DeleteObject(font);
-            return false;
-        }
         let brush = CreateSolidBrush(bg);
-        let accent_brush = CreateSolidBrush(accent_border);
+        let btn_hover_brush = CreateSolidBrush(btn_hov_col);
+        let accent_brush = CreateSolidBrush(accent_col);
+        let accent_pen = CreatePen(PS_SOLID, 1, accent_col);
         let divider_brush = CreateSolidBrush(divider_col);
-        if brush.0.is_null() || accent_brush.0.is_null() || divider_brush.0.is_null() {
-            delete_gdi_resources(font, hint_font, brush, accent_brush, divider_brush);
+        if font.0.is_null()
+            || header_font.0.is_null()
+            || hint_font.0.is_null()
+            || brush.0.is_null()
+            || btn_hover_brush.0.is_null()
+            || accent_brush.0.is_null()
+            || accent_pen.0.is_null()
+            || divider_brush.0.is_null()
+        {
+            delete_gdi_resources(
+                font,
+                header_font,
+                hint_font,
+                brush,
+                btn_hover_brush,
+                accent_brush,
+                accent_pen,
+                divider_brush,
+            );
             return false;
         }
 
         let host = match CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             HOST_CLASS,
-            w!("编辑便签"),
-            // Clip the child EDIT out of the host's own WM_PAINT/WM_ERASEBKGND area; without
-            // this the host background is painted over the edit control and the editor looks
-            // blank.
+            w!("便签编辑"),
             WS_POPUP | WS_CLIPCHILDREN,
             x,
             y,
@@ -415,15 +540,25 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         ) {
             Ok(hwnd) if !hwnd.is_invalid() => hwnd,
             _ => {
-                delete_gdi_resources(font, hint_font, brush, accent_brush, divider_brush);
+                delete_gdi_resources(
+                    font,
+                    header_font,
+                    hint_font,
+                    brush,
+                    btn_hover_brush,
+                    accent_brush,
+                    accent_pen,
+                    divider_brush,
+                );
                 return false;
             }
         };
         dwm::apply_window_material(host, dark, false);
         dwm::apply_window_border_color(host, accent_border);
 
-        // EDIT controls use CRLF line breaks; the card body stores LF.
-        let text: String = DesktopWidgetConfig::normalize_body_newlines(&cfg.body)
+        let normalized_body = DesktopWidgetConfig::normalize_body_newlines(&cfg.body);
+        let char_count = count_visible_chars(&normalized_body);
+        let text: String = normalized_body
             .replace('\n', "\r\n")
             .chars()
             .take(WIDGET_MAX_BODY_CHARS)
@@ -433,6 +568,7 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
             WS_CHILD.0
                 | WS_VISIBLE.0
                 | WS_TABSTOP.0
+                | WS_VSCROLL.0
                 | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL) as u32,
         );
         let edit = CreateWindowExW(
@@ -452,41 +588,60 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         .unwrap_or_default();
         if edit.is_invalid() {
             let _ = DestroyWindow(host);
-            delete_gdi_resources(font, hint_font, brush, accent_brush, divider_brush);
+            delete_gdi_resources(
+                font,
+                header_font,
+                hint_font,
+                brush,
+                btn_hover_brush,
+                accent_brush,
+                accent_pen,
+                divider_brush,
+            );
             return false;
         }
         let _ = SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
         let _ = SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(WIDGET_MAX_BODY_CHARS), LPARAM(0));
         let _ = SetWindowTheme(
             edit,
-            if dark { w!("DarkMode_Explorer") } else { w!("Explorer") },
+            if dark {
+                w!("DarkMode_Explorer")
+            } else {
+                w!("Explorer")
+            },
             PCWSTR::null(),
         );
         let _ = SetWindowTextW(edit, PCWSTR(wide.as_ptr()));
         let old_edit_proc = GetWindowLongPtrW(edit, GWLP_WNDPROC);
-        let hint_h = (22.0 * dpi).round() as i32;
-        let pad = (6.0 * dpi).round() as i32;
 
-        // Publish the state BEFORE subclassing or moving the EDIT control: MoveWindow with
-        // repaint can dispatch WM_PAINT immediately, and any message handled while our subclass
-        // is installed but EDITOR is still empty would fall back to DefWindowProc and paint the
-        // control blank (background only, no text).
+        let title_str = if cfg.title.trim().is_empty() {
+            "便签".to_string()
+        } else {
+            cfg.title.trim().to_string()
+        };
+
         EDITOR.with(|cell| {
             *cell.borrow_mut() = Some(EditorState {
                 host,
                 edit,
                 card,
                 card_id: cfg.id.clone(),
-                card_geom: (cfg.x, cfg.y, cfg.width, cfg.height),
+                title: title_str,
                 old_edit_proc,
                 font,
+                header_font,
                 hint_font,
                 brush,
+                btn_hover_brush,
                 accent_brush,
+                accent_pen,
                 divider_brush,
                 bg,
                 fg,
                 hint,
+                accent_col,
+                char_count,
+                hover: HeaderHover::None,
                 opening: true,
             });
         });
@@ -494,14 +649,8 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         let subclass_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
             edit_subclass_proc;
         let _ = SetWindowLongPtrW(edit, GWLP_WNDPROC, subclass_proc as usize as isize);
-        let _ = MoveWindow(
-            edit,
-            pad,
-            pad,
-            (w - pad * 2).max(40),
-            (h - pad * 2 - hint_h).max(24),
-            true,
-        );
+        let (ex, ey, ew, eh) = edit_child_rect(dpi, w, h);
+        let _ = MoveWindow(edit, ex, ey, ew, eh, true);
 
         let _ = ShowWindow(host, SW_SHOW);
         let _ = SetWindowPos(
@@ -529,7 +678,31 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
     }
 }
 
-unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe fn insert_todo_at_end(edit: HWND) {
+    let cur = edit_text(edit);
+    let prefix = if cur.is_empty() || cur.ends_with('\n') {
+        "- [ ] "
+    } else {
+        "\r\n- [ ] "
+    };
+    let len = SendMessageW(edit, 0x000E, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+    let _ = SendMessageW(edit, EM_SETSEL, WPARAM(len), LPARAM(len as isize));
+    let wide: Vec<u16> = prefix.encode_utf16().chain(Some(0)).collect();
+    let _ = SendMessageW(
+        edit,
+        EM_REPLACESEL,
+        WPARAM(1),
+        LPARAM(wide.as_ptr() as isize),
+    );
+    let _ = SetFocus(edit);
+}
+
+unsafe extern "system" fn host_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
@@ -554,6 +727,113 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 None => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
         }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as i32;
+            let code = (wparam.0 >> 16) & 0xFFFF;
+            if id == EDIT_ID && code == EN_CHANGE_CODE {
+                let edit_hwnd = EDITOR.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .filter(|s| s.host == hwnd)
+                        .map(|s| s.edit)
+                });
+                if let Some(ed) = edit_hwnd {
+                    let count = count_visible_chars(&edit_text(ed));
+                    let changed = EDITOR.with(|cell| {
+                        if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.host == hwnd) {
+                            if s.char_count != count {
+                                s.char_count = count;
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if changed {
+                        let mut rc = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                        let foot_rc = RECT {
+                            left: rc.left,
+                            top: (rc.bottom - (FOOTER_H_DIP * dpi).round() as i32).max(rc.top),
+                            right: rc.right,
+                            bottom: rc.bottom,
+                        };
+                        let _ = InvalidateRect(hwnd, Some(&foot_rc), false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            let next_hov = hit_test_header(dpi, rc.right - rc.left, x, y);
+            let changed = EDITOR.with(|cell| {
+                if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.host == hwnd) {
+                    if s.hover != next_hov {
+                        s.hover = next_hov;
+                        return true;
+                    }
+                }
+                false
+            });
+            if changed {
+                let hdr_rc = RECT {
+                    left: rc.left,
+                    top: rc.top,
+                    right: rc.right,
+                    bottom: (HEADER_H_DIP * dpi).round() as i32,
+                };
+                let _ = InvalidateRect(hwnd, Some(&hdr_rc), false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            let hdr_h = (HEADER_H_DIP * dpi).round() as i32;
+            match hit_test_header(dpi, rc.right - rc.left, x, y) {
+                HeaderHover::Close => {
+                    finish_host(hwnd);
+                    return LRESULT(0);
+                }
+                HeaderHover::AddTodo => {
+                    let edit_hwnd = EDITOR.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .filter(|s| s.host == hwnd)
+                            .map(|s| s.edit)
+                    });
+                    if let Some(ed) = edit_hwnd {
+                        insert_todo_at_end(ed);
+                    }
+                    return LRESULT(0);
+                }
+                HeaderHover::None if y <= hdr_h => {
+                    let _ = ReleaseCapture();
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        WPARAM(HTCAPTION_HIT),
+                        LPARAM(0),
+                    );
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+            EDITOR.with(|cell| {
+                if let Some(s) = cell.borrow().as_ref().filter(|s| s.host == hwnd) {
+                    let _ = SetFocus(s.edit);
+                }
+            });
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 let ready = EDITOR.with(|cell| {
@@ -573,22 +853,17 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             finish_host(hwnd);
             LRESULT(0)
         }
-        WM_LBUTTONDOWN => {
-            EDITOR.with(|cell| {
-                if let Some(s) = cell.borrow().as_ref().filter(|s| s.host == hwnd) {
-                    let _ = SetFocus(s.edit);
-                }
-            });
-            LRESULT(0)
-        }
         WM_NCDESTROY => {
             let state = take_matching(|s| s.host == hwnd);
             if let Some(state) = state {
                 delete_gdi_resources(
                     state.font,
+                    state.header_font,
                     state.hint_font,
                     state.brush,
+                    state.btn_hover_brush,
                     state.accent_brush,
+                    state.accent_pen,
                     state.divider_brush,
                 );
             }
@@ -615,27 +890,46 @@ unsafe fn paint_host(hwnd: HWND) {
             .map(|s| {
                 (
                     s.brush,
+                    s.btn_hover_brush,
                     s.accent_brush,
+                    s.accent_pen,
                     s.divider_brush,
+                    s.fg,
                     s.hint,
+                    s.accent_col,
+                    s.header_font,
                     s.hint_font,
+                    s.title.clone(),
+                    s.char_count,
+                    s.hover,
                     s.edit,
                 )
             })
     });
-    if let Some((brush, accent_brush, divider_brush, hint, hint_font, edit)) = info {
+    if let Some((
+        brush,
+        btn_hover_brush,
+        accent_brush,
+        accent_pen,
+        divider_brush,
+        fg,
+        hint,
+        accent_col,
+        header_font,
+        hint_font,
+        title,
+        char_count,
+        hover,
+        edit,
+    )) = info
+    {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        // Paint only the host's border and the hint strip, never the child EDIT rectangle.
-        // This is belt-and-braces on top of WS_CLIPCHILDREN: some layered/topmost configurations
-        // still let the host's FillRect cover the native edit control, making the editor look
-        // blank.
         let mut hr = RECT::default();
         let mut er = RECT::default();
         let _ = GetWindowRect(hwnd, &mut hr);
-        let edit_ok = GetWindowRect(edit, &mut er).is_ok()
-            && er.right > er.left
-            && er.bottom > er.top;
+        let edit_ok =
+            GetWindowRect(edit, &mut er).is_ok() && er.right > er.left && er.bottom > er.top;
         let edit_rc = if edit_ok {
             RECT {
                 left: er.left - hr.left,
@@ -647,10 +941,30 @@ unsafe fn paint_host(hwnd: HWND) {
             rc
         };
         let strips = [
-            RECT { left: rc.left, top: rc.top, right: rc.right, bottom: edit_rc.top.clamp(rc.top, rc.bottom) },
-            RECT { left: rc.left, top: edit_rc.top, right: edit_rc.left.clamp(rc.left, rc.right), bottom: edit_rc.bottom.clamp(rc.top, rc.bottom) },
-            RECT { left: edit_rc.right.clamp(rc.left, rc.right), top: edit_rc.top, right: rc.right, bottom: edit_rc.bottom.clamp(rc.top, rc.bottom) },
-            RECT { left: rc.left, top: edit_rc.bottom.clamp(rc.top, rc.bottom), right: rc.right, bottom: rc.bottom },
+            RECT {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: edit_rc.top.clamp(rc.top, rc.bottom),
+            },
+            RECT {
+                left: rc.left,
+                top: edit_rc.top,
+                right: edit_rc.left.clamp(rc.left, rc.right),
+                bottom: edit_rc.bottom.clamp(rc.top, rc.bottom),
+            },
+            RECT {
+                left: edit_rc.right.clamp(rc.left, rc.right),
+                top: edit_rc.top,
+                right: rc.right,
+                bottom: edit_rc.bottom.clamp(rc.top, rc.bottom),
+            },
+            RECT {
+                left: rc.left,
+                top: edit_rc.bottom.clamp(rc.top, rc.bottom),
+                right: rc.right,
+                bottom: rc.bottom,
+            },
         ];
         for strip in strips {
             if strip.right > strip.left && strip.bottom > strip.top {
@@ -658,53 +972,131 @@ unsafe fn paint_host(hwnd: HWND) {
             }
         }
 
-        // Crisp 1px outer accent border (outside edit_rc because pad >= 6px).
-        if !accent_brush.0.is_null() && rc.right > rc.left + 2 && rc.bottom > rc.top + 2 {
-            let border_edges = [
-                RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.top + 1 },
-                RECT { left: rc.left, top: rc.bottom - 1, right: rc.right, bottom: rc.bottom },
-                RECT { left: rc.left, top: rc.top, right: rc.left + 1, bottom: rc.bottom },
-                RECT { left: rc.right - 1, top: rc.top, right: rc.right, bottom: rc.bottom },
-            ];
-            for edge in border_edges {
-                let _ = FillRect(hdc, &edge, accent_brush);
-            }
-        }
-
         let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let hint_h = (22.0 * dpi).round() as i32;
-        let hint_top = (rc.bottom - hint_h).max(rc.top);
-        if !divider_brush.0.is_null() && hint_top > edit_rc.bottom {
-            let inset = (8.0 * dpi).round() as i32;
+        let host_w = rc.right - rc.left;
+        let (todo_rc, close_rc, hdr_h) = header_button_rects(dpi, host_w);
+
+        // 1. Header Bar: colored status dot + title + [+ 待办] + [×]
+        let dot_r = (4.5 * dpi).round().max(3.0) as i32;
+        let dot_cx = rc.left + (22.0 * dpi).round() as i32;
+        let dot_cy = rc.top + hdr_h / 2;
+        let old_brush = SelectObject(hdc, HGDIOBJ(accent_brush.0));
+        let old_pen = SelectObject(hdc, HGDIOBJ(accent_pen.0));
+        let _ = Ellipse(
+            hdc,
+            dot_cx - dot_r,
+            dot_cy - dot_r,
+            dot_cx + dot_r,
+            dot_cy + dot_r,
+        );
+        let _ = SelectObject(hdc, old_pen);
+        let _ = SelectObject(hdc, old_brush);
+
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let old_font = SelectObject(hdc, HGDIOBJ(header_font.0));
+        let _ = SetTextColor(hdc, hint);
+        let mut title_rc = RECT {
+            left: dot_cx + dot_r + (8.0 * dpi).round() as i32,
+            top: rc.top,
+            right: (todo_rc.left - (8.0 * dpi).round() as i32).max(dot_cx + 20),
+            bottom: rc.top + hdr_h,
+        };
+        let mut title_wide: Vec<u16> = format!("{title} · 编辑中").encode_utf16().collect();
+        let _ = DrawTextW(
+            hdc,
+            &mut title_wide,
+            &mut title_rc,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+
+        // [+ 待办] button
+        if hover == HeaderHover::AddTodo && !btn_hover_brush.0.is_null() {
+            let _ = FillRect(hdc, &todo_rc, btn_hover_brush);
+        }
+        let _ = SelectObject(hdc, HGDIOBJ(hint_font.0));
+        let _ = SetTextColor(
+            hdc,
+            if hover == HeaderHover::AddTodo {
+                accent_col
+            } else {
+                hint
+            },
+        );
+        let mut todo_lbl: Vec<u16> = "+ 待办".encode_utf16().collect();
+        let mut todo_draw_rc = todo_rc;
+        let _ = DrawTextW(
+            hdc,
+            &mut todo_lbl,
+            &mut todo_draw_rc,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+
+        // [×] close button
+        if hover == HeaderHover::Close && !btn_hover_brush.0.is_null() {
+            let _ = FillRect(hdc, &close_rc, btn_hover_brush);
+        }
+        let _ = SelectObject(hdc, HGDIOBJ(header_font.0));
+        let _ = SetTextColor(
+            hdc,
+            if hover == HeaderHover::Close { fg } else { hint },
+        );
+        let mut close_lbl: Vec<u16> = "×".encode_utf16().collect();
+        let mut close_draw_rc = close_rc;
+        let _ = DrawTextW(
+            hdc,
+            &mut close_lbl,
+            &mut close_draw_rc,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+
+        // 2. Footer Status Bar: crisp 1px divider + "{N} 字 · 自动保存" left + shortcut hint right
+        let foot_h = (FOOTER_H_DIP * dpi).round() as i32;
+        let foot_top = (rc.bottom - foot_h).max(rc.top);
+        let inset = (SIDE_PAD_DIP * dpi).round() as i32;
+        if !divider_brush.0.is_null() && foot_top > edit_rc.bottom - 2 {
             let sep = RECT {
                 left: (rc.left + inset).min(rc.right),
-                top: hint_top,
+                top: foot_top,
                 right: (rc.right - inset).max(rc.left),
-                bottom: (hint_top + 1).min(rc.bottom),
+                bottom: (foot_top + 1).min(rc.bottom),
             };
             if sep.right > sep.left {
                 let _ = FillRect(hdc, &sep, divider_brush);
             }
         }
 
-        let mut hint_rc = RECT {
-            left: rc.left + (10.0 * dpi) as i32,
-            top: hint_top + 1,
-            right: rc.right - (8.0 * dpi) as i32,
-            bottom: rc.bottom - 1,
+        let _ = SelectObject(hdc, HGDIOBJ(hint_font.0));
+        let _ = SetTextColor(hdc, hint);
+        let mut left_rc = RECT {
+            left: rc.left + inset,
+            top: foot_top + 1,
+            right: rc.left + host_w / 2,
+            bottom: rc.bottom - 2,
         };
-        let mut text: Vec<u16> = "Esc / 点击外部保存 · Ctrl+Enter 完成"
+        let mut count_wide: Vec<u16> = format!("{char_count} 字 · 自动保存")
             .encode_utf16()
             .collect();
-        let old_font = SelectObject(hdc, hint_font);
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, hint);
         let _ = DrawTextW(
             hdc,
-            &mut text,
-            &mut hint_rc,
+            &mut count_wide,
+            &mut left_rc,
             DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
+
+        let mut right_rc = RECT {
+            left: rc.left + host_w / 2,
+            top: foot_top + 1,
+            right: rc.right - inset,
+            bottom: rc.bottom - 2,
+        };
+        let mut right_wide: Vec<u16> = "Esc 完成 · Enter 续写待办".encode_utf16().collect();
+        let _ = DrawTextW(
+            hdc,
+            &mut right_wide,
+            &mut right_rc,
+            DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+
         let _ = SelectObject(hdc, old_font);
     }
     let _ = EndPaint(hwnd, &ps);
@@ -771,7 +1163,6 @@ unsafe fn ime_composing(edit: HWND) -> bool {
 
 /// Pressing Enter at the end of any checklist line inserts an undoable unchecked todo continuation,
 /// or clears an empty `- [ ] ` prefix to exit checklist mode cleanly.
-/// Returns `true` when the key was handled (the default newline insertion must not run).
 unsafe fn try_continue_todo(edit: HWND) -> bool {
     let text = edit_text(edit);
     if text.is_empty() {
@@ -786,11 +1177,7 @@ unsafe fn try_continue_todo(edit: HWND) -> bool {
         WPARAM(&mut start_u32 as *mut u32 as usize),
         LPARAM(&mut end_u32 as *mut u32 as isize),
     );
-    match DesktopWidgetConfig::checklist_enter_op(
-        &utf16,
-        start_u32 as usize,
-        end_u32 as usize,
-    ) {
+    match DesktopWidgetConfig::checklist_enter_op(&utf16, start_u32 as usize, end_u32 as usize) {
         Some(ChecklistEnterOp::InsertContinuation(cont)) => {
             let mut insert: Vec<u16> = cont.encode_utf16().collect();
             insert.push(0);

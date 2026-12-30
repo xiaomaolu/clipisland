@@ -45,10 +45,10 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetCursorPos,
-    GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, LoadIconW, MA_NOACTIVATE,
-    RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS,
-    GWLP_USERDATA, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, LoadIconW,
+    MA_NOACTIVATE, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_SHOWNOACTIVATE, WINDOWPOS, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
     WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -97,6 +97,8 @@ struct DragState {
     start_cursor: POINT,
     start_cfg: DesktopWidgetConfig,
     sticker_grab_offset: (f32, f32),
+    moved: bool,
+    click_opens_sticky: bool,
 }
 
 struct WidgetCtx {
@@ -587,7 +589,19 @@ fn cursor_for_hit(lx: f32, ly: f32, cfg: &DesktopWidgetConfig) -> PCWSTR {
     } else if top || bottom {
         IDC_SIZENS
     } else if lx >= 0.0 && ly >= 0.0 && lx <= cfg.width as f32 && ly <= cfg.height as f32 {
-        IDC_SIZEALL
+        if cfg.kind.is_sticky_note() {
+            if sticky_action_hit(cfg, lx, ly).is_some()
+                || sticky_note_checkbox_hit(cfg, lx, ly).is_some()
+            {
+                IDC_HAND
+            } else if ly >= clipisland_core::widgets::network_content_top(cfg) - 4.0 {
+                IDC_IBEAM
+            } else {
+                IDC_SIZEALL
+            }
+        } else {
+            IDC_SIZEALL
+        }
     } else {
         IDC_ARROW
     }
@@ -600,13 +614,17 @@ fn apply_cursor(ctx: &WidgetCtx) {
             let _ = ScreenToClient(ctx.hwnd, &mut pt);
             let lx = pt.x as f32 / ctx.dpi - SHADOW_PAD_X;
             let ly = pt.y as f32 / ctx.dpi - SHADOW_PAD_TOP;
-            let id = cursor_for_hit(lx, ly, &ctx.cfg);
+            let id = if ctx.drag.as_ref().is_some_and(|d| d.moved) {
+                IDC_SIZEALL
+            } else {
+                cursor_for_hit(lx, ly, &ctx.cfg)
+            };
             SetCursor(LoadCursorW(None, id).unwrap_or_default());
         }
     }
 }
 
-fn begin_drag(ctx: &mut WidgetCtx, lparam: LPARAM) {
+fn begin_drag(ctx: &mut WidgetCtx, lparam: LPARAM, allow_sticky_open_on_click: bool) {
     let (lx, ly) = card_local_dip(ctx, lparam);
     let (left, right, top, bottom) = edge_flags(&ctx.cfg, lx, ly);
     let mut grab_offset = (0.0f32, 0.0f32);
@@ -627,6 +645,9 @@ fn begin_drag(ctx: &mut WidgetCtx, lparam: LPARAM) {
     } else {
         return;
     };
+    let click_opens_sticky = allow_sticky_open_on_click
+        && ctx.cfg.kind.is_sticky_note()
+        && matches!(kind, DragKind::Move);
     let mut pt = POINT::default();
     let _ = unsafe { GetCursorPos(&mut pt) };
     ctx.drag = Some(DragState {
@@ -634,6 +655,8 @@ fn begin_drag(ctx: &mut WidgetCtx, lparam: LPARAM) {
         start_cursor: pt,
         start_cfg: ctx.cfg.clone(),
         sticker_grab_offset: grab_offset,
+        moved: false,
+        click_opens_sticky,
     });
     unsafe {
         SetCapture(ctx.hwnd);
@@ -703,12 +726,13 @@ fn snap_targets(exclude_hwnd: HWND, exclude_id: &str, center: POINT) -> (Vec<Axi
 }
 
 fn update_drag(ctx: &mut WidgetCtx) {
-    let Some(drag) = ctx.drag.as_ref() else {
+    let Some(drag_ref) = ctx.drag.as_ref() else {
         return;
     };
-    let kind = drag.kind;
-    let start_cfg = drag.start_cfg.clone();
-    let start_cursor = drag.start_cursor;
+    let kind = drag_ref.kind;
+    let start_cfg = drag_ref.start_cfg.clone();
+    let start_cursor = drag_ref.start_cursor;
+    let already_moved = drag_ref.moved;
     let mut pt = POINT::default();
     unsafe {
         if GetCursorPos(&mut pt).is_err() {
@@ -718,6 +742,14 @@ fn update_drag(ctx: &mut WidgetCtx) {
     let dx = pt.x - start_cursor.x;
     let dy = pt.y - start_cursor.y;
     let dpi = ctx.dpi;
+    if !already_moved {
+        if (dx as f32).hypot(dy as f32) < (5.0 * dpi).max(4.0) {
+            return;
+        }
+        if let Some(d) = ctx.drag.as_mut() {
+            d.moved = true;
+        }
+    }
 
     match kind {
         DragKind::Move => {
@@ -862,6 +894,11 @@ fn update_drag(ctx: &mut WidgetCtx) {
             ctx.render();
         }
         DragKind::MoveSticker(idx) => {
+            let grab_off = ctx
+                .drag
+                .as_ref()
+                .map(|d| d.sticker_grab_offset)
+                .unwrap_or((0.0, 0.0));
             // Convert current cursor screen position into card-local ratio and keep grab offset.
             let mut client_pt = pt;
             unsafe {
@@ -869,8 +906,8 @@ fn update_drag(ctx: &mut WidgetCtx) {
             }
             let lx_dip = client_pt.x as f32 / dpi - SHADOW_PAD_X;
             let ly_dip = client_pt.y as f32 / dpi - SHADOW_PAD_TOP;
-            let xr = lx_dip / (ctx.cfg.width.max(1) as f32) + drag.sticker_grab_offset.0;
-            let yr = ly_dip / (ctx.cfg.height.max(1) as f32) + drag.sticker_grab_offset.1;
+            let xr = lx_dip / (ctx.cfg.width.max(1) as f32) + grab_off.0;
+            let yr = ly_dip / (ctx.cfg.height.max(1) as f32) + grab_off.1;
             if let Some(el) = ctx.cfg.elements.get_mut(idx) {
                 el.x_ratio = xr.clamp(0.04, 0.96);
                 el.y_ratio = yr.clamp(0.05, 0.95);
@@ -880,8 +917,13 @@ fn update_drag(ctx: &mut WidgetCtx) {
     }
 }
 
-/// Returns (id, optional geometry tuple, optional elements list) after ending a drag.
-fn end_drag(ctx: &mut WidgetCtx) -> Option<(String, Option<(i32, i32, i32, i32)>, Option<Vec<clipisland_core::widgets::WidgetElement>>)> {
+enum DragOutcome {
+    OpenSticky(DesktopWidgetConfig),
+    PersistElements(String, Vec<clipisland_core::widgets::WidgetElement>),
+    PersistGeometry(String, (i32, i32, i32, i32)),
+}
+
+fn end_drag(ctx: &mut WidgetCtx) -> Option<DragOutcome> {
     let drag = ctx.drag.take();
     let had_guides = ctx.guide_x.is_some() || ctx.guide_y.is_some();
     ctx.guide_x = None;
@@ -892,12 +934,20 @@ fn end_drag(ctx: &mut WidgetCtx) -> Option<(String, Option<(i32, i32, i32, i32)>
     unsafe {
         let _ = ReleaseCapture();
     }
-    drag.map(|d| match d.kind {
-        DragKind::MoveSticker(_) => (ctx.id.clone(), None, Some(ctx.cfg.elements.clone())),
-        _ => (
+    let d = drag?;
+    if !d.moved {
+        if d.click_opens_sticky {
+            return Some(DragOutcome::OpenSticky(ctx.cfg.clone()));
+        }
+        return None;
+    }
+    Some(match d.kind {
+        DragKind::MoveSticker(_) => {
+            DragOutcome::PersistElements(ctx.id.clone(), ctx.cfg.elements.clone())
+        }
+        _ => DragOutcome::PersistGeometry(
             ctx.id.clone(),
-            Some((ctx.cfg.x, ctx.cfg.y, ctx.cfg.width, ctx.cfg.height)),
-            None,
+            (ctx.cfg.x, ctx.cfg.y, ctx.cfg.width, ctx.cfg.height),
         ),
     })
 }
@@ -1119,8 +1169,10 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             if let Some(ctx) = ctx_mut(hwnd) {
+                let mut was_editing = false;
                 if ctx.cfg.kind.is_sticky_note() {
                     if sticky_editor::is_editing_for(hwnd) {
+                        was_editing = true;
                         sticky_editor::finish_for_card(hwnd);
                     }
                     let x = (lparam.0 & 0xFFFF) as i16 as f32 / ctx.dpi;
@@ -1162,7 +1214,7 @@ unsafe extern "system" fn widget_wnd_proc(
                         }
                     }
                 }
-                begin_drag(ctx, lparam);
+                begin_drag(ctx, lparam, !was_editing);
             }
             LRESULT(0)
         }
@@ -1187,17 +1239,24 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let persisted = ctx_mut(hwnd).and_then(end_drag);
-            if let Some((id, geom, elems)) = persisted {
-                if let Some(els) = elems {
+            let outcome = ctx_mut(hwnd).and_then(end_drag);
+            match outcome {
+                Some(DragOutcome::OpenSticky(cfg_snapshot)) => {
+                    if !sticky_editor::open_for_card(hwnd, &cfg_snapshot) {
+                        island_window::open_widget_detail_by_id(&cfg_snapshot.id);
+                    }
+                }
+                Some(DragOutcome::PersistElements(id, els)) => {
                     if !island_window::persist_widget_elements(&id, els) {
                         island_window::resync_desktop_widgets();
                     }
-                } else if let Some((x, y, w, h)) = geom {
+                }
+                Some(DragOutcome::PersistGeometry(id, (x, y, w, h))) => {
                     if !island_window::persist_widget_geometry(&id, x, y, w, h) {
                         island_window::resync_desktop_widgets();
                     }
                 }
+                None => {}
             }
             LRESULT(0)
         }

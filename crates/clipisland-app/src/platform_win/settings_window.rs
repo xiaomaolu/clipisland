@@ -4526,14 +4526,14 @@ fn paint_settings(st: &SettingsState) -> bool {
                 draw_switch_row(
                     rt, d2d, cx, cr, 62.0,
                     "接入系统通知",
-                    "同步通知中心并自动提取验证码",
+                    "同步通知中心、实时横幅与微信/IM提醒",
                     st.config.notifications.enabled,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
                     rt, d2d, cx, cr, 118.0,
                     "顶部弹窗提醒",
-                    "点击胶囊一键复制",
+                    "点击一键打开应用或复制验证码",
                     st.config.notifications.island_banner,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );

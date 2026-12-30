@@ -20,19 +20,33 @@ pub enum NotificationRowRole {
     ExpandedGroupChild,
 }
 
-/// One captured Windows system notification (or synthetic local test notification).
+/// Delivery channel through which a notification entered ClipIsland.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotificationChannel {
+    /// Persisted Windows Notification Center record (`wpndatabase.db`).
+    #[default]
+    WpnToast,
+    /// Real-time ephemeral Toast / alert popup captured via WinEvent + UI Automation.
+    LiveToast,
+    /// Native Win32 `HSHELL_FLASH` taskbar attention request (e.g. WeChat PC, QQ, desktop IMs).
+    ShellAttention,
+    /// Synthetic in-app test notification.
+    LocalTest,
+}
+
+/// One captured Windows system notification, live toast banner, or IM taskbar attention alert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemNotification {
     /// Positive IDs come from Windows `wpndatabase.db` (`Notification.Id`).
-    /// Negative IDs are reserved for synthetic/in-app test notifications.
+    /// Negative IDs are assigned to live UIA toasts, shell attention alerts, and local test items.
     pub id: i64,
-    /// Raw Windows AUMID / handler primary ID (e.g. `Microsoft.Windows.Explorer`).
+    /// Raw Windows AUMID, executable path, or handler primary ID.
     pub app_id: String,
-    /// Friendly display name resolved from `HandlerAssets` or AUMID heuristics.
+    /// Friendly display name resolved from `HandlerAssets`, process path, or AUMID heuristics.
     pub app_name: String,
-    /// Primary notification headline (first `<text>` node in toast XML).
+    /// Primary notification headline (first `<text>` node or conversation summary).
     pub title: String,
-    /// Secondary notification body (remaining `<text>` nodes joined cleanly).
+    /// Secondary notification body (remaining `<text>` nodes or action prompt).
     pub body: String,
     /// Optional attribution / header title (e.g. workspace or sender group).
     pub attribution: Option<String>,
@@ -46,11 +60,42 @@ pub struct SystemNotification {
     pub repeat_count: usize,
     /// All underlying notification IDs belonging to this card (for group read/dismiss).
     pub grouped_ids: Vec<i64>,
-    /// Stacking role for UI rendering and click behavior (expand/collapse vs copy single).
+    /// Stacking role for UI rendering and click behavior (expand/collapse vs copy/activate).
     pub stack_role: NotificationRowRole,
+    /// Ingestion channel (`WpnToast`, `LiveToast`, `ShellAttention`, `LocalTest`).
+    pub channel: NotificationChannel,
+    /// Optional Win32 `HWND` (`isize`) of the flashing/alerting source window for 1-click activation.
+    pub source_hwnd: isize,
+    /// Optional Win32 process ID of the source application.
+    pub source_pid: u32,
+    /// Optional full executable path of the source application.
+    pub source_exe: Option<String>,
 }
 
 impl SystemNotification {
+    /// True when this notification originates from desktop WeChat (`WeChat.exe` / `Weixin.exe`),
+    /// excluding Enterprise WeCom (`WXWork`).
+    pub fn is_wechat_family(&self) -> bool {
+        if self.app_name == "微信" {
+            return true;
+        }
+        let check = |s: &str| {
+            let l = s.to_ascii_lowercase();
+            !l.contains("wxwork")
+                && !l.contains("wecom")
+                && (l.contains("weixin") || l.contains("wechat"))
+        };
+        check(&self.app_id) || self.source_exe.as_deref().is_some_and(check)
+    }
+
+    /// True when clicking this notification (when no OTP is being copied) should activate/open
+    /// the originating desktop application window instead of copying placeholder text.
+    pub fn can_activate_source(&self) -> bool {
+        self.channel == NotificationChannel::ShellAttention
+            || self.source_hwnd != 0
+            || self.is_wechat_family()
+    }
+
     /// Stable grouping key used to stack repetitive notifications from the same app + topic.
     pub fn dedup_key(&self) -> String {
         let app = self.app_name.trim().to_ascii_lowercase();
@@ -85,7 +130,7 @@ impl SystemNotification {
         }
     }
 
-    /// Text placed on the clipboard when the user clicks to copy the full notification.
+    /// Text placed on the clipboard when the user explicitly copies the notification.
     pub fn copyable_text(&self) -> String {
         match (self.title.trim().is_empty(), self.body.trim().is_empty()) {
             (false, false) => format!("{}\n{}", self.title.trim(), self.body.trim()),
@@ -111,11 +156,20 @@ impl SystemNotification {
         if let Some(ref otp) = self.otp_code {
             return format!("验证码 {otp} · 点击一键复制");
         }
+        if self.channel == NotificationChannel::ShellAttention {
+            let body = flatten_whitespace(&self.body);
+            if !body.is_empty() {
+                return body;
+            }
+            return format!("点击直接打开{}", self.app_name);
+        }
         let body = flatten_whitespace(&self.body);
         if !body.is_empty() {
             body
         } else if let Some(ref attr) = self.attribution {
             attr.clone()
+        } else if self.can_activate_source() {
+            format!("点击打开{}", self.app_name)
         } else {
             "点击查看通知详情".to_string()
         }
@@ -127,6 +181,8 @@ impl SystemNotification {
 pub struct NotificationListenerStatus {
     pub watching: bool,
     pub db_found: bool,
+    pub shell_hook_active: bool,
+    pub live_uia_active: bool,
     pub total_synced: usize,
     pub last_error: Option<String>,
 }
@@ -134,16 +190,33 @@ pub struct NotificationListenerStatus {
 impl NotificationListenerStatus {
     /// Human-readable one-line status for Island empty states and Settings.
     pub fn summary(&self) -> String {
-        if let Some(ref err) = self.last_error {
-            format!("监听异常：{err}")
-        } else if !self.watching {
-            "监听未启动（可在设置中开启）".to_string()
-        } else if !self.db_found {
-            "正在等待 Windows 通知中心初始化…".to_string()
-        } else if self.total_synced > 0 {
-            format!("实时监听中（零轮询）· 已同步 {} 条", self.total_synced)
+        if !self.watching && !self.shell_hook_active && !self.live_uia_active {
+            if let Some(ref err) = self.last_error {
+                return format!("监听异常：{err}");
+            }
+            return "监听未启动（可在设置中开启）".to_string();
+        }
+        let mut channels = Vec::with_capacity(3);
+        if self.watching && self.db_found {
+            channels.push("通知中心");
+        }
+        if self.live_uia_active {
+            channels.push("实时横幅");
+        }
+        if self.shell_hook_active {
+            channels.push("微信/IM提醒");
+        }
+        let ch_str = if channels.is_empty() {
+            "等待通知源初始化…".to_string()
         } else {
-            "实时监听中（零轮询）· 等待新系统通知".to_string()
+            format!("多渠道监听中（{}）", channels.join(" + "))
+        };
+        if self.total_synced > 0 {
+            format!("{ch_str} · 已同步 {} 条", self.total_synced)
+        } else if let Some(ref err) = self.last_error {
+            format!("{ch_str} · {err}")
+        } else {
+            ch_str
         }
     }
 }
@@ -396,8 +469,8 @@ pub fn extract_otp_code(title: &str, body: &str) -> Option<String> {
     best
 }
 
-/// Maps a raw Windows AUMID / `NotificationHandler.PrimaryId` (and optional `HandlerAssets` name)
-/// to a clean human-readable app label.
+/// Maps a raw Windows AUMID, executable path, or `NotificationHandler.PrimaryId`
+/// (and optional `HandlerAssets` name) to a clean human-readable app label.
 pub fn resolve_app_display_name(primary_id: &str, asset_display_name: Option<&str>) -> String {
     if let Some(name) = asset_display_name {
         let trimmed = name.trim();
@@ -411,26 +484,38 @@ pub fn resolve_app_display_name(primary_id: &str, asset_display_name: Option<&st
         return "系统通知".to_string();
     }
     let lower = raw.to_ascii_lowercase();
+    // Match specific enterprise variants before generic substring matches (e.g. wxwork before weixin).
     let known: &[(&str, &str)] = &[
-        ("wechat", "微信"),
-        ("weixin", "微信"),
         ("wxwork", "企业微信"),
         ("wecom", "企业微信"),
+        ("wechat", "微信"),
+        ("weixin", "微信"),
+        ("qqnt", "QQ"),
         ("tencent.qq", "QQ"),
         ("qq.exe", "QQ"),
+        ("\\qq\\", "QQ"),
+        ("tim.exe", "TIM"),
         ("feishu", "飞书"),
         ("lark", "飞书"),
         ("dingtalk", "钉钉"),
+        ("aliim", "阿里旺旺"),
+        ("qianniu", "千牛"),
         ("telegram", "Telegram"),
+        ("whatsapp", "WhatsApp"),
         ("discord", "Discord"),
         ("slack", "Slack"),
         ("msteams", "Teams"),
         ("teams", "Teams"),
+        ("foxmail", "Foxmail"),
+        ("thunderbird", "Thunderbird"),
         ("outlook", "Outlook"),
         ("windowscommunicationsapps", "邮件与日历"),
         ("msedge", "Edge"),
         ("chrome", "Chrome"),
         ("firefox", "Firefox"),
+        ("cursor.exe", "Cursor"),
+        ("windsurf", "Windsurf"),
+        ("antigravity", "Antigravity"),
         ("visualstudiocode", "VS Code"),
         ("code.exe", "VS Code"),
         ("sechealthui", "Windows 安全中心"),
@@ -472,6 +557,128 @@ pub fn resolve_app_display_name(primary_id: &str, asset_display_name: Option<&st
     }
 }
 
+/// Returns true for OS shell chrome / self processes whose taskbar flashes should not be surfaced
+/// as user notifications.
+pub fn should_ignore_shell_flash_exe(exe_or_id: &str) -> bool {
+    let leaf = exe_or_id
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_or_id)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        leaf.as_str(),
+        ""
+            | "explorer.exe"
+            | "shellexperiencehost.exe"
+            | "searchhost.exe"
+            | "startmenuexperiencehost.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+            | "dwm.exe"
+            | "taskmgr.exe"
+            | "clipisland.exe"
+    )
+}
+
+/// Extracts a clean `(headline, body)` pair from a flashing application's window title.
+///
+/// Handles apps like WeChat (`"微信"` -> generic reminder) as well as apps that embed conversation
+/// names or unread counts in their title bar (e.g. `"产品研发群 (3) - 企业微信"`, `"Telegram (5)"`).
+pub fn parse_window_attention_summary(app_name: &str, window_title: &str) -> (String, String) {
+    let t = flatten_whitespace(window_title);
+    let lower = t.to_ascii_lowercase();
+    let is_internal_chrome = t.is_empty()
+        || t.eq_ignore_ascii_case(app_name)
+        || matches!(
+            lower.as_str(),
+            "wechat"
+                | "weixin"
+                | "qq"
+                | "msctfime ui"
+                | "default ime"
+                | "trayicon"
+                | "gdi+ window"
+        );
+    let open_hint = format!("点击直接打开{}", app_name);
+    if is_internal_chrome {
+        return ("收到新消息提醒".to_string(), open_hint);
+    }
+
+    // Strip redundant trailing " - AppName" or " — AppName"
+    let mut cleaned = t.as_str();
+    for sep in [" - ", " — ", " – ", " | "] {
+        let suffix = format!("{sep}{app_name}");
+        if cleaned.len() > suffix.len()
+            && cleaned[cleaned.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+        {
+            cleaned = cleaned[..cleaned.len() - suffix.len()].trim();
+            break;
+        }
+    }
+    // Also strip leading app name if remaining is pure unread badge like "Telegram (5)" -> "(5)"
+    if let Some(rest) = cleaned.strip_prefix(app_name) {
+        let rest = rest.trim();
+        if rest.starts_with('(') || rest.starts_with('（') || rest.starts_with('[') {
+            return (format!("收到新消息 {rest}"), open_hint);
+        }
+    }
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case(app_name) {
+        ("收到新消息提醒".to_string(), open_hint)
+    } else {
+        (cleaned.to_string(), open_hint)
+    }
+}
+
+/// Decodes a `wpndatabase.db` `Payload` column supporting UTF-8, UTF-8 BOM, UTF-16LE (with or
+/// without BOM), and UTF-16BE BOM.
+pub fn decode_payload_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest)
+            .trim_matches('\0')
+            .to_string();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units)
+            .trim_matches('\0')
+            .to_string();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units)
+            .trim_matches('\0')
+            .to_string();
+    }
+    // Heuristic BOM-less UTF-16LE XML (e.g. `<\0t\0o\0a\0s\0t\0`)
+    if bytes.len() >= 8
+        && bytes.len() % 2 == 0
+        && bytes[1] == 0
+        && bytes[3] == 0
+        && matches!(bytes[0], b'<' | b' ' | b'\t' | b'\r' | b'\n')
+    {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units)
+            .trim_matches('\0')
+            .to_string();
+    }
+    String::from_utf8_lossy(bytes)
+        .trim_matches('\0')
+        .to_string()
+}
+
 /// Reads recent Toast notifications from a Windows `wpndatabase.db` SQLite store strictly read-only.
 ///
 /// Works on both Windows 10 (1607+) and Windows 11 without package identity or elevation.
@@ -508,7 +715,7 @@ pub fn read_wpn_notifications(
     let sql = "SELECT n.Id, n.HandlerId, n.ArrivalTime, n.Payload, COALESCE(h.PrimaryId, '') \
                FROM Notification n \
                LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
-               WHERE LOWER(COALESCE(n.Type, '')) = 'toast' \
+               WHERE LOWER(COALESCE(n.Type, '')) IN ('toast', 'toastnotification') \
                  AND n.Payload IS NOT NULL \
                ORDER BY n.ArrivalTime DESC, n.Id DESC \
                LIMIT ?1";
@@ -524,12 +731,8 @@ pub fn read_wpn_notifications(
             let arrival_ft: i64 = row.get::<_, Option<i64>>(2)?.unwrap_or(0);
             let payload_val = row.get_ref(3)?;
             let payload_str = match payload_val {
-                rusqlite::types::ValueRef::Text(bytes) => {
-                    String::from_utf8_lossy(bytes).into_owned()
-                }
-                rusqlite::types::ValueRef::Blob(bytes) => {
-                    String::from_utf8_lossy(bytes).into_owned()
-                }
+                rusqlite::types::ValueRef::Text(bytes) => decode_payload_bytes(bytes),
+                rusqlite::types::ValueRef::Blob(bytes) => decode_payload_bytes(bytes),
                 _ => String::new(),
             };
             let primary_id: String = row.get(4)?;
@@ -560,20 +763,51 @@ pub fn read_wpn_notifications(
             repeat_count: 1,
             grouped_ids: vec![id],
             stack_role: NotificationRowRole::Single,
+            channel: NotificationChannel::WpnToast,
+            source_hwnd: 0,
+            source_pid: 0,
+            source_exe: None,
         });
     }
     Ok(out)
 }
 
-/// Stateful in-memory notification feed supporting initial quiet hydration, live new-arrival
-/// detection, read/dismiss tracking, synthetic test notifications, and filtering.
+fn content_matches_cross_channel(a: &SystemNotification, b: &SystemNotification) -> bool {
+    if (a.arrived_at_ms - b.arrived_at_ms).abs() > 45_000 {
+        return false;
+    }
+    let at = flatten_whitespace(&a.title);
+    let bt = flatten_whitespace(&b.title);
+    let ab = flatten_whitespace(&a.body);
+    let bb = flatten_whitespace(&b.body);
+    if at == bt && ab == bb && !at.is_empty() {
+        return a.app_name.eq_ignore_ascii_case(&b.app_name)
+            || a.app_name == "系统通知"
+            || b.app_name == "系统通知";
+    }
+    // Live UIA toast may include app header as first text line: `[app, title, body]` vs WPN `(title, body)`.
+    let a_joined = flatten_whitespace(&format!("{} {}", a.title, a.body));
+    let b_joined = flatten_whitespace(&format!("{} {}", b.title, b.body));
+    !a_joined.is_empty()
+        && a_joined == b_joined
+        && (a.app_name.eq_ignore_ascii_case(&b.app_name)
+            || a.app_name == "系统通知"
+            || b.app_name == "系统通知")
+}
+
+/// Stateful in-memory notification feed supporting multi-channel fusion (`wpndatabase.db`,
+/// live ephemeral UIA toast popups, and Win32 `HSHELL_FLASH` IM attention alerts), read/dismiss
+/// tracking, foreground auto-read, and duplicate stacking.
 #[derive(Debug, Default)]
 pub struct NotificationFeed {
     items: Vec<SystemNotification>,
-    seen_ids: HashSet<i64>,
+    /// Tracks `(id, arrived_at_ms)` of rows currently/previously observed in `wpndatabase.db`
+    /// so row-ID reuse after clearing Windows Action Center never suppresses new notifications.
+    seen_wpn: HashMap<i64, i64>,
     read_ids: HashSet<i64>,
-    dismissed_ids: HashSet<i64>,
+    dismissed_wpn: HashMap<i64, i64>,
     high_water_id: i64,
+    high_water_arrival_ms: i64,
     next_local_id: i64,
     initialized: bool,
     max_items: usize,
@@ -583,10 +817,11 @@ impl NotificationFeed {
     pub fn new(max_items: usize) -> Self {
         Self {
             items: Vec::new(),
-            seen_ids: HashSet::new(),
+            seen_wpn: HashMap::new(),
             read_ids: HashSet::new(),
-            dismissed_ids: HashSet::new(),
+            dismissed_wpn: HashMap::new(),
             high_water_id: 0,
+            high_water_arrival_ms: 0,
             next_local_id: -1,
             initialized: false,
             max_items: max_items.clamp(20, 200),
@@ -600,68 +835,329 @@ impl NotificationFeed {
         }
     }
 
+    fn sort_and_trim(&mut self) {
+        self.items
+            .sort_by(|a, b| b.arrived_at_ms.cmp(&a.arrived_at_ms).then_with(|| b.id.cmp(&a.id)));
+        if self.items.len() > self.max_items {
+            self.items.truncate(self.max_items);
+        }
+    }
+
     /// Reconciles a fresh snapshot from `wpndatabase.db` and returns genuinely newly arrived
     /// notifications (empty on the very first hydration so startup never floods banners).
     pub fn ingest_wpn_snapshot(&mut self, snapshot: Vec<SystemNotification>) -> Vec<SystemNotification> {
         let mut newly_arrived = Vec::new();
         let initial_pass = !self.initialized;
 
+        // Detect if Windows Action Center was cleared (snapshot is empty or its max ID dropped).
+        let snap_max_id = snapshot.iter().map(|i| i.id).max().unwrap_or(0);
+        if !initial_pass && snap_max_id < self.high_water_id {
+            let live_ids: HashSet<i64> = snapshot.iter().map(|i| i.id).collect();
+            self.seen_wpn.retain(|id, _| live_ids.contains(id));
+            self.high_water_id = snap_max_id;
+        }
+
         for mut item in snapshot {
             if item.id <= 0 {
                 continue;
             }
-            if self.dismissed_ids.contains(&item.id) {
-                self.seen_ids.insert(item.id);
-                self.high_water_id = self.high_water_id.max(item.id);
-                continue;
+            item.channel = NotificationChannel::WpnToast;
+
+            // Only treat as dismissed if the exact same `(id, arrived_at_ms)` was dismissed
+            // (so a reused row ID with a newer ArrivalTime is never mistakenly dropped).
+            if let Some(&dismissed_ts) = self.dismissed_wpn.get(&item.id) {
+                if dismissed_ts == item.arrived_at_ms || item.arrived_at_ms == 0 {
+                    self.seen_wpn.insert(item.id, item.arrived_at_ms);
+                    self.high_water_id = self.high_water_id.max(item.id);
+                    self.high_water_arrival_ms = self.high_water_arrival_ms.max(item.arrived_at_ms);
+                    continue;
+                }
+                self.dismissed_wpn.remove(&item.id);
+                self.read_ids.remove(&item.id);
             }
 
-            let is_new = !self.seen_ids.contains(&item.id) && item.id > self.high_water_id;
-            self.seen_ids.insert(item.id);
+            let previously_seen_same = self
+                .seen_wpn
+                .get(&item.id)
+                .is_some_and(|&prev_ts| prev_ts == item.arrived_at_ms);
+            let is_new = !previously_seen_same
+                && (item.id > self.high_water_id
+                    || (item.arrived_at_ms > 0 && item.arrived_at_ms > self.high_water_arrival_ms));
+            self.seen_wpn.insert(item.id, item.arrived_at_ms);
 
             if initial_pass {
-                // Hydrate recent notifications as already read so startup doesn't scream unread/banners.
                 item.read = true;
                 self.read_ids.insert(item.id);
-            } else {
+            } else if previously_seen_same {
                 item.read = self.read_ids.contains(&item.id);
+            } else {
+                // Brand new or reused ID with newer timestamp starts unread
+                self.read_ids.remove(&item.id);
+                item.read = false;
             }
 
             if let Some(existing) = self.items.iter_mut().find(|n| n.id == item.id) {
-                let was_read = existing.read;
-                *existing = item;
-                existing.read = was_read || self.read_ids.contains(&existing.id);
-            } else {
+                let was_read = if previously_seen_same {
+                    existing.read || self.read_ids.contains(&existing.id)
+                } else {
+                    false
+                };
+                *existing = item.clone();
+                existing.read = was_read;
                 if !initial_pass && is_new {
-                    // Suppress duplicate live-banner popups when identical app+title+body arrives within 30s.
-                    let is_recent_exact_dup = self.items.iter().any(|prev| {
-                        (item.arrived_at_ms - prev.arrived_at_ms).abs() <= 30_000
-                            && prev.app_name.eq_ignore_ascii_case(&item.app_name)
-                            && prev.title.trim() == item.title.trim()
-                            && prev.body.trim() == item.body.trim()
-                    });
-                    if !is_recent_exact_dup {
-                        newly_arrived.push(item.clone());
-                    }
+                    newly_arrived.push(item);
                 }
-                self.items.push(item);
+                continue;
             }
+
+            // Cross-channel fusion 1: if LiveToast already captured this exact toast within 45s,
+            // upgrade it in-place to the canonical WPN row without popping a second banner!
+            if let Some(live_slot) = self.items.iter_mut().find(|prev| {
+                prev.channel == NotificationChannel::LiveToast
+                    && content_matches_cross_channel(prev, &item)
+            }) {
+                let was_read = live_slot.read;
+                let prev_hwnd = live_slot.source_hwnd;
+                let prev_pid = live_slot.source_pid;
+                let prev_exe = live_slot.source_exe.take();
+                if was_read {
+                    self.read_ids.insert(item.id);
+                }
+                item.read = was_read;
+                item.source_hwnd = prev_hwnd;
+                item.source_pid = prev_pid;
+                item.source_exe = prev_exe;
+                *live_slot = item;
+                continue;
+            }
+
+            // Cross-channel fusion 2: if a generic ShellAttention flash from the same app arrived
+            // within 4s right before this rich WPN toast, replace the generic flash row with rich text!
+            if let Some(flash_idx) = self.items.iter().position(|prev| {
+                prev.channel == NotificationChannel::ShellAttention
+                    && prev.app_name.eq_ignore_ascii_case(&item.app_name)
+                    && (item.arrived_at_ms - prev.arrived_at_ms).abs() <= 4_000
+            }) {
+                let prev = &self.items[flash_idx];
+                item.source_hwnd = prev.source_hwnd;
+                item.source_pid = prev.source_pid;
+                item.source_exe = prev.source_exe.clone();
+                self.items.remove(flash_idx);
+            }
+
+            if !initial_pass && is_new {
+                let is_recent_exact_dup = self.items.iter().any(|prev| {
+                    (item.arrived_at_ms - prev.arrived_at_ms).abs() <= 30_000
+                        && prev.app_name.eq_ignore_ascii_case(&item.app_name)
+                        && prev.title.trim() == item.title.trim()
+                        && prev.body.trim() == item.body.trim()
+                });
+                if !is_recent_exact_dup {
+                    newly_arrived.push(item.clone());
+                }
+            }
+            self.items.push(item);
         }
 
         for n in &self.items {
             if n.id > 0 {
                 self.high_water_id = self.high_water_id.max(n.id);
+                self.high_water_arrival_ms = self.high_water_arrival_ms.max(n.arrived_at_ms);
             }
         }
         self.initialized = true;
 
-        self.items
-            .sort_by(|a, b| b.arrived_at_ms.cmp(&a.arrived_at_ms).then_with(|| b.id.cmp(&a.id)));
-        if self.items.len() > self.max_items {
-            self.items.truncate(self.max_items);
-        }
-        newly_arrived.sort_by(|a, b| a.arrived_at_ms.cmp(&b.arrived_at_ms).then_with(|| a.id.cmp(&b.id)));
+        self.sort_and_trim();
         newly_arrived
+            .sort_by(|a, b| a.arrived_at_ms.cmp(&b.arrived_at_ms).then_with(|| a.id.cmp(&b.id)));
+        newly_arrived
+    }
+
+    /// Ingests an ephemeral live Toast / alert popup captured via WinEvent + UI Automation.
+    /// Returns `Some(item)` when genuinely new (not already ingested via `wpndatabase.db` or UIA).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_live_toast(
+        &mut self,
+        app_id: impl Into<String>,
+        app_name: impl Into<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        attribution: Option<String>,
+        arrived_at_ms: i64,
+        source_hwnd: isize,
+        source_pid: u32,
+        source_exe: Option<String>,
+    ) -> Option<SystemNotification> {
+        let title_s = flatten_whitespace(&title.into());
+        let body_s = flatten_whitespace(&body.into());
+        if title_s.is_empty() && body_s.is_empty() {
+            return None;
+        }
+        let app_name_s = app_name.into();
+        let otp_code = extract_otp_code(&title_s, &body_s);
+        let id = self.next_local_id;
+        let mut candidate = SystemNotification {
+            id,
+            app_id: app_id.into(),
+            app_name: app_name_s,
+            title: title_s,
+            body: body_s,
+            attribution,
+            otp_code,
+            arrived_at_ms,
+            read: false,
+            repeat_count: 1,
+            grouped_ids: vec![id],
+            stack_role: NotificationRowRole::Single,
+            channel: NotificationChannel::LiveToast,
+            source_hwnd,
+            source_pid,
+            source_exe,
+        };
+
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|prev| content_matches_cross_channel(prev, &candidate))
+        {
+            if existing.source_hwnd == 0 && candidate.source_hwnd != 0 {
+                existing.source_hwnd = candidate.source_hwnd;
+                existing.source_pid = candidate.source_pid;
+                existing.source_exe = candidate.source_exe;
+            }
+            return None;
+        }
+
+        // Upgrade any concurrent generic taskbar flash from the same app within 4s
+        if let Some(flash_idx) = self.items.iter().position(|prev| {
+            prev.channel == NotificationChannel::ShellAttention
+                && prev.app_name.eq_ignore_ascii_case(&candidate.app_name)
+                && (candidate.arrived_at_ms - prev.arrived_at_ms).abs() <= 4_000
+        }) {
+            let prev = &self.items[flash_idx];
+            if candidate.source_hwnd == 0 {
+                candidate.source_hwnd = prev.source_hwnd;
+                candidate.source_pid = prev.source_pid;
+                candidate.source_exe = prev.source_exe.clone();
+            }
+            self.items.remove(flash_idx);
+        }
+
+        self.next_local_id -= 1;
+        self.items.insert(0, candidate.clone());
+        self.sort_and_trim();
+        Some(candidate)
+    }
+
+    /// Ingests a Win32 `HSHELL_FLASH` taskbar attention request (e.g. WeChat PC, QQ, Telegram).
+    ///
+    /// Coalesces multi-pulse `FlashWindowEx` bursts within 8 seconds, suppresses redundant
+    /// flashes if a rich Toast from the same app just arrived, and refreshes an existing unread
+    /// attention card in-place when a later message arrives after the 8s window.
+    pub fn ingest_shell_flash(
+        &mut self,
+        exe_or_id: &str,
+        window_title: &str,
+        arrived_at_ms: i64,
+        source_hwnd: isize,
+        source_pid: u32,
+    ) -> Option<SystemNotification> {
+        if should_ignore_shell_flash_exe(exe_or_id) {
+            return None;
+        }
+        let app_name = resolve_app_display_name(exe_or_id, None);
+        // If a rich WPN or LiveToast notification from this app arrived within the last 4s,
+        // skip the generic flash card so the rich text notification stands alone.
+        let has_recent_rich_toast = self.items.iter().any(|prev| {
+            matches!(
+                prev.channel,
+                NotificationChannel::WpnToast | NotificationChannel::LiveToast
+            ) && prev.app_name.eq_ignore_ascii_case(&app_name)
+                && (arrived_at_ms - prev.arrived_at_ms).abs() <= 4_000
+        });
+        if has_recent_rich_toast {
+            return None;
+        }
+
+        let (headline, body) = parse_window_attention_summary(&app_name, window_title);
+
+        // Check for an existing unread ShellAttention card from the same HWND or PID
+        if let Some(existing) = self.items.iter_mut().find(|prev| {
+            prev.channel == NotificationChannel::ShellAttention
+                && !prev.read
+                && ((source_hwnd != 0 && prev.source_hwnd == source_hwnd)
+                    || (source_pid != 0 && prev.source_pid == source_pid))
+        }) {
+            let dt = (arrived_at_ms - existing.arrived_at_ms).abs();
+            if dt < 8_000 && existing.title == headline {
+                // Multi-pulse FlashWindowEx burst for the same incoming message -> coalesce quietly.
+                return None;
+            }
+            existing.title = headline;
+            existing.body = body;
+            existing.arrived_at_ms = arrived_at_ms;
+            if source_hwnd != 0 {
+                existing.source_hwnd = source_hwnd;
+            }
+            let updated = existing.clone();
+            self.sort_and_trim();
+            return Some(updated);
+        }
+
+        let id = self.next_local_id;
+        self.next_local_id -= 1;
+        let item = SystemNotification {
+            id,
+            app_id: exe_or_id.to_string(),
+            app_name,
+            title: headline,
+            body,
+            attribution: None,
+            otp_code: extract_otp_code("", window_title),
+            arrived_at_ms,
+            read: false,
+            repeat_count: 1,
+            grouped_ids: vec![id],
+            stack_role: NotificationRowRole::Single,
+            channel: NotificationChannel::ShellAttention,
+            source_hwnd,
+            source_pid,
+            source_exe: if exe_or_id.is_empty() {
+                None
+            } else {
+                Some(exe_or_id.to_string())
+            },
+        };
+        self.items.insert(0, item.clone());
+        self.sort_and_trim();
+        Some(item)
+    }
+
+    /// Marks unread `ShellAttention` alerts as read when the user brings the target app window
+    /// to the foreground (`HSHELL_WINDOWACTIVATED`) or activates it from ClipIsland.
+    pub fn mark_shell_attention_read_for_window(
+        &mut self,
+        hwnd_raw: isize,
+        pid: u32,
+        app_name_hint: Option<&str>,
+    ) -> bool {
+        let mut changed = false;
+        for item in &mut self.items {
+            if item.channel != NotificationChannel::ShellAttention || item.read {
+                continue;
+            }
+            let matches_win = (hwnd_raw != 0 && item.source_hwnd == hwnd_raw)
+                || (pid != 0 && item.source_pid == pid)
+                || app_name_hint.is_some_and(|name| {
+                    !name.is_empty() && item.app_name.eq_ignore_ascii_case(name)
+                });
+            if matches_win {
+                item.read = true;
+                self.read_ids.insert(item.id);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Inserts a synthetic local notification (e.g. "发送测试通知") and returns it.
@@ -690,13 +1186,13 @@ impl NotificationFeed {
             repeat_count: 1,
             grouped_ids: vec![id],
             stack_role: NotificationRowRole::Single,
+            channel: NotificationChannel::LocalTest,
+            source_hwnd: 0,
+            source_pid: 0,
+            source_exe: None,
         };
         self.items.insert(0, item.clone());
-        self.items
-            .sort_by(|a, b| b.arrived_at_ms.cmp(&a.arrived_at_ms));
-        if self.items.len() > self.max_items {
-            self.items.truncate(self.max_items);
-        }
+        self.sort_and_trim();
         item
     }
 
@@ -847,7 +1343,14 @@ impl NotificationFeed {
     }
 
     pub fn dismiss(&mut self, id: i64) -> bool {
-        self.dismissed_ids.insert(id);
+        if let Some(existing) = self.items.iter().find(|n| n.id == id) {
+            if id > 0 {
+                self.dismissed_wpn.insert(id, existing.arrived_at_ms);
+            }
+        } else if id > 0 {
+            let ts = self.seen_wpn.get(&id).copied().unwrap_or(0);
+            self.dismissed_wpn.insert(id, ts);
+        }
         let before = self.items.len();
         self.items.retain(|n| n.id != id);
         self.items.len() != before
@@ -859,10 +1362,7 @@ impl NotificationFeed {
         }
         let mut removed = false;
         for &id in ids {
-            self.dismissed_ids.insert(id);
-            let before = self.items.len();
-            self.items.retain(|n| n.id != id);
-            if self.items.len() != before {
+            if self.dismiss(id) {
                 removed = true;
             }
         }
@@ -874,7 +1374,9 @@ impl NotificationFeed {
             return false;
         }
         for item in &self.items {
-            self.dismissed_ids.insert(item.id);
+            if item.id > 0 {
+                self.dismissed_wpn.insert(item.id, item.arrived_at_ms);
+            }
         }
         self.items.clear();
         true
@@ -1060,5 +1562,136 @@ mod tests {
         let remaining = rows_one.iter().find(|r| r.title == "任务完成").unwrap();
         assert_eq!(remaining.stack_role, NotificationRowRole::Single);
         assert_eq!(remaining.repeat_count, 1);
+    }
+
+    #[test]
+    fn clearing_action_center_and_reusing_lower_ids_still_triggers_new_arrivals() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("wpndatabase.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE NotificationHandler (RecordId INTEGER PRIMARY KEY, PrimaryId TEXT);
+             CREATE TABLE Notification (
+                 Id INTEGER PRIMARY KEY,
+                 HandlerId INTEGER,
+                 Type TEXT,
+                 Payload BLOB,
+                 ArrivalTime INTEGER
+             );
+             INSERT INTO NotificationHandler VALUES (1, 'Chrome');
+             INSERT INTO Notification VALUES (
+                 50, 1, 'toast',
+                 '<toast><visual><binding><text>旧通知</text><text>初始历史</text></binding></visual></toast>',
+                 134100000000000000
+             );",
+        )
+        .unwrap();
+
+        let mut feed = NotificationFeed::new(50);
+        let init = read_wpn_notifications(&db_path, 50).unwrap();
+        assert!(feed.ingest_wpn_snapshot(init).is_empty());
+
+        // User clears Windows Action Center, then a new notification gets reused Id = 1 (< 50)!
+        conn.execute("DELETE FROM Notification", []).unwrap();
+        conn.execute(
+            "INSERT INTO Notification VALUES (
+                1, 1, 'toast',
+                '<toast><visual><binding><text>新通知</text><text>清空中心后的验证码 618204</text></binding></visual></toast>',
+                134100000090000000
+            )",
+            [],
+        )
+        .unwrap();
+        let after_clear = read_wpn_notifications(&db_path, 50).unwrap();
+        let newly = feed.ingest_wpn_snapshot(after_clear);
+        assert_eq!(newly.len(), 1, "lower reused row ID after Action Center clear must still fire");
+        assert_eq!(newly[0].id, 1);
+        assert_eq!(newly[0].otp_code.as_deref(), Some("618204"));
+        assert!(!newly[0].read);
+    }
+
+    #[test]
+    fn wechat_shell_flash_coalesces_bursts_refreshes_after_cooldown_and_clears_on_activate() {
+        let mut feed = NotificationFeed::new(50);
+        let wechat_exe = r"D:\Program Files\Tencent\Weixin\Weixin.exe";
+
+        // Explorer / self shell flashes are ignored
+        assert!(feed
+            .ingest_shell_flash(r"C:\Windows\explorer.exe", "", 1_000, 0x100, 400)
+            .is_none());
+
+        // First WeChat taskbar flash produces a clean unread WeChat reminder
+        let n1 = feed
+            .ingest_shell_flash(wechat_exe, "微信", 10_000, 0x2001, 8888)
+            .expect("first WeChat flash should trigger");
+        assert_eq!(n1.app_name, "微信");
+        assert_eq!(n1.title, "收到新消息提醒");
+        assert!(n1.is_wechat_family());
+        assert!(n1.can_activate_source());
+        assert_eq!(feed.unread_count(), 1);
+
+        // Multi-pulse FlashWindowEx burst 1.5s later is coalesced (no duplicate banner/row)
+        assert!(feed
+            .ingest_shell_flash(wechat_exe, "微信", 11_500, 0x2001, 8888)
+            .is_none());
+        assert_eq!(feed.items().len(), 1);
+
+        // Another message arriving 12s later refreshes the existing unread card & re-triggers banner
+        let n2 = feed
+            .ingest_shell_flash(wechat_exe, "微信", 22_000, 0x2001, 8888)
+            .expect("later WeChat message after 8s cooldown should re-alert");
+        assert_eq!(n2.arrived_at_ms, 22_000);
+        assert_eq!(feed.items().len(), 1);
+
+        // Activating WeChat foreground window marks the reminder read automatically
+        assert!(feed.mark_shell_attention_read_for_window(0x2001, 8888, Some("微信")));
+        assert_eq!(feed.unread_count(), 0);
+    }
+
+    #[test]
+    fn cross_channel_fusion_dedups_live_toast_upgrades_flash_and_decodes_utf16_payload() {
+        let mut feed = NotificationFeed::new(50);
+        let _ = feed.ingest_wpn_snapshot(Vec::new()); // mark initialized
+
+        // 1) App flashes taskbar first, then 400ms later its rich LiveToast arrives -> upgrades in place!
+        let _ = feed.ingest_shell_flash(r"C:\Apps\Feishu\Feishu.exe", "飞书", 50_000, 0x333, 777);
+        let live = feed
+            .ingest_live_toast(
+                "Feishu",
+                "飞书",
+                "王五",
+                "设计稿已更新",
+                None,
+                50_400,
+                0,
+                0,
+                None,
+            )
+            .expect("rich live toast should emit");
+        assert_eq!(feed.items().len(), 1, "generic flash upgraded into rich toast");
+        assert_eq!(feed.items()[0].title, "王五");
+        assert_eq!(feed.items()[0].source_hwnd, 0x333, "preserved window handle from flash");
+        assert_eq!(live.channel, NotificationChannel::LiveToast);
+
+        // 2) 500ms later wpndatabase.db syncs the same toast -> fuses without firing a second banner!
+        let mut wpn_item = live.clone();
+        wpn_item.id = 99;
+        wpn_item.channel = NotificationChannel::WpnToast;
+        wpn_item.arrived_at_ms = 50_900;
+        let dup = feed.ingest_wpn_snapshot(vec![wpn_item]);
+        assert!(dup.is_empty(), "WPN sync of already-captured LiveToast must not double-banner");
+        assert_eq!(feed.items().len(), 1);
+        assert_eq!(feed.items()[0].id, 99);
+
+        // 3) UTF-16LE XML payload decoding
+        let xml = "<toast><visual><binding><text>UTF16</text><text>测试</text></binding></visual></toast>";
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for u in xml.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let decoded = decode_payload_bytes(&utf16_bytes);
+        let (t, b, _) = parse_toast_xml(&decoded);
+        assert_eq!(t, "UTF16");
+        assert_eq!(b, "测试");
     }
 }

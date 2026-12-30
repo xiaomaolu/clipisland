@@ -242,6 +242,8 @@ pub struct IslandAnimState {
     pub preview_h_vis: f32,
     pub preview_size_initialized: bool,
     pub preview_zoom_vis: f32,
+    pub preview_pan_x_vis: f32,
+    pub preview_pan_y_vis: f32,
 }
 
 impl Default for IslandAnimState {
@@ -277,6 +279,8 @@ impl Default for IslandAnimState {
             preview_h_vis: 0.0,
             preview_size_initialized: false,
             preview_zoom_vis: 1.0,
+            preview_pan_x_vis: 0.0,
+            preview_pan_y_vis: 0.0,
         }
     }
 }
@@ -299,6 +303,8 @@ impl IslandAnimState {
     pub fn reset_preview_motion(&mut self) {
         self.preview_size_initialized = false;
         self.preview_zoom_vis = 1.0;
+        self.preview_pan_x_vis = 0.0;
+        self.preview_pan_y_vis = 0.0;
     }
 
     /// Advances spring physics & glide animations by `dt_secs`. Returns `true` if another frame is needed.
@@ -802,6 +808,9 @@ pub struct IslandUiModel {
     pub preview_img_dims: Option<(u32, u32)>,
     pub preview_text: Option<String>,
     pub preview_zoom: f32,
+    pub preview_pan_x: f32,
+    pub preview_pan_y: f32,
+    pub preview_panning: bool,
     pub preview_rotation: u32,
     /// Current monitor work area in logical DIPs (0.0 means default desktop fallback).
     pub monitor_work_w: f32,
@@ -860,6 +869,9 @@ impl Default for IslandUiModel {
             preview_img_dims: None,
             preview_text: None,
             preview_zoom: 1.0,
+            preview_pan_x: 0.0,
+            preview_pan_y: 0.0,
+            preview_panning: false,
             preview_rotation: 0,
             monitor_work_w: 0.0,
             monitor_work_h: 0.0,
@@ -1005,6 +1017,74 @@ impl IslandUiModel {
         }
     }
 
+    pub const PREVIEW_ZOOM_MIN: f32 = 0.5;
+    pub const PREVIEW_ZOOM_MAX: f32 = 5.0;
+
+    #[inline]
+    pub fn reset_zoom_and_pan(&mut self) {
+        self.preview_zoom = 1.0;
+        self.preview_pan_x = 0.0;
+        self.preview_pan_y = 0.0;
+        self.preview_panning = false;
+    }
+
+    #[inline]
+    pub fn reset_preview_transform(&mut self) {
+        self.reset_zoom_and_pan();
+        self.preview_rotation = 0;
+    }
+
+    /// Clamps `(preview_pan_x, preview_pan_y)` so the zoomed image can reach every corner without
+    /// drifting off-canvas (and glides back to `(0, 0)` whenever the zoomed image fits inside the frame).
+    pub fn clamp_preview_pan(
+        &mut self,
+        img_box_w: f32,
+        img_box_h: f32,
+        eff_bmp_w: f32,
+        eff_bmp_h: f32,
+    ) {
+        let ew = eff_bmp_w.max(1.0);
+        let eh = eff_bmp_h.max(1.0);
+        let bw = img_box_w.max(1.0);
+        let bh = img_box_h.max(1.0);
+        let base_fit = (bw / ew).min(bh / eh).min(1.0);
+        let z = self
+            .preview_zoom
+            .clamp(Self::PREVIEW_ZOOM_MIN, Self::PREVIEW_ZOOM_MAX);
+        let disp_w = ew * base_fit * z;
+        let disp_h = eh * base_fit * z;
+        let max_x = ((disp_w - bw) * 0.5).max(0.0);
+        let max_y = ((disp_h - bh) * 0.5).max(0.0);
+        self.preview_pan_x = self.preview_pan_x.clamp(-max_x, max_x);
+        self.preview_pan_y = self.preview_pan_y.clamp(-max_y, max_y);
+    }
+
+    /// Zooms the image preview around a cursor point `(rel_x, rel_y)` expressed relative to the
+    /// image viewport center, keeping the pixel under the cursor stationary.
+    pub fn zoom_preview_around(
+        &mut self,
+        rel_x: f32,
+        rel_y: f32,
+        next_zoom: f32,
+        img_box_w: f32,
+        img_box_h: f32,
+        eff_bmp_w: f32,
+        eff_bmp_h: f32,
+    ) {
+        let old_z = self
+            .preview_zoom
+            .clamp(Self::PREVIEW_ZOOM_MIN, Self::PREVIEW_ZOOM_MAX);
+        let new_z = next_zoom.clamp(Self::PREVIEW_ZOOM_MIN, Self::PREVIEW_ZOOM_MAX);
+        if (new_z - old_z).abs() < 0.001 {
+            return;
+        }
+        let ratio = new_z / old_z;
+        self.preview_pan_x = rel_x - (rel_x - self.preview_pan_x) * ratio;
+        self.preview_pan_y = rel_y - (rel_y - self.preview_pan_y) * ratio;
+        self.preview_zoom = new_z;
+        self.clamp_preview_pan(img_box_w, img_box_h, eff_bmp_w, eff_bmp_h);
+    }
+
     /// Adaptive preview dimensions `(pw, ph)` shared by layout, painting, hit-testing, and HWND sizing.
     pub fn preview_panel_size(&self) -> (f32, f32) {
         let (ew, eh) = self.expanded_size();
@@ -1020,11 +1100,11 @@ impl IslandUiModel {
                 })
                 .unwrap_or((480, 320));
             if self.is_horizontal() {
-                let max_w = ew.min(640.0);
+                let max_w = ew.min(720.0);
                 let max_h = if self.monitor_work_h > 0.0 {
-                    (self.monitor_work_h - eh - 96.0).clamp(220.0, 440.0)
+                    (self.monitor_work_h - eh - 84.0).clamp(220.0, 560.0)
                 } else {
-                    420.0
+                    520.0
                 };
                 return Self::adaptive_image_preview_size(
                     dims.0,
@@ -1035,16 +1115,21 @@ impl IslandUiModel {
                 );
             } else {
                 let max_w = if self.monitor_work_w > 0.0 {
-                    (self.monitor_work_w - ew - 72.0).clamp(260.0, 480.0)
+                    ((self.monitor_work_w - ew) * 0.5 - 44.0).clamp(280.0, 620.0)
                 } else {
-                    460.0
+                    540.0
+                };
+                let max_h = if self.monitor_work_h > 0.0 {
+                    (self.monitor_work_h - 84.0).clamp(eh, 680.0)
+                } else {
+                    eh.max(580.0)
                 };
                 return Self::adaptive_image_preview_size(
                     dims.0,
                     dims.1,
                     self.preview_rotation,
                     max_w,
-                    eh,
+                    max_h,
                 );
             }
         }
@@ -1368,7 +1453,8 @@ impl IslandUiModel {
             if self.is_horizontal() {
                 (0, Self::PREVIEW_GAP + ph.ceil() as i32)
             } else {
-                (Self::PREVIEW_GAP + pw.ceil() as i32, 0)
+                let extra_v = (ph - env_h).max(0.0).ceil() as i32;
+                (Self::PREVIEW_GAP + pw.ceil() as i32, extra_v)
             }
         } else {
             (0, 0)
@@ -1533,8 +1619,7 @@ impl IslandUiModel {
                 .min(max_off);
         }
         self.preview_override_idx = None;
-        self.preview_zoom = 1.0;
-        self.preview_rotation = 0;
+        self.reset_preview_transform();
     }
 
     pub fn scroll_by(&mut self, rows_delta: isize) {
@@ -1752,7 +1837,10 @@ impl IslandUiModel {
                 && ((self.anim.preview_w_vis - tpw).abs() >= 0.35
                     || (self.anim.preview_h_vis - tph).abs() >= 0.35);
             let zoom_moving = (self.anim.preview_zoom_vis - self.preview_zoom).abs() >= 0.002;
-            size_moving || zoom_moving
+            let pan_moving = !self.preview_panning
+                && ((self.anim.preview_pan_x_vis - self.preview_pan_x).abs() >= 0.25
+                    || (self.anim.preview_pan_y_vis - self.preview_pan_y).abs() >= 0.25);
+            size_moving || zoom_moving || pan_moving
         } else {
             false
         };
@@ -1810,7 +1898,7 @@ impl IslandUiModel {
             self.anim.sel_x_initialized = false;
         }
 
-        // 3. Damped adaptive lightbox dimensions (`preview_w_vis`, `preview_h_vis`) & wheel zoom (`preview_zoom_vis`)
+        // 3. Damped adaptive lightbox dimensions (`preview_w_vis`, `preview_h_vis`), wheel zoom & pan
         if self.preview_open || self.anim.preview_t > 0.001 {
             let (tpw, tph) = self.preview_panel_size();
             if instant || !self.anim.preview_size_initialized {
@@ -1840,6 +1928,23 @@ impl IslandUiModel {
                 } else {
                     let factor = 1.0 - (-26.0 * dt).exp();
                     self.anim.preview_zoom_vis += dz * factor;
+                    active = true;
+                }
+            }
+
+            if instant || self.preview_panning {
+                self.anim.preview_pan_x_vis = self.preview_pan_x;
+                self.anim.preview_pan_y_vis = self.preview_pan_y;
+            } else {
+                let dpx = self.preview_pan_x - self.anim.preview_pan_x_vis;
+                let dpy = self.preview_pan_y - self.anim.preview_pan_y_vis;
+                if dpx.abs() < 0.25 && dpy.abs() < 0.25 {
+                    self.anim.preview_pan_x_vis = self.preview_pan_x;
+                    self.anim.preview_pan_y_vis = self.preview_pan_y;
+                } else {
+                    let factor = 1.0 - (-26.0 * dt).exp();
+                    self.anim.preview_pan_x_vis += dpx * factor;
+                    self.anim.preview_pan_y_vis += dpy * factor;
                     active = true;
                 }
             }
@@ -2238,6 +2343,10 @@ mod tests {
                 repeat_count: 1,
                 grouped_ids: vec![id],
                 stack_role: clipisland_core::notifications::NotificationRowRole::Single,
+                channel: clipisland_core::notifications::NotificationChannel::WpnToast,
+                source_hwnd: 0,
+                source_pid: 0,
+                source_exe: None,
             })
             .collect();
         ui.clamp_notif_selection();
@@ -2524,5 +2633,41 @@ mod tests {
         let (mid_w, mid_h) = ui.visual_preview_panel_size();
         assert!(mid_w < landscape_w && mid_h > landscape_h);
         assert!(ui.anim.preview_zoom_vis > 1.0 && ui.anim.preview_zoom_vis < 2.0);
+    }
+
+    #[test]
+    fn image_preview_zoom_around_cursor_and_bounded_pan() {
+        let mut ui = IslandUiModel::default();
+        ui.items = vec![mock_item(0)];
+        ui.items[0].item_type = ItemType::Image;
+        ui.preview_open = true;
+        ui.anim.preview_target = 1.0;
+
+        // 400x300 viewport showing 800x600 image (base_fit = 0.5 -> 400x300 at 1.0x)
+        // Zooming 1.0 -> 2.0 around cursor (+80, +40) shifts pan so (+80, +40) stays anchored:
+        // new_pan = 80 - (80 - 0) * 2.0 = -80, within max_pan_x = (800 - 400)/2 = 200.
+        ui.zoom_preview_around(80.0, 40.0, 2.0, 400.0, 300.0, 800.0, 600.0);
+        assert!((ui.preview_zoom - 2.0).abs() < 1e-4);
+        assert!((ui.preview_pan_x - (-80.0)).abs() < 1e-3);
+        assert!((ui.preview_pan_y - (-40.0)).abs() < 1e-3);
+
+        // Dragging past corner bounds clamps cleanly to ±(200, 150)
+        ui.preview_panning = true;
+        ui.preview_pan_x = 999.0;
+        ui.preview_pan_y = -999.0;
+        ui.clamp_preview_pan(400.0, 300.0, 800.0, 600.0);
+        assert!((ui.preview_pan_x - 200.0).abs() < 1e-3);
+        assert!((ui.preview_pan_y - (-150.0)).abs() < 1e-3);
+
+        // While actively panning, visual pan snaps 1:1 with zero lag
+        ui.step_animations(1.0 / 120.0, false, false, false);
+        assert!((ui.anim.preview_pan_x_vis - 200.0).abs() < 1e-3);
+        assert!((ui.anim.preview_pan_y_vis - (-150.0)).abs() < 1e-3);
+
+        // Resetting back to 1.0x glides smoothly toward (0, 0)
+        ui.reset_zoom_and_pan();
+        assert_eq!(ui.preview_zoom, 1.0);
+        assert_eq!(ui.preview_pan_x, 0.0);
+        assert!(ui.needs_visual_settle());
     }
 }
