@@ -16,7 +16,8 @@ use crate::platform_win::drag_drop::{
 };
 use crate::platform_win::dwm::{disable_dwm_frame, query_process_metrics};
 use crate::platform_win::edge_trigger::{
-    clear_fs_pending, detect_fullscreen_and_rdp, monitor_for_point, take_latest_cursor_xy,
+    clear_fs_pending, detect_fullscreen_and_rdp, monitor_for_point, set_cursor_band_filter,
+    take_latest_cursor_xy,
     FullscreenEventHook, MouseEdgeHook, VsyncPacer, WM_ANIM_VSYNC, WM_EDGE_CURSOR,
     WM_FS_STATE_CHANGED,
 };
@@ -140,6 +141,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, CF_UNICODETEXT};
 use windows::Win32::System::SystemServices::MK_LBUTTON;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -173,6 +175,10 @@ const TIMER_STARTUP_UPDATE_CHECK: usize = 10;
 const TIMER_NOTIF_BANNER_HIDE: usize = 11;
 const TIMER_TOOLTIP: usize = 12;
 const TIMER_STARTUP_SHORTCUT_PROMPT: usize = 13;
+/// One-shot timer after collapsing: drops large preview bitmaps, shrinks SQLite cache and trims
+/// the working set once the island has stayed idle for a while.
+const TIMER_IDLE_TRIM: usize = 14;
+const IDLE_TRIM_DELAY_MS: u32 = 45_000;
 
 /// Deferred Win32 modal popup menus and cross-window focus transfers executed AFTER dropping the
 /// `APP` `RefCell` borrow so nested messages can never cause a `BorrowMutError`.
@@ -507,7 +513,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             vsync,
             d2d,
             thumb_bitmaps: D2dBitmapLru::new(64),
-            preview_bitmaps: D2dBitmapLru::new(4),
+            preview_bitmaps: D2dBitmapLru::new(3),
             active_monitor,
             pointer_monitor: active_monitor,
             prev_foreground: HWND::default(),
@@ -760,6 +766,18 @@ fn set_trigger_timer_active(rt: &mut AppRuntime, active: bool) {
         }
     }
     rt.trigger_timer_running = active;
+}
+
+/// While collapsed, lets the `WH_MOUSE_LL` hook drop cursor moves far below the top edge of the
+/// pointer monitor (they can never trigger the island), avoiding a UI-thread message per move.
+fn sync_cursor_band_filter(rt: &AppRuntime) {
+    if rt.ui.visibility == IslandVisibility::Pill {
+        let trig = &rt.engine.config().trigger;
+        let band = (trig.edge_height_px.max(0) + trig.edge_bar_height_px.max(0) + 120).max(360);
+        set_cursor_band_filter(Some((rt.pointer_monitor, band)));
+    } else {
+        set_cursor_band_filter(None);
+    }
 }
 
 fn set_caret_timer_active(rt: &mut AppRuntime, active: bool) {
@@ -1808,11 +1826,13 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
         let _ = KillTimer(rt.hwnd, TIMER_TOAST_HIDE);
         let _ = KillTimer(rt.hwnd, TIMER_NOTIF_BANNER_HIDE);
         let _ = KillTimer(rt.hwnd, TIMER_AUTO_PASTE);
+        let _ = KillTimer(rt.hwnd, TIMER_IDLE_TRIM);
     }
     sync_monitor_work_area(rt);
     set_trigger_timer_active(rt, false);
     rt.drag_candidate = None;
     rt.ui.visibility = IslandVisibility::Expanded;
+    sync_cursor_band_filter(rt);
     rt.ui.caret_visible = true;
     rt.ui.anim.expand_target = 1.0;
     rt.ui.anim.toast_target = 0.0;
@@ -1843,6 +1863,17 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
         .record_trigger_latency(started.elapsed().as_millis() as u64);
 }
 
+/// Frees memory that is cheap to rebuild after the island has been collapsed for a while:
+/// full-resolution preview bitmaps (up to ~32 MB each), SQLite page cache, and finally asks the
+/// OS to trim the working set so idle footprint drops back to the baseline.
+fn release_idle_memory(rt: &mut AppRuntime) {
+    rt.preview_bitmaps.clear();
+    rt.engine.release_idle_memory();
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 fn collapse_to_pill(rt: &mut AppRuntime) {
     set_trigger_timer_active(rt, false);
     set_caret_timer_active(rt, false);
@@ -1854,6 +1885,10 @@ fn collapse_to_pill(rt: &mut AppRuntime) {
         let _ = KillTimer(rt.hwnd, TIMER_TOOLTIP);
     }
     rt.ui.visibility = IslandVisibility::Pill;
+    sync_cursor_band_filter(rt);
+    unsafe {
+        let _ = SetTimer(rt.hwnd, TIMER_IDLE_TRIM, IDLE_TRIM_DELAY_MS, None);
+    }
     rt.ui.revealed_sensitive.clear();
     rt.ui.search_clear();
     rt.ui.preview_text = None;
@@ -3854,6 +3889,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                         found
                     };
+                    sync_cursor_band_filter(rt);
                     let collapsed = rt.ui.visibility == IslandVisibility::Pill;
                     // Fast path: check cached visual panel bounds directly (zero GetWindowRect /
                     // GetDpiForWindow syscalls, and accurate even while the fixed-envelope HWND
@@ -4629,6 +4665,11 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
                             }
+                        }
+                    } else if id == TIMER_IDLE_TRIM {
+                        let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
+                        if rt.ui.visibility == IslandVisibility::Pill {
+                            release_idle_memory(rt);
                         }
                     } else if id == TIMER_BACKUP {
                         if rt.backup.as_ref().is_none_or(|task| task.is_finished()) {

@@ -1634,6 +1634,11 @@ impl SqliteStorage {
         Ok(removed)
     }
 
+    /// Returns SQLite page-cache memory to the allocator (used after the UI has been idle).
+    pub fn release_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
     /// Clears all cached thumbnails from disk (FR-010).
     pub fn clear_thumb_cache(&self) -> Result<usize> {
         let mut removed = 0usize;

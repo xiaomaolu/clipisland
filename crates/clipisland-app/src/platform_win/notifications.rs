@@ -155,6 +155,12 @@ fn read_hwnd_title(hwnd: HWND) -> String {
     }
 }
 
+/// Exact compare of a UTF-16 buffer against an ASCII literal (no allocation).
+#[inline]
+fn wide_eq_ascii(buf: &[u16], s: &str) -> bool {
+    buf.len() == s.len() && buf.iter().zip(s.bytes()).all(|(&w, b)| w == b as u16)
+}
+
 fn read_hwnd_class(hwnd: HWND) -> String {
     unsafe {
         let mut buf = [0u16; 128];
@@ -550,10 +556,24 @@ fn push_event(
 /// Reads the 96-byte SQLite WAL-index header (`wpndatabase.db-shm` `WalIndexHdr` containing
 /// `iChange` & `mxFrame`, updated on EVERY committed transaction even when NTFS delays directory
 /// metadata updates on `wpndatabase.db-wal`) plus `.db` / `-wal` byte lengths.
-fn compute_wpn_wal_signature(db_path: &Path) -> (u64, u64, [u8; 96]) {
+struct WpnPaths {
+    db: PathBuf,
+    wal: PathBuf,
+    shm: PathBuf,
+}
+
+impl WpnPaths {
+    fn new(db: PathBuf) -> Self {
+        let wal = db.with_file_name("wpndatabase.db-wal");
+        let shm = db.with_file_name("wpndatabase.db-shm");
+        Self { db, wal, shm }
+    }
+}
+
+/// Paths are precomputed once so the periodic header check performs no heap allocation.
+fn compute_wpn_wal_signature(paths: &WpnPaths) -> (u64, u64, [u8; 96]) {
+    let (db_path, wal_path, shm_path) = (&paths.db, &paths.wal, &paths.shm);
     let db_len = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
-    let wal_path = db_path.with_file_name("wpndatabase.db-wal");
-    let shm_path = db_path.with_file_name("wpndatabase.db-shm");
     let wal_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
     let mut header = [0u8; 96];
 
@@ -561,13 +581,13 @@ fn compute_wpn_wal_signature(db_path: &Path) -> (u64, u64, [u8; 96]) {
     if let Ok(mut f) = OpenOptions::new()
         .read(true)
         .share_mode(share_all)
-        .open(&shm_path)
+        .open(shm_path)
     {
         let _ = f.read(&mut header);
     } else if let Ok(mut f) = OpenOptions::new()
         .read(true)
         .share_mode(share_all)
-        .open(&wal_path)
+        .open(wal_path)
     {
         let _ = f.read(&mut header[..32]);
     }
@@ -643,8 +663,9 @@ fn run_watcher_loop(
         );
         return;
     };
-    let db_path = wpn_dir.join("wpndatabase.db");
-    let mut last_sig = compute_wpn_wal_signature(&db_path);
+    let wpn_paths = WpnPaths::new(wpn_dir.join("wpndatabase.db"));
+    let db_path = wpn_paths.db.clone();
+    let mut last_sig = compute_wpn_wal_signature(&wpn_paths);
 
     // 1. Initial quiet hydration read
     let mut last_status = match read_wpn_with_snapshot_fallback(&db_path, limit) {
@@ -769,7 +790,7 @@ fn run_watcher_loop(
                 should_read = true;
             }
         } else if wait == WAIT_TIMEOUT {
-            let cur_sig = compute_wpn_wal_signature(&db_path);
+            let cur_sig = compute_wpn_wal_signature(&wpn_paths);
             if cur_sig != last_sig {
                 last_sig = cur_sig;
                 should_read = true;
@@ -797,7 +818,7 @@ fn run_watcher_loop(
             }
             break;
         }
-        last_sig = compute_wpn_wal_signature(&db_path);
+        last_sig = compute_wpn_wal_signature(&wpn_paths);
 
         match read_wpn_with_snapshot_fallback(&db_path, limit) {
             Ok(list) => {
@@ -875,12 +896,18 @@ unsafe extern "system" fn toast_winevent_proc(
         return;
     }
 
-    let cls = read_hwnd_class(hwnd);
-    if cls.is_empty() {
+    // Stack buffer + ASCII compare: this hook fires for every window shown system-wide, so the
+    // common (non-matching) path stays allocation-free.
+    let mut cls_buf = [0u16; 64];
+    let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+    if cls_len <= 0 {
         return;
     }
+    let cls = &cls_buf[..cls_len as usize];
 
-    let kind = if cls == "Windows.UI.Core.CoreWindow" || cls == "XamlExplorerHostIslandWindow" {
+    let kind = if wide_eq_ascii(cls, "Windows.UI.Core.CoreWindow")
+        || wide_eq_ascii(cls, "XamlExplorerHostIslandWindow")
+    {
         let mut rc = RECT::default();
         if GetWindowRect(hwnd, &mut rc).is_err() {
             return;
@@ -893,15 +920,17 @@ unsafe extern "system" fn toast_winevent_proc(
             return;
         }
         POPUP_KIND_SYSTEM_TOAST
-    } else if matches!(
-        cls.as_str(),
-        "AudioWnd"
-            | "VideoVoipWnd"
-            | "VoipTrayWnd"
-            | "WeChatNotifyWnd"
-            | "ChatMsgWnd"
-            | "AlertWindow"
-    ) {
+    } else if [
+        "AudioWnd",
+        "VideoVoipWnd",
+        "VoipTrayWnd",
+        "WeChatNotifyWnd",
+        "ChatMsgWnd",
+        "AlertWindow",
+    ]
+    .iter()
+    .any(|name| wide_eq_ascii(cls, name))
+    {
         POPUP_KIND_IM_ALERT
     } else {
         return;

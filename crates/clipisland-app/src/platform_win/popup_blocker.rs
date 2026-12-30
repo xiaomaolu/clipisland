@@ -10,7 +10,8 @@ use crate::platform_win::layered_surface::LayeredD2dSurface;
 use crate::platform_win::messages::{WM_POPUP_BLOCKED, WM_POPUP_PICKED};
 use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
 use clipisland_core::popup_blocker::{
-    is_protected_system_window, normalize_process_leaf, PopupBlockEvent, PopupBlockerConfig,
+    is_protected_system_window, normalize_process_leaf, CompiledPopupMatcher, PopupBlockEvent,
+    PopupBlockerConfig,
     PopupWindowSnapshot, MAX_POPUP_LOG_ENTRIES,
 };
 use std::cell::RefCell;
@@ -53,7 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 struct SharedBlockerState {
     enabled_fast: AtomicBool,
     island_hwnd_raw: AtomicIsize,
-    config: RwLock<PopupBlockerConfig>,
+    /// Precompiled per-process rule table (swapped atomically on config changes).
+    matcher: RwLock<Arc<CompiledPopupMatcher>>,
     recent_log: Mutex<VecDeque<PopupBlockEvent>>,
     pending_events: Mutex<VecDeque<PopupBlockEvent>>,
     recent_hwnd_hits: Mutex<HashMap<isize, Instant>>,
@@ -66,12 +68,22 @@ fn shared_state() -> &'static Arc<SharedBlockerState> {
         Arc::new(SharedBlockerState {
             enabled_fast: AtomicBool::new(false),
             island_hwnd_raw: AtomicIsize::new(0),
-            config: RwLock::new(PopupBlockerConfig::default()),
+            matcher: RwLock::new(Arc::new(CompiledPopupMatcher::default())),
             recent_log: Mutex::new(VecDeque::with_capacity(MAX_POPUP_LOG_ENTRIES)),
             pending_events: Mutex::new(VecDeque::new()),
             recent_hwnd_hits: Mutex::new(HashMap::new()),
         })
     })
+}
+
+fn install_config(st: &SharedBlockerState, cfg: &PopupBlockerConfig) {
+    let compiled = Arc::new(cfg.compile());
+    // No active rules => the hook returns right after the first atomic load.
+    st.enabled_fast
+        .store(cfg.enabled && !compiled.is_empty(), Ordering::Release);
+    if let Ok(mut guard) = st.matcher.write() {
+        *guard = compiled;
+    }
 }
 
 /// Handle for the background WinEvent popup blocker thread.
@@ -85,11 +97,7 @@ impl PopupBlockerWorker {
         let st = shared_state().clone();
         st.island_hwnd_raw
             .store(island_hwnd.0 as isize, Ordering::Release);
-        st.enabled_fast
-            .store(initial_cfg.enabled, Ordering::Release);
-        if let Ok(mut guard) = st.config.write() {
-            *guard = initial_cfg;
-        }
+        install_config(&st, &initial_cfg);
 
         let thread_id = Arc::new(AtomicU32::new(0));
         let tid_clone = thread_id.clone();
@@ -102,11 +110,7 @@ impl PopupBlockerWorker {
     }
 
     pub fn update_config(&self, cfg: &PopupBlockerConfig) {
-        let st = shared_state();
-        st.enabled_fast.store(cfg.enabled, Ordering::Release);
-        if let Ok(mut guard) = st.config.write() {
-            *guard = cfg.clone();
-        }
+        install_config(shared_state(), cfg);
     }
 
     /// Drains newly intercepted popup events since the last `WM_POPUP_BLOCKED` message.
@@ -127,6 +131,11 @@ impl PopupBlockerWorker {
         } else {
             Vec::new()
         }
+    }
+
+    /// Number of entries in the recent intercept log (no clone; used by layout/scroll math).
+    pub fn recent_log_len() -> usize {
+        shared_state().recent_log.lock().map(|q| q.len()).unwrap_or(0)
     }
 
     /// Clears recent log entries matching a rule that was allowed/deleted by the user.
@@ -206,15 +215,23 @@ unsafe fn query_process_leaf(pid: u32) -> String {
     normalize_process_leaf(&full)
 }
 
-unsafe fn inspect_hwnd_snapshot(hwnd: HWND) -> Option<(PopupWindowSnapshot, RECT)> {
-    if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
-        return None;
+unsafe fn read_window_title(hwnd: HWND) -> String {
+    let mut title_buf = [0u16; 256];
+    let title_len = GetWindowTextW(hwnd, &mut title_buf);
+    if title_len > 0 {
+        String::from_utf16_lossy(&title_buf[..title_len as usize])
+    } else {
+        String::new()
     }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == 0 || pid == GetCurrentProcessId() {
-        return None;
-    }
+}
+
+/// Builds a snapshot for a visible window of an already-resolved process.
+/// `fetch_title` = false skips the cross-process `GetWindowTextW` round-trip.
+unsafe fn snapshot_for_process(
+    hwnd: HWND,
+    process_name: String,
+    fetch_title: bool,
+) -> Option<(PopupWindowSnapshot, RECT)> {
     let mut rc = RECT::default();
     if GetWindowRect(hwnd, &mut rc).is_err() {
         return None;
@@ -233,18 +250,11 @@ unsafe fn inspect_hwnd_snapshot(hwnd: HWND) -> Option<(PopupWindowSnapshot, RECT
         String::new()
     };
 
-    let mut title_buf = [0u16; 256];
-    let title_len = GetWindowTextW(hwnd, &mut title_buf);
-    let title = if title_len > 0 {
-        String::from_utf16_lossy(&title_buf[..title_len as usize])
+    let title = if fetch_title {
+        read_window_title(hwnd)
     } else {
         String::new()
     };
-
-    let process_name = query_process_leaf(pid);
-    if process_name.is_empty() {
-        return None;
-    }
 
     let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -264,6 +274,22 @@ unsafe fn inspect_hwnd_snapshot(hwnd: HWND) -> Option<(PopupWindowSnapshot, RECT
     ))
 }
 
+unsafe fn inspect_hwnd_snapshot(hwnd: HWND) -> Option<(PopupWindowSnapshot, RECT)> {
+    if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
+        return None;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 || pid == GetCurrentProcessId() {
+        return None;
+    }
+    let process_name = query_process_leaf(pid);
+    if process_name.is_empty() {
+        return None;
+    }
+    snapshot_for_process(hwnd, process_name, true)
+}
+
 unsafe fn dismiss_popup_window(hwnd: HWND, snap: &PopupWindowSnapshot) {
     let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
     // Borderless ad popups often ignore WM_CLOSE; hiding them immediately keeps desktop clean.
@@ -271,6 +297,45 @@ unsafe fn dismiss_popup_window(hwnd: HWND, snap: &PopupWindowSnapshot) {
     if snap.is_popup_style && (style & WS_CAPTION.0) == 0 {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+}
+
+/// PID -> normalized exe leaf cache, only touched by the hook thread. Avoids an
+/// `OpenProcess` + `QueryFullProcessImageNameW` pair for every window shown system-wide.
+/// Entries expire so a recycled PID never keeps a stale name for long.
+const PID_CACHE_TTL_SECS: u64 = 30;
+const PID_CACHE_MAX: usize = 256;
+
+thread_local! {
+    static PID_LEAF_CACHE: RefCell<HashMap<u32, (String, Instant)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Returns the process leaf only when `matcher` has rules for it (no allocation on miss).
+unsafe fn watched_process_leaf(pid: u32, matcher: &CompiledPopupMatcher) -> Option<String> {
+    PID_LEAF_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let now = Instant::now();
+        let fresh = cache
+            .get(&pid)
+            .is_some_and(|(_, ts)| now.duration_since(*ts).as_secs() < PID_CACHE_TTL_SECS);
+        if !fresh {
+            if cache.len() >= PID_CACHE_MAX {
+                cache.retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < PID_CACHE_TTL_SECS);
+                if cache.len() >= PID_CACHE_MAX {
+                    cache.clear();
+                }
+            }
+            // Empty names (access denied / exited) are cached too so elevated processes are
+            // not re-opened on every show event.
+            cache.insert(pid, (query_process_leaf(pid), now));
+        }
+        let (leaf, _) = cache.get(&pid)?;
+        if !leaf.is_empty() && matcher.watches_process(leaf) {
+            Some(leaf.clone())
+        } else {
+            None
+        }
+    })
 }
 
 unsafe extern "system" fn popup_winevent_proc(
@@ -289,22 +354,39 @@ unsafe extern "system" fn popup_winevent_proc(
     if !st.enabled_fast.load(Ordering::Relaxed) {
         return;
     }
-    let Some((snap, _)) = inspect_hwnd_snapshot(hwnd) else {
+    if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
+        return;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 || pid == GetCurrentProcessId() {
+        return;
+    }
+    let Some(matcher) = st.matcher.read().ok().map(|g| Arc::clone(&g)) else {
         return;
     };
-    let matched = st
-        .config
-        .read()
-        .ok()
-        .and_then(|cfg| cfg.evaluate(&snap));
-    let Some(m) = matched else {
+    // Cheap rejection: the vast majority of windows belong to processes no rule targets.
+    let Some(process_name) = watched_process_leaf(pid, &matcher) else {
         return;
     };
+    let needs_title = matcher.needs_title(&process_name);
+    let Some((mut snap, _)) = snapshot_for_process(hwnd, process_name, needs_title) else {
+        return;
+    };
+    let Some(m) = matcher.evaluate(&snap) else {
+        return;
+    };
+    if !needs_title {
+        // Title is only needed for the intercept log once a rule actually matched.
+        snap.title = read_window_title(hwnd);
+    }
 
     // Debounce repeat EVENT_OBJECT_SHOW bursts on the same HWND within 1.5s.
     let now_inst = Instant::now();
     if let Ok(mut seen) = st.recent_hwnd_hits.lock() {
-        seen.retain(|_, ts| now_inst.duration_since(*ts).as_secs_f32() < 8.0);
+        if seen.len() > 32 {
+            seen.retain(|_, ts| now_inst.duration_since(*ts).as_secs_f32() < 8.0);
+        }
         if let Some(prev) = seen.get(&(hwnd.0 as isize)) {
             if now_inst.duration_since(*prev).as_secs_f32() < 1.5 {
                 dismiss_popup_window(hwnd, &snap);

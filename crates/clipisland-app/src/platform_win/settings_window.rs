@@ -223,7 +223,7 @@ fn tab_content_height_for(tab: SettingsTab, cfg: &AppConfig) -> f32 {
     } else if tab == SettingsTab::PopupBlocker {
         let rules_n = cfg.popup_blocker.rules.len().min(8) as f32;
         let rules_h = if rules_n == 0.0 { 36.0 } else { rules_n * 34.0 };
-        let log_n = PopupBlockerWorker::recent_log_snapshot().len().min(6) as f32;
+        let log_n = PopupBlockerWorker::recent_log_len().min(6) as f32;
         let log_h = if log_n == 0.0 { 32.0 } else { log_n * 32.0 };
         (320.0 + rules_h + 44.0 + log_h + 24.0).max(520.0)
     } else {
