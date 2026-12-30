@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -70,6 +70,54 @@ impl Drop for MouseEdgeHook {
     }
 }
 
+// Collapsed-pill cursor band filter: while the island is collapsed, only cursor moves near the
+// top edge of the pointer's monitor (or onto another monitor) can change trigger state, so the
+// hook skips posting `WM_EDGE_CURSOR` for the lower part of the screen. One final message is
+// still posted when the cursor leaves the band so cues / hover state always settle correctly.
+static BAND_FILTER_ON: AtomicBool = AtomicBool::new(false);
+static BAND_MON_LEFT: AtomicI32 = AtomicI32::new(0);
+static BAND_MON_TOP: AtomicI32 = AtomicI32::new(0);
+static BAND_MON_RIGHT: AtomicI32 = AtomicI32::new(0);
+static BAND_MON_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static BAND_HEIGHT_PX: AtomicI32 = AtomicI32::new(0);
+static LAST_IN_BAND: AtomicBool = AtomicBool::new(true);
+
+/// Enables (`Some((monitor_rect, band_px))`) or disables (`None`) the collapsed-pill cursor band
+/// filter. Must be disabled whenever the island is not collapsed (auto-hide needs every move).
+pub fn set_cursor_band_filter(band: Option<(RECT, i32)>) {
+    match band {
+        Some((mon, band_px)) if mon.right > mon.left && mon.bottom > mon.top && band_px > 0 => {
+            BAND_MON_LEFT.store(mon.left, Ordering::Relaxed);
+            BAND_MON_TOP.store(mon.top, Ordering::Relaxed);
+            BAND_MON_RIGHT.store(mon.right, Ordering::Relaxed);
+            BAND_MON_BOTTOM.store(mon.bottom, Ordering::Relaxed);
+            BAND_HEIGHT_PX.store(band_px, Ordering::Relaxed);
+            BAND_FILTER_ON.store(true, Ordering::Release);
+        }
+        _ => {
+            BAND_FILTER_ON.store(false, Ordering::Release);
+            LAST_IN_BAND.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Returns `true` when this move must be forwarded to the UI thread.
+#[inline]
+fn cursor_move_passes_band_filter(x: i32, y: i32) -> bool {
+    if !BAND_FILTER_ON.load(Ordering::Acquire) {
+        return true;
+    }
+    let inside_mon = x >= BAND_MON_LEFT.load(Ordering::Relaxed)
+        && x < BAND_MON_RIGHT.load(Ordering::Relaxed)
+        && y >= BAND_MON_TOP.load(Ordering::Relaxed)
+        && y < BAND_MON_BOTTOM.load(Ordering::Relaxed);
+    let in_band = !inside_mon
+        || y - BAND_MON_TOP.load(Ordering::Relaxed) <= BAND_HEIGHT_PX.load(Ordering::Relaxed);
+    // Forward every in-band move plus the first move after leaving the band.
+    let was_in_band = LAST_IN_BAND.swap(in_band, Ordering::Relaxed);
+    in_band || was_in_band
+}
+
 unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
     wparam: WPARAM,
@@ -77,6 +125,9 @@ unsafe extern "system" fn low_level_mouse_proc(
 ) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_MOUSEMOVE {
         let info = *(lparam.0 as *const MSLLHOOKSTRUCT);
+        if !cursor_move_passes_band_filter(info.pt.x, info.pt.y) {
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
         let packed_xy = (info.pt.x as i16 as u16 as u32)
             | ((info.pt.y as i16 as u16 as u32) << 16);
         LATEST_CURSOR_XY.store(packed_xy, Ordering::Release);

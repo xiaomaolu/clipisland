@@ -172,6 +172,16 @@ pub fn is_protected_system_window(process_name: &str, window_class: &str) -> boo
 /// Curated conservative built-in rules targeting dedicated desktop ad/news popup processes.
 /// Never targets primary document editors, browsers, or chat windows.
 pub fn builtin_popup_rules() -> Vec<PopupBlockRule> {
+    builtin_rules_static().to_vec()
+}
+
+/// Built-in rules constructed once per process (hot paths borrow instead of re-allocating).
+fn builtin_rules_static() -> &'static [PopupBlockRule] {
+    static RULES: std::sync::OnceLock<Vec<PopupBlockRule>> = std::sync::OnceLock::new();
+    RULES.get_or_init(build_builtin_popup_rules)
+}
+
+fn build_builtin_popup_rules() -> Vec<PopupBlockRule> {
     let specs: &[(&str, &str, &str, &str, &str)] = &[
         ("builtin-wps-center", "WPS 热点弹窗", "wpscenter.exe", "", ""),
         ("builtin-wps-notify", "WPS 推广通知", "wpsnotify.exe", "", ""),
@@ -275,7 +285,7 @@ impl PopupBlockerConfig {
             .iter()
             .map(String::as_str)
             .collect();
-        builtin_popup_rules()
+        builtin_rules_static()
             .iter()
             .filter(|r| !disabled.contains(r.id.as_str()))
             .count()
@@ -309,11 +319,11 @@ impl PopupBlockerConfig {
                 .iter()
                 .map(String::as_str)
                 .collect();
-            for rule in builtin_popup_rules() {
-                if !disabled.contains(rule.id.as_str()) && rule_matches(&rule, snap, &proc_leaf) {
+            for rule in builtin_rules_static() {
+                if !disabled.contains(rule.id.as_str()) && rule_matches(rule, snap, &proc_leaf) {
                     return Some(PopupMatch {
-                        rule_id: rule.id,
-                        rule_name: rule.name,
+                        rule_id: rule.id.clone(),
+                        rule_name: rule.name.clone(),
                         builtin: true,
                     });
                 }
@@ -387,13 +397,130 @@ impl PopupBlockerConfig {
             }
             return false;
         }
-        if builtin_popup_rules().iter().any(|r| r.id == rule_id) {
+        if builtin_rules_static().iter().any(|r| r.id == rule_id) {
             if !self.disabled_builtin_ids.iter().any(|id| id == rule_id) {
                 self.disabled_builtin_ids.push(rule_id.to_string());
                 return true;
             }
         }
         false
+    }
+
+    /// Precompiles this config into a per-process lookup table for the system-wide hook.
+    pub fn compile(&self) -> CompiledPopupMatcher {
+        CompiledPopupMatcher::compile(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRule {
+    rule_id: String,
+    rule_name: String,
+    builtin: bool,
+    window_class: String,
+    title_keyword_lc: String,
+}
+
+/// Precompiled, allocation-free-on-miss popup rule matcher.
+///
+/// Every rule is keyed by a normalized process leaf, so the system-wide `EVENT_OBJECT_SHOW` hook
+/// can reject the vast majority of windows with one hash lookup *before* querying window class or
+/// title (`GetWindowTextW` is a cross-process call that can block on hung windows).
+/// Evaluation order and semantics are identical to [`PopupBlockerConfig::evaluate`].
+#[derive(Debug, Clone, Default)]
+pub struct CompiledPopupMatcher {
+    by_process: std::collections::HashMap<String, Vec<CompiledRule>>,
+}
+
+impl CompiledPopupMatcher {
+    pub fn compile(cfg: &PopupBlockerConfig) -> Self {
+        let mut by_process: std::collections::HashMap<String, Vec<CompiledRule>> =
+            std::collections::HashMap::new();
+        if !cfg.enabled {
+            return Self { by_process };
+        }
+        let mut push = |rule: &PopupBlockRule| {
+            if !rule.enabled {
+                return;
+            }
+            let proc_leaf = normalize_process_leaf(&rule.process_name);
+            if proc_leaf.is_empty() {
+                return;
+            }
+            by_process.entry(proc_leaf).or_default().push(CompiledRule {
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                builtin: rule.builtin,
+                window_class: rule.window_class.trim().to_string(),
+                title_keyword_lc: rule.title_keyword.trim().to_ascii_lowercase(),
+            });
+        };
+        // Custom rules first, then built-ins: matches `evaluate` precedence.
+        for rule in &cfg.rules {
+            push(rule);
+        }
+        if cfg.use_builtin_rules {
+            let disabled: HashSet<&str> = cfg
+                .disabled_builtin_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for rule in builtin_rules_static() {
+                if !disabled.contains(rule.id.as_str()) {
+                    push(rule);
+                }
+            }
+        }
+        Self { by_process }
+    }
+
+    /// `true` when no rule can ever match (blocker disabled or no enabled rules).
+    pub fn is_empty(&self) -> bool {
+        self.by_process.is_empty()
+    }
+
+    /// `true` when at least one rule targets this normalized process leaf.
+    pub fn watches_process(&self, proc_leaf: &str) -> bool {
+        self.by_process.contains_key(proc_leaf)
+    }
+
+    /// `true` when a rule for this process needs the window title to decide.
+    pub fn needs_title(&self, proc_leaf: &str) -> bool {
+        self.by_process
+            .get(proc_leaf)
+            .is_some_and(|rules| rules.iter().any(|r| !r.title_keyword_lc.is_empty()))
+    }
+
+    /// Evaluates `snap` (with `process_name` already a normalized leaf or full path).
+    pub fn evaluate(&self, snap: &PopupWindowSnapshot) -> Option<PopupMatch> {
+        let proc_leaf = normalize_process_leaf(&snap.process_name);
+        let rules = self.by_process.get(&proc_leaf)?;
+        if is_protected_system_window(&proc_leaf, &snap.window_class) {
+            return None;
+        }
+        let snap_cls = snap.window_class.trim();
+        let is_huge_main = snap.width >= 1150 && snap.height >= 720;
+        let mut title_lc: Option<String> = None;
+        for rule in rules {
+            if !rule.window_class.is_empty() && !snap_cls.eq_ignore_ascii_case(&rule.window_class) {
+                continue;
+            }
+            if !rule.title_keyword_lc.is_empty() {
+                let t = title_lc.get_or_insert_with(|| snap.title.to_ascii_lowercase());
+                if !t.contains(&rule.title_keyword_lc) {
+                    continue;
+                }
+            }
+            if is_huge_main && (rule.builtin || rule.window_class.is_empty()) {
+                continue;
+            }
+            return Some(PopupMatch {
+                rule_id: rule.rule_id.clone(),
+                rule_name: rule.rule_name.clone(),
+                builtin: rule.builtin,
+            });
+        }
+        None
     }
 }
 
@@ -483,5 +610,79 @@ mod tests {
             ..snap.clone()
         };
         assert!(cfg.evaluate(&huge).is_none());
+    }
+
+    #[test]
+    fn compiled_matcher_matches_config_evaluate() {
+        let mut cfg = PopupBlockerConfig::default();
+        let custom = PopupWindowSnapshot {
+            process_name: r"D:\Tools\adpop.exe".into(),
+            window_class: "AdPopupWnd".into(),
+            title: "限时特惠".into(),
+            width: 320,
+            height: 240,
+            is_popup_style: true,
+            ..Default::default()
+        };
+        cfg.add_rule_from_snapshot(&custom, 1).unwrap();
+        cfg.rules.push(PopupBlockRule {
+            id: "kw".into(),
+            name: "kw".into(),
+            process_name: "kwpop.exe".into(),
+            title_keyword: "AD".into(),
+            ..Default::default()
+        });
+        let wps = PopupWindowSnapshot {
+            process_name: "wpscenter.exe".into(),
+            window_class: "Qt5QWindowIcon".into(),
+            width: 360,
+            height: 260,
+            ..Default::default()
+        };
+        let kw_hit = PopupWindowSnapshot {
+            process_name: "KwPop.exe".into(),
+            title: "big ad here".into(),
+            width: 300,
+            height: 200,
+            ..Default::default()
+        };
+        let kw_miss = PopupWindowSnapshot {
+            title: "settings".into(),
+            ..kw_hit.clone()
+        };
+        let huge_wps = PopupWindowSnapshot {
+            width: 1400,
+            height: 900,
+            ..wps.clone()
+        };
+        let unrelated = PopupWindowSnapshot {
+            process_name: "notepad.exe".into(),
+            window_class: "Notepad".into(),
+            width: 400,
+            height: 300,
+            ..Default::default()
+        };
+        let snaps = [&custom, &wps, &kw_hit, &kw_miss, &huge_wps, &unrelated];
+
+        let m = cfg.compile();
+        assert!(!m.is_empty());
+        assert!(m.watches_process("wpscenter.exe"));
+        assert!(!m.watches_process("notepad.exe"));
+        assert!(m.needs_title("kwpop.exe"));
+        assert!(!m.needs_title("adpop.exe"));
+        for s in snaps {
+            assert_eq!(m.evaluate(s), cfg.evaluate(s), "{s:?}");
+        }
+        assert!(m.evaluate(&kw_hit).is_some());
+
+        cfg.allow_rule("builtin-wps-center");
+        let m = cfg.compile();
+        assert!(!m.watches_process("wpscenter.exe"));
+        for s in snaps {
+            assert_eq!(m.evaluate(s), cfg.evaluate(s), "{s:?}");
+        }
+
+        cfg.enabled = false;
+        assert!(cfg.compile().is_empty());
     }
 }

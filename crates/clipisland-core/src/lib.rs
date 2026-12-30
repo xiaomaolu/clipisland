@@ -552,6 +552,11 @@ impl ClipIslandEngine {
         self.storage.clear_thumb_cache()
     }
 
+    /// Releases cache memory that is cheap to rebuild (called when the island has been idle).
+    pub fn release_idle_memory(&self) {
+        self.storage.release_memory();
+    }
+
     pub fn update_item_ocr_text(&mut self, id: &str, ocr_text: &str) -> Result<bool> {
         self.storage.update_item_ocr_text(id, ocr_text)
     }
