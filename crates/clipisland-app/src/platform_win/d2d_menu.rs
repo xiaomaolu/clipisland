@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -30,10 +31,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    ShowWindow, TranslateMessage, IDC_ARROW, MA_ACTIVATE, MSG, SW_SHOW, WA_INACTIVE, WM_ACTIVATE,
-    WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindow,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow,
+    TranslateMessage, IDC_ARROW, MA_ACTIVATE, MSG, SW_SHOW,
+    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCLBUTTONDOWN,
     WM_NCRBUTTONDOWN, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -170,6 +173,10 @@ struct ActiveMenu {
     armed_confirm: Option<usize>,
     selected_id: usize,
     tracking_mouse: bool,
+    /// Set only after the show/foreground handshake has finished. Early
+    /// WM_NCACTIVATE(0)/WM_ACTIVATE(WA_INACTIVE)/WM_KILLFOCUS notifications
+    /// emitted while the popup is being shown must not dismiss it.
+    ready: bool,
     done: bool,
     entries: Vec<OwnedEntry>,
 }
@@ -537,6 +544,7 @@ pub fn show_popup_menu(
                     armed_confirm: None,
                     selected_id: 0,
                     tracking_mouse: false,
+                    ready: false,
                     done: false,
                     entries: owned,
                 });
@@ -544,9 +552,37 @@ pub fn show_popup_menu(
         });
 
         render_active_menu();
+        // Standard tray-menu foreground handshake: make the tray owner foreground first,
+        // then show and focus the popup. If the foreground lock still blocks the switch
+        // (common when the tray callback arrives from Explorer rather than direct input),
+        // temporarily attach to the foreground thread and retry.
+        if !owner.is_invalid() {
+            let _ = SetForegroundWindow(owner);
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
+        if GetForegroundWindow() != hwnd {
+            let fg = GetForegroundWindow();
+            if !fg.is_invalid() {
+                let fg_thread = GetWindowThreadProcessId(fg, None);
+                let cur_thread = GetCurrentThreadId();
+                if fg_thread != 0 && fg_thread != cur_thread {
+                    let attached = AttachThreadInput(cur_thread, fg_thread, true);
+                    let _ = BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(hwnd);
+                    if attached.as_bool() {
+                        let _ = AttachThreadInput(cur_thread, fg_thread, false);
+                    }
+                }
+            }
+        }
+        // All transient activation/focus churn from showing the popup has now been
+        // processed synchronously. Only from this point on does losing activation
+        // mean the user dismissed the menu.
+        menu_mark_ready(hwnd);
 
         let mut quit_code: Option<i32> = None;
         let mut msg = MSG::default();
@@ -745,6 +781,25 @@ fn activate_hit(hit: MenuHit) {
     }
 }
 
+fn menu_mark_ready(hwnd: HWND) {
+    ACTIVE_MENU.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(m) = guard.as_mut().filter(|m| m.hwnd == hwnd) {
+                m.ready = true;
+            }
+        }
+    });
+}
+
+fn menu_is_ready(hwnd: HWND) -> bool {
+    ACTIVE_MENU.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().filter(|m| m.hwnd == hwnd).map(|m| m.ready))
+            .unwrap_or(false)
+    })
+}
+
 unsafe extern "system" fn menu_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -756,18 +811,28 @@ unsafe extern "system" fn menu_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                close_active_menu(0);
+                // Ignore deactivation notifications emitted while the popup is being shown.
+                if menu_is_ready(hwnd) {
+                    close_active_menu(0);
+                }
             }
             LRESULT(0)
         }
         WM_NCACTIVATE => {
-            if wparam.0 == 0 {
-                close_active_menu(0);
-            }
+            // WM_NCACTIVATE can toggle transiently while the system resolves the
+            // foreground window (and while the popup is not yet ready). It is not a
+            // reliable dismissal signal; real dismissal arrives via WM_ACTIVATE /
+            // WM_KILLFOCUS / outside mouse-down.
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_KILLFOCUS | WM_CLOSE => {
+        WM_CLOSE => {
             close_active_menu(0);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            if menu_is_ready(hwnd) {
+                close_active_menu(0);
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
