@@ -1527,9 +1527,9 @@ pub fn take_updated_config() -> Option<AppConfig> {
 /// Returns the currently selected clipboard clear filter draft in the Settings window.
 pub fn peek_clear_draft_filter() -> ClearDraftFilter {
     SETTINGS_WIN.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|st| st.clear_draft.clone())
+        slot.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| st.clear_draft.clone()))
             .unwrap_or_default()
     })
 }
@@ -1537,52 +1537,40 @@ pub fn peek_clear_draft_filter() -> ClearDraftFilter {
 /// Returns true only when the Settings window is open on the Storage tab.
 pub fn is_storage_tab_open() -> bool {
     SETTINGS_WIN.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|st| st.tab == SettingsTab::Storage)
+        slot.try_borrow()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|st| st.tab == SettingsTab::Storage))
     })
 }
 
 /// Pushes refreshed preview counts, per-source stats, and optional completion feedback to Settings → Storage.
 pub fn update_clear_storage_snapshot(mut snapshot: ClearStorageSnapshot) {
     SETTINGS_WIN.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            let stale_source = match &st.clear_draft.source {
-                ClearSourceFilter::All => false,
-                ClearSourceFilter::Unknown => !snapshot.sources.iter().any(|s| s.key.is_empty()),
-                ClearSourceFilter::App(k) => !snapshot.sources.iter().any(|s| s.key == *k),
-            };
-            if stale_source {
-                st.clear_draft.source = ClearSourceFilter::All;
-                request_clear_preview(st);
-            }
-            if snapshot.preview.match_count == 0 {
-                cancel_clear_confirm(st);
-            }
-            if snapshot.feedback.is_none() {
-                snapshot.feedback = st.clear_snap.feedback.clone();
-            }
-            st.clear_snap = snapshot;
-            let total_rows = 1 + st.clear_snap.sources.len();
-            let max_scroll = total_rows.saturating_sub(CLEAR_SOURCE_MENU_MAX_ROWS);
-            if let SettingsInteraction::SourceMenu { ref mut scroll, .. } = st.interaction {
-                if *scroll > max_scroll {
-                    *scroll = max_scroll;
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                let stale_source = match &st.clear_draft.source {
+                    ClearSourceFilter::All => false,
+                    ClearSourceFilter::Unknown => !snapshot.sources.iter().any(|s| s.key.is_empty()),
+                    ClearSourceFilter::App(k) => !snapshot.sources.iter().any(|s| s.key == *k),
+                };
+                if stale_source {
+                    st.clear_draft.source = ClearSourceFilter::All;
+                    request_clear_preview(st);
                 }
-            }
-            unsafe {
-                let _ = InvalidateRect(st.hwnd, None, false);
-            }
-        }
-    });
-}
-
-/// Updates performance metrics asynchronously after background disk stats finish scanning.
-pub fn update_perf_snapshot(perf: PerfSnapshot) {
-    SETTINGS_WIN.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            st.perf = perf;
-            if st.tab == SettingsTab::Perf {
+                if snapshot.preview.match_count == 0 {
+                    cancel_clear_confirm(st);
+                }
+                if snapshot.feedback.is_none() {
+                    snapshot.feedback = st.clear_snap.feedback.clone();
+                }
+                st.clear_snap = snapshot;
+                let total_rows = 1 + st.clear_snap.sources.len();
+                let max_scroll = total_rows.saturating_sub(CLEAR_SOURCE_MENU_MAX_ROWS);
+                if let SettingsInteraction::SourceMenu { ref mut scroll, .. } = st.interaction {
+                    if *scroll > max_scroll {
+                        *scroll = max_scroll;
+                    }
+                }
                 unsafe {
                     let _ = InvalidateRect(st.hwnd, None, false);
                 }
@@ -1591,12 +1579,30 @@ pub fn update_perf_snapshot(perf: PerfSnapshot) {
     });
 }
 
+/// Updates performance metrics asynchronously after background disk stats finish scanning.
+pub fn update_perf_snapshot(perf: PerfSnapshot) {
+    SETTINGS_WIN.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.perf = perf;
+                if st.tab == SettingsTab::Perf {
+                    unsafe {
+                        let _ = InvalidateRect(st.hwnd, None, false);
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub fn update_hotkey_status(status: HotkeyRegistrationStatus) {
     SETTINGS_WIN.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            st.hotkey_status = status;
-            unsafe {
-                let _ = InvalidateRect(st.hwnd, None, false);
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.hotkey_status = status;
+                unsafe {
+                    let _ = InvalidateRect(st.hwnd, None, false);
+                }
             }
         }
     });
@@ -1604,10 +1610,12 @@ pub fn update_hotkey_status(status: HotkeyRegistrationStatus) {
 
 pub fn update_updater_state(state: UpdateState) {
     SETTINGS_WIN.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            st.update_state = state;
-            unsafe {
-                let _ = InvalidateRect(st.hwnd, None, false);
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.update_state = state;
+                unsafe {
+                    let _ = InvalidateRect(st.hwnd, None, false);
+                }
             }
         }
     });
@@ -1615,13 +1623,17 @@ pub fn update_updater_state(state: UpdateState) {
 
 pub fn update_notification_status(status: NotificationListenerStatus) {
     LAST_NOTIF_STATUS.with(|slot| {
-        *slot.borrow_mut() = status.clone();
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = status.clone();
+        }
     });
     SETTINGS_WIN.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            st.notif_status = status;
-            unsafe {
-                let _ = InvalidateRect(st.hwnd, None, false);
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.notif_status = status;
+                unsafe {
+                    let _ = InvalidateRect(st.hwnd, None, false);
+                }
             }
         }
     });
@@ -1942,11 +1954,13 @@ fn open_settings_internal(
 pub fn refresh_settings_config(config: &AppConfig) {
     let dark = resolve_dark(config);
     SETTINGS_WIN.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            st.config = config.clone();
-            st.save_failed = false;
-            unsafe {
-                let _ = InvalidateRect(st.hwnd, None, false);
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.config = config.clone();
+                st.save_failed = false;
+                unsafe {
+                    let _ = InvalidateRect(st.hwnd, None, false);
+                }
             }
         }
     });
@@ -1961,7 +1975,9 @@ pub fn apply_widget_launch(settings_hwnd: HWND, launch: WidgetLaunch) {
     notes_view::close(settings_hwnd);
     widget_detail_view::close(settings_hwnd);
     let target: Option<(widget_detail_view::DetailTarget, DesktopWidgetConfig, bool)> = SETTINGS_WIN.with(|slot| {
-        let mut slot_ref = slot.borrow_mut();
+        let Ok(mut slot_ref) = slot.try_borrow_mut() else {
+            return None;
+        };
         let st = slot_ref.as_mut()?;
         st.tab = SettingsTab::DesktopWidgets;
         let count = st.config.desktop_widgets.widgets.len();
@@ -1999,7 +2015,12 @@ pub fn apply_widget_launch(settings_hwnd: HWND, launch: WidgetLaunch) {
     if let Some((detail_target, draft, dark)) = target {
         let (nav_w, detail_target, draft, dark) = {
             let win_w = SETTINGS_WIN
-                .with(|slot| slot.borrow().as_ref().and_then(|st| st.d2d.as_ref().map(|d| unsafe { d.rt.GetSize().width })))
+                .with(|slot| {
+                    slot.try_borrow().ok().and_then(|g| {
+                        g.as_ref()
+                            .and_then(|st| st.d2d.as_ref().map(|d| unsafe { d.rt.GetSize().width }))
+                    })
+                })
                 .unwrap_or(CLIENT_W_DIP as f32);
             (compute_settings_layout(win_w).nav_w, detail_target, draft, dark)
         };
@@ -2015,7 +2036,11 @@ pub fn current_settings_hwnd() -> Option<HWND> {
 }
 
 pub fn close_settings_window() {
-    let existing = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
+    let existing = SETTINGS_WIN.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.hwnd))
+    });
     if let Some(hwnd) = existing {
         sticky_editor::finish_for_owner(hwnd);
         notes_view::close(hwnd);
@@ -3433,22 +3458,26 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = BeginPaint(hwnd, &mut ps);
             let mut need_recreate = false;
             SETTINGS_WIN.with(|slot| {
-                if let Some(ref mut st) = *slot.borrow_mut() {
-                    if paint_settings(st) {
-                        need_recreate = true;
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut st) = *guard {
+                        if paint_settings(st) {
+                            need_recreate = true;
+                        }
                     }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
             if need_recreate {
                 SETTINGS_WIN.with(|slot| {
-                    if let Some(ref mut st) = *slot.borrow_mut() {
-                        if let Some(old) = st.d2d.take() {
-                            let target: ID2D1RenderTarget = old.rt.clone().into();
-                            d2d_kit::release_render_target_brushes(&target);
-                            icons::release_factory_cache(&old._d2d);
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ref mut st) = *guard {
+                            if let Some(old) = st.d2d.take() {
+                                let target: ID2D1RenderTarget = old.rt.clone().into();
+                                d2d_kit::release_render_target_brushes(&target);
+                                icons::release_factory_cache(&old._d2d);
+                            }
+                            st.d2d = init_settings_d2d(hwnd).ok();
                         }
-                        st.d2d = init_settings_d2d(hwnd).ok();
                     }
                 });
                 let _ = InvalidateRect(hwnd, None, false);
@@ -3469,12 +3498,14 @@ unsafe extern "system" fn settings_wnd_proc(
             widget_detail_view::close(hwnd);
             zone_editor_view::close(hwnd);
             SETTINGS_WIN.with(|slot| {
-                if let Some(mut st) = slot.borrow_mut().take() {
-                    set_interaction(&mut st, SettingsInteraction::Idle);
-                    if let Some(ref d2d) = st.d2d {
-                        let target: ID2D1RenderTarget = d2d.rt.clone().into();
-                        d2d_kit::release_render_target_brushes(&target);
-                        icons::release_factory_cache(&d2d._d2d);
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(mut st) = guard.take() {
+                        set_interaction(&mut st, SettingsInteraction::Idle);
+                        if let Some(ref d2d) = st.d2d {
+                            let target: ID2D1RenderTarget = d2d.rt.clone().into();
+                            d2d_kit::release_render_target_brushes(&target);
+                            icons::release_factory_cache(&d2d._d2d);
+                        }
                     }
                 }
             });
@@ -3938,7 +3969,8 @@ fn paint_settings(st: &SettingsState) -> bool {
                     screen.left + (cfg.anchor_percent.clamp(5, 95) as f32 / 100.0) * screen_w;
                 if cfg.show_icon {
                     let pw = 28.0;
-                    let pl = (anchor_x - pw * 0.5).clamp(screen.left + 4.0, screen.right - pw - 4.0);
+                    let pl_min = screen.left + 4.0;
+                    let pl = (anchor_x - pw * 0.5).clamp(pl_min, (screen.right - pw - 4.0).max(pl_min));
                     let pill_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: pl,
@@ -3976,7 +4008,8 @@ fn paint_settings(st: &SettingsState) -> bool {
                             / (EDGE_BAR_MAX_HEIGHT - EDGE_BAR_MIN_HEIGHT) as f32)
                             .clamp(0.0, 1.0);
                     let bh = 2.0 + t_h * 7.5;
-                    let bl = (anchor_x - bw * 0.5).clamp(screen.left + 4.0, screen.right - bw - 4.0);
+                    let bl_min = screen.left + 4.0;
+                    let bl = (anchor_x - bw * 0.5).clamp(bl_min, (screen.right - bw - 4.0).max(bl_min));
                     let brad = bh * 0.5;
                     if let Some(b_glow) = mk_brush(rt, cfg.edge_bar_rgba(0.24)) {
                         let glow_rr = D2D1_ROUNDED_RECT {

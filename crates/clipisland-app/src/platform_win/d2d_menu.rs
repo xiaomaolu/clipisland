@@ -522,23 +522,25 @@ pub fn show_popup_menu(
         disable_dwm_frame(hwnd);
 
         ACTIVE_MENU.with(|slot| {
-            *slot.borrow_mut() = Some(ActiveMenu {
-                hwnd,
-                dark,
-                low_power: false,
-                scale,
-                dst_x,
-                dst_y,
-                card_w,
-                card_h,
-                has_left_gutter,
-                hover: MenuHit::None,
-                armed_confirm: None,
-                selected_id: 0,
-                tracking_mouse: false,
-                done: false,
-                entries: owned,
-            });
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                *guard = Some(ActiveMenu {
+                    hwnd,
+                    dark,
+                    low_power: false,
+                    scale,
+                    dst_x,
+                    dst_y,
+                    card_w,
+                    card_h,
+                    has_left_gutter,
+                    hover: MenuHit::None,
+                    armed_confirm: None,
+                    selected_id: 0,
+                    tracking_mouse: false,
+                    done: false,
+                    entries: owned,
+                });
+            }
         });
 
         render_active_menu();
@@ -550,9 +552,9 @@ pub fn show_popup_menu(
         let mut msg = MSG::default();
         loop {
             let finished = ACTIVE_MENU.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .map(|m| m.done || !IsWindow(m.hwnd).as_bool())
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|m| m.done || !IsWindow(m.hwnd).as_bool()))
                     .unwrap_or(true)
             });
             if finished {
@@ -583,17 +585,18 @@ pub fn show_popup_menu(
             DispatchMessageW(&msg);
         }
 
-        let result = ACTIVE_MENU.with(|slot| {
-            slot.borrow_mut()
-                .take()
-                .map(|m| {
-                    if IsWindow(m.hwnd).as_bool() {
-                        let _ = DestroyWindow(m.hwnd);
-                    }
-                    m.selected_id
-                })
-                .unwrap_or(0)
-        });
+        // Release ACTIVE_MENU borrow BEFORE calling DestroyWindow — DestroyWindow synchronously
+        // dispatches WM_NCACTIVATE / WM_KILLFOCUS -> close_active_menu -> borrow_mut().
+        let taken = ACTIVE_MENU.with(|slot| slot.try_borrow_mut().ok().and_then(|mut g| g.take()));
+        let result = match taken {
+            Some(m) => {
+                if IsWindow(m.hwnd).as_bool() {
+                    let _ = DestroyWindow(m.hwnd);
+                }
+                m.selected_id
+            }
+            None => 0,
+        };
 
         if let Some(code) = quit_code {
             PostQuitMessage(code);
@@ -620,7 +623,10 @@ fn prune_separators<'a>(entries: &[MenuEntry<'a>]) -> Vec<MenuEntry<'a>> {
 
 fn close_active_menu(selected_id: usize) {
     let hwnd = ACTIVE_MENU.with(|slot| {
-        if let Some(ref mut m) = *slot.borrow_mut() {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            return None;
+        };
+        if let Some(ref mut m) = *guard {
             if selected_id != 0 {
                 m.selected_id = selected_id;
             }
@@ -639,7 +645,9 @@ fn close_active_menu(selected_id: usize) {
 
 fn step_keyboard_selection(delta: isize) {
     let changed = ACTIVE_MENU.with(|slot| {
-        let mut borrow = slot.borrow_mut();
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return false;
+        };
         let Some(ref mut m) = *borrow else {
             return false;
         };
@@ -691,7 +699,9 @@ fn activate_hit(hit: MenuHit) {
         Select(usize),
     }
     let outcome = ACTIVE_MENU.with(|slot| {
-        let mut borrow = slot.borrow_mut();
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return Outcome::None;
+        };
         let Some(ref mut m) = *borrow else {
             return Outcome::None;
         };
@@ -764,33 +774,35 @@ unsafe extern "system" fn menu_wnd_proc(
             let mut need_track = false;
             let mut dirty = false;
             ACTIVE_MENU.with(|slot| {
-                if let Some(ref mut m) = *slot.borrow_mut() {
-                    if m.hwnd != hwnd {
-                        return;
-                    }
-                    if !m.tracking_mouse {
-                        m.tracking_mouse = true;
-                        need_track = true;
-                    }
-                    let mut pt = POINT {
-                        x: (lparam.0 & 0xFFFF) as i16 as i32,
-                        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-                    };
-                    if pt.x == 0 && pt.y == 0 {
-                        let _ = GetCursorPos(&mut pt);
-                        let _ = ScreenToClient(hwnd, &mut pt);
-                    }
-                    let lx = pt.x as f32 / m.scale - SHADOW_PAD_X;
-                    let ly = pt.y as f32 / m.scale - SHADOW_PAD_TOP;
-                    let next_hit = hit_test_entries(&m.entries, m.card_w, lx, ly);
-                    if m.hover != next_hit {
-                        if let Some(armed) = m.armed_confirm {
-                            if next_hit != MenuHit::Action(armed) {
-                                m.armed_confirm = None;
-                            }
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut m) = *guard {
+                        if m.hwnd != hwnd {
+                            return;
                         }
-                        m.hover = next_hit;
-                        dirty = true;
+                        if !m.tracking_mouse {
+                            m.tracking_mouse = true;
+                            need_track = true;
+                        }
+                        let mut pt = POINT {
+                            x: (lparam.0 & 0xFFFF) as i16 as i32,
+                            y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                        };
+                        if pt.x == 0 && pt.y == 0 {
+                            let _ = GetCursorPos(&mut pt);
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                        }
+                        let lx = pt.x as f32 / m.scale - SHADOW_PAD_X;
+                        let ly = pt.y as f32 / m.scale - SHADOW_PAD_TOP;
+                        let next_hit = hit_test_entries(&m.entries, m.card_w, lx, ly);
+                        if m.hover != next_hit {
+                            if let Some(armed) = m.armed_confirm {
+                                if next_hit != MenuHit::Action(armed) {
+                                    m.armed_confirm = None;
+                                }
+                            }
+                            m.hover = next_hit;
+                            dirty = true;
+                        }
                     }
                 }
             });
@@ -810,12 +822,14 @@ unsafe extern "system" fn menu_wnd_proc(
         }
         WM_MOUSELEAVE => {
             let dirty = ACTIVE_MENU.with(|slot| {
-                if let Some(ref mut m) = *slot.borrow_mut() {
-                    m.tracking_mouse = false;
-                    if m.hover != MenuHit::None || m.armed_confirm.is_some() {
-                        m.hover = MenuHit::None;
-                        m.armed_confirm = None;
-                        return true;
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut m) = *guard {
+                        m.tracking_mouse = false;
+                        if m.hover != MenuHit::None || m.armed_confirm.is_some() {
+                            m.hover = MenuHit::None;
+                            m.armed_confirm = None;
+                            return true;
+                        }
                     }
                 }
                 false
@@ -827,16 +841,18 @@ unsafe extern "system" fn menu_wnd_proc(
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             let hit = ACTIVE_MENU.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .filter(|m| m.hwnd == hwnd)
-                    .map(|m| {
-                        let lx = (lparam.0 & 0xFFFF) as i16 as f32 / m.scale - SHADOW_PAD_X;
-                        let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / m.scale - SHADOW_PAD_TOP;
-                        let inside_card =
-                            lx >= 0.0 && lx <= m.card_w && ly >= 0.0 && ly <= m.card_h;
-                        (inside_card, hit_test_entries(&m.entries, m.card_w, lx, ly))
-                    })
+                slot.try_borrow().ok().and_then(|g| {
+                    g.as_ref()
+                        .filter(|m| m.hwnd == hwnd)
+                        .map(|m| {
+                            let lx = (lparam.0 & 0xFFFF) as i16 as f32 / m.scale - SHADOW_PAD_X;
+                            let ly =
+                                ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / m.scale - SHADOW_PAD_TOP;
+                            let inside_card =
+                                lx >= 0.0 && lx <= m.card_w && ly >= 0.0 && ly <= m.card_h;
+                            (inside_card, hit_test_entries(&m.entries, m.card_w, lx, ly))
+                        })
+                })
             });
             if let Some((inside_card, h)) = hit {
                 if !inside_card {
@@ -850,27 +866,31 @@ unsafe extern "system" fn menu_wnd_proc(
         WM_LBUTTONUP | WM_RBUTTONUP => {
             // Allow press-drag-release menu invocation from a right-click gesture as well.
             let hit = ACTIVE_MENU.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .filter(|m| m.hwnd == hwnd)
-                    .and_then(|m| {
-                        let lx = (lparam.0 & 0xFFFF) as i16 as f32 / m.scale - SHADOW_PAD_X;
-                        let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / m.scale - SHADOW_PAD_TOP;
-                        let h = hit_test_entries(&m.entries, m.card_w, lx, ly);
-                        match h {
-                            MenuHit::Action(idx) => {
-                                if let Some(OwnedEntry::Action { confirm_label: Some(_), .. }) =
-                                    m.entries.get(idx)
-                                {
-                                    None
-                                } else {
-                                    Some(h)
+                slot.try_borrow().ok().and_then(|g| {
+                    g.as_ref()
+                        .filter(|m| m.hwnd == hwnd)
+                        .and_then(|m| {
+                            let lx = (lparam.0 & 0xFFFF) as i16 as f32 / m.scale - SHADOW_PAD_X;
+                            let ly =
+                                ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / m.scale - SHADOW_PAD_TOP;
+                            let h = hit_test_entries(&m.entries, m.card_w, lx, ly);
+                            match h {
+                                MenuHit::Action(idx) => {
+                                    if let Some(OwnedEntry::Action {
+                                        confirm_label: Some(_),
+                                        ..
+                                    }) = m.entries.get(idx)
+                                    {
+                                        None
+                                    } else {
+                                        Some(h)
+                                    }
                                 }
+                                MenuHit::Chip { .. } => Some(h),
+                                MenuHit::None => None,
                             }
-                            MenuHit::Chip { .. } => Some(h),
-                            MenuHit::None => None,
-                        }
-                    })
+                        })
+                })
             });
             if let Some(h) = hit {
                 activate_hit(h);
@@ -887,9 +907,9 @@ unsafe extern "system" fn menu_wnd_proc(
                 step_keyboard_selection(-1);
             } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
                 let cur = ACTIVE_MENU.with(|slot| {
-                    slot.borrow()
-                        .as_ref()
-                        .map(|m| m.hover)
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|m| m.hover))
                         .unwrap_or(MenuHit::None)
                 });
                 activate_hit(cur);
@@ -902,7 +922,7 @@ unsafe extern "system" fn menu_wnd_proc(
 
 fn ensure_renderer(w_px: i32, h_px: i32) -> bool {
     RENDERER.with(|slot| {
-        if slot.borrow().is_some() {
+        if slot.try_borrow().ok().is_some_and(|g| g.is_some()) {
             return true;
         }
         let created = (|| -> windows::core::Result<MenuRenderer> {
@@ -919,31 +939,34 @@ fn ensure_renderer(w_px: i32, h_px: i32) -> bool {
             })
         })();
         if let Ok(r) = created {
-            *slot.borrow_mut() = Some(r);
-            true
-        } else {
-            false
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                *guard = Some(r);
+                return true;
+            }
         }
+        false
     })
 }
 
 fn render_active_menu() {
     let snapshot = ACTIVE_MENU.with(|slot| {
-        slot.borrow().as_ref().map(|m| {
-            (
-                m.hwnd,
-                m.dark,
-                m.low_power,
-                m.scale,
-                m.dst_x,
-                m.dst_y,
-                m.card_w,
-                m.card_h,
-                m.has_left_gutter,
-                m.hover,
-                m.armed_confirm,
-                m.entries.clone(),
-            )
+        slot.try_borrow().ok().and_then(|g| {
+            g.as_ref().map(|m| {
+                (
+                    m.hwnd,
+                    m.dark,
+                    m.low_power,
+                    m.scale,
+                    m.dst_x,
+                    m.dst_y,
+                    m.card_w,
+                    m.card_h,
+                    m.has_left_gutter,
+                    m.hover,
+                    m.armed_confirm,
+                    m.entries.clone(),
+                )
+            })
         })
     });
     let Some((

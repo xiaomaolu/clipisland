@@ -2035,7 +2035,8 @@ unsafe fn draw_scrollbar(
         return;
     }
     let total_h = (vp_h + max_s).max(vp_h);
-    let thumb_h = ((vp_h / total_h) * vp_h).clamp(28.0, vp_h * 0.75);
+    let max_thumb = (vp_h * 0.75).max(1.0);
+    let thumb_h = ((vp_h / total_h) * vp_h).clamp(28.0_f32.min(max_thumb), max_thumb);
     let frac = (st.scroll_y / max_s).clamp(0.0, 1.0);
     let thumb_y = top + frac * (vp_h - thumb_h);
     let thumb_rgba = if st.dark {

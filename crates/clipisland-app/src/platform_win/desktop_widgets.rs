@@ -148,48 +148,76 @@ pub fn sync(app: &AppConfig) {
     if sticky_editor::sync_before_widgets(&app.desktop_widgets) {
         return;
     }
-    let _ = MANAGER.try_with(|cell| {
-        let Ok(mut mgr) = cell.try_borrow_mut() else {
-            return;
-        };
-        let Some(_owner) = mgr.owner else {
-            return;
-        };
-        let cfg = &app.desktop_widgets;
-        let keep: Vec<&str> = cfg.all_cards().map(|w| w.id.as_str()).collect();
-        let mut removed: Vec<HWND> = Vec::new();
-        mgr.windows.retain(|entry| {
-            if keep.iter().any(|id| *id == entry.id) {
-                true
+    let cfg = &app.desktop_widgets;
+    let keep: Vec<&str> = cfg.all_cards().map(|w| w.id.as_str()).collect();
+    let mut removed: Vec<HWND> = Vec::new();
+    let mut existing: Vec<(String, HWND)> = Vec::new();
+    let has_owner = MANAGER
+        .try_with(|cell| {
+            let Ok(mut mgr) = cell.try_borrow_mut() else {
+                return false;
+            };
+            if mgr.owner.is_none() {
+                return false;
+            }
+            mgr.windows.retain(|entry| {
+                if keep.iter().any(|id| *id == entry.id) {
+                    existing.push((entry.id.clone(), entry.hwnd));
+                    true
+                } else {
+                    removed.push(entry.hwnd);
+                    false
+                }
+            });
+            true
+        })
+        .unwrap_or(false);
+    if !has_owner {
+        return;
+    }
+    for hwnd in removed {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    let mut newly_created: Vec<WidgetEntry> = Vec::new();
+    for widget in cfg.all_cards() {
+        let visible = cfg.enabled && widget.visible;
+        if let Some((_, hwnd)) = existing.iter().find(|(id, _)| id == &widget.id) {
+            unsafe {
+                if let Some(ctx) = ctx_mut(*hwnd) {
+                    ctx.apply(widget, app.performance.low_power, visible);
+                }
+            }
+        } else {
+            let created = unsafe { create_widget(widget, app.performance.low_power, visible) };
+            if let Some(hwnd) = created {
+                newly_created.push(WidgetEntry {
+                    id: widget.id.clone(),
+                    hwnd,
+                });
+            }
+        }
+    }
+    if !newly_created.is_empty() {
+        let mut orphans: Vec<HWND> = Vec::new();
+        let _ = MANAGER.try_with(|cell| {
+            if let Ok(mut mgr) = cell.try_borrow_mut() {
+                if mgr.owner.is_some() {
+                    mgr.windows.extend(newly_created);
+                } else {
+                    orphans = newly_created.into_iter().map(|e| e.hwnd).collect();
+                }
             } else {
-                removed.push(entry.hwnd);
-                false
+                orphans = newly_created.into_iter().map(|e| e.hwnd).collect();
             }
         });
-        for hwnd in removed {
+        for hwnd in orphans {
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
         }
-        for widget in cfg.all_cards() {
-            let visible = cfg.enabled && widget.visible;
-            if let Some(entry) = mgr.windows.iter().find(|e| e.id == widget.id) {
-                unsafe {
-                    if let Some(ctx) = ctx_mut(entry.hwnd) {
-                        ctx.apply(widget, app.performance.low_power, visible);
-                    }
-                }
-            } else {
-                let created = unsafe { create_widget(widget, app.performance.low_power, visible) };
-                if let Some(hwnd) = created {
-                    mgr.windows.push(WidgetEntry {
-                        id: widget.id.clone(),
-                        hwnd,
-                    });
-                }
-            }
-        }
-    });
+    }
 }
 
 /// Re-renders visible network/traffic cards from the latest shared sample cache.
@@ -266,9 +294,10 @@ pub fn refresh_calendar_cards() {
 
 /// Registers the owner window (the main ClipIsland window) and creates configured widgets.
 pub fn init(owner: HWND, app: &AppConfig) {
-    MANAGER.with(|cell| {
-        let mut mgr = cell.borrow_mut();
-        mgr.owner = Some(owner);
+    let _ = MANAGER.try_with(|cell| {
+        if let Ok(mut mgr) = cell.try_borrow_mut() {
+            mgr.owner = Some(owner);
+        }
     });
     sync(app);
 }
@@ -277,17 +306,18 @@ pub fn init(owner: HWND, app: &AppConfig) {
 pub fn shutdown() {
     // Persist an open Sticky Note inline edit before tearing down the card windows.
     sticky_editor::finish_all();
+    let mut stale: Vec<HWND> = Vec::new();
     let _ = MANAGER.try_with(|cell| {
         if let Ok(mut mgr) = cell.try_borrow_mut() {
             mgr.owner = None;
-            let stale: Vec<HWND> = mgr.windows.drain(..).map(|e| e.hwnd).collect();
-            for hwnd in stale {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-            }
+            stale = mgr.windows.drain(..).map(|e| e.hwnd).collect();
         }
     });
+    for hwnd in stale {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 }
 
 unsafe fn ctx_mut(hwnd: HWND) -> Option<&'static mut WidgetCtx> {
@@ -1148,22 +1178,24 @@ fn show_calendar_tag_menu(hwnd: HWND, y: i32, m: u32, d: u32) {
 }
 
 fn handle_inline_menu_command(card_hwnd: HWND, cmd: usize) {
-    let Some(ctx) = (unsafe { ctx_mut(card_hwnd) }) else {
-        return;
-    };
     match cmd {
         MENU_EDIT_CONTENT => {
-            let cfg_snapshot = ctx.cfg.clone();
-            sticky_editor::open_for_card(card_hwnd, &cfg_snapshot);
+            let cfg_snapshot = unsafe { ctx_mut(card_hwnd) }.map(|ctx| ctx.cfg.clone());
+            if let Some(cfg_snapshot) = cfg_snapshot {
+                sticky_editor::open_for_card(card_hwnd, &cfg_snapshot);
+            }
         }
         MENU_ADD_TODO => {
-            ctx.cfg.body = DesktopWidgetConfig::append_todo_line(&ctx.cfg.body);
-            ctx.render();
-            let cfg_snapshot = ctx.cfg.clone();
-            if !sticky_editor::open_for_card(card_hwnd, &cfg_snapshot) {
-                let id = ctx.id.clone();
-                let body = cfg_snapshot.body;
-                let _ = island_window::update_desktop_widget(&id, move |w| w.body = body);
+            let prepared = unsafe { ctx_mut(card_hwnd) }.map(|ctx| {
+                ctx.cfg.body = DesktopWidgetConfig::append_todo_line(&ctx.cfg.body);
+                ctx.render();
+                (ctx.id.clone(), ctx.cfg.clone())
+            });
+            if let Some((id, cfg_snapshot)) = prepared {
+                if !sticky_editor::open_for_card(card_hwnd, &cfg_snapshot) {
+                    let body = cfg_snapshot.body;
+                    let _ = island_window::update_desktop_widget(&id, move |w| w.body = body);
+                }
             }
         }
         _ => {}
@@ -1224,6 +1256,31 @@ fn handle_menu_command(id: &str, weather_city: &str, cmd: usize) {
     }
 }
 
+enum LButtonAction {
+    Handled,
+    CalendarTagMenu(i32, u32, u32),
+    CalendarOpenTimeline(i32, u32, u32),
+    StickyAddTodo {
+        id: String,
+        cfg: DesktopWidgetConfig,
+    },
+    StickyEdit {
+        id: String,
+        cfg: DesktopWidgetConfig,
+    },
+    StickyToggleCheckbox {
+        id: String,
+        line_idx: usize,
+    },
+}
+
+enum DblClickAction {
+    None,
+    CalendarOpen(i32, u32, u32),
+    StickyOpen(DesktopWidgetConfig),
+    OpenDetail(String),
+}
+
 unsafe extern "system" fn widget_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1254,8 +1311,15 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(1)
         }
         WM_LBUTTONDOWN => {
-            if let Some(ctx) = ctx_mut(hwnd) {
-                let mut was_editing = false;
+            let mut was_editing = false;
+            let is_sticky = ctx_mut(hwnd).is_some_and(|ctx| ctx.cfg.kind.is_sticky_note());
+            if is_sticky && sticky_editor::is_editing_for(hwnd) {
+                was_editing = true;
+                // Commit before acquiring `ctx_mut(hwnd)` so nested `desktop_widgets::sync`
+                // can never alias `&mut WidgetCtx`.
+                sticky_editor::finish_for_card(hwnd);
+            }
+            let action = if let Some(ctx) = ctx_mut(hwnd) {
                 if ctx.cfg.kind.is_calendar() {
                     let (lx, ly) = card_local_dip(ctx, lparam);
                     if let Some(hit) = calendar_card_hit(&ctx.cfg, ctx.cal_view_year, ctx.cal_view_month, lx, ly) {
@@ -1265,19 +1329,17 @@ unsafe extern "system" fn widget_wnd_proc(
                                 ctx.cal_view_year = ny;
                                 ctx.cal_view_month = nm;
                                 ctx.render();
-                                return LRESULT(0);
+                                LButtonAction::Handled
                             }
                             CalendarCardHit::NextMonth => {
                                 let (ny, nm) = shift_month(ctx.cal_view_year, ctx.cal_view_month, 1);
                                 ctx.cal_view_year = ny;
                                 ctx.cal_view_month = nm;
                                 ctx.render();
-                                return LRESULT(0);
+                                LButtonAction::Handled
                             }
                             CalendarCardHit::AddTag => {
-                                let (sy, sm, sd) = (ctx.cal_sel_y, ctx.cal_sel_m, ctx.cal_sel_d);
-                                show_calendar_tag_menu(hwnd, sy, sm, sd);
-                                return LRESULT(0);
+                                LButtonAction::CalendarTagMenu(ctx.cal_sel_y, ctx.cal_sel_m, ctx.cal_sel_d)
                             }
                             CalendarCardHit::DayCell(y, m, d) => {
                                 ctx.cal_sel_y = y;
@@ -1286,65 +1348,87 @@ unsafe extern "system" fn widget_wnd_proc(
                                 ctx.cal_view_year = y;
                                 ctx.cal_view_month = m;
                                 ctx.render();
-                                return LRESULT(0);
+                                LButtonAction::Handled
                             }
                             CalendarCardHit::OpenTimeline => {
-                                let (sy, sm, sd) = (ctx.cal_sel_y, ctx.cal_sel_m, ctx.cal_sel_d);
-                                island_window::open_calendar_day_from_external(sy, sm, sd);
-                                return LRESULT(0);
+                                LButtonAction::CalendarOpenTimeline(ctx.cal_sel_y, ctx.cal_sel_m, ctx.cal_sel_d)
                             }
                         }
+                    } else {
+                        begin_drag(ctx, lparam, false);
+                        LButtonAction::Handled
                     }
                 } else if ctx.cfg.kind.is_sticky_note() {
-                    if sticky_editor::is_editing_for(hwnd) {
-                        was_editing = true;
-                        sticky_editor::finish_for_card(hwnd);
-                    }
                     let x = (lparam.0 & 0xFFFF) as i16 as f32 / ctx.dpi;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / ctx.dpi;
                     let lx = x - SHADOW_PAD_X;
                     let ly = y - SHADOW_PAD_TOP;
-                    if let Some(action) = sticky_action_hit(&ctx.cfg, lx, ly) {
-                        match action {
+                    if let Some(act) = sticky_action_hit(&ctx.cfg, lx, ly) {
+                        match act {
                             StickyCardAction::AddTodo => {
                                 ctx.cfg.body = DesktopWidgetConfig::append_todo_line(&ctx.cfg.body);
                                 ctx.render();
-                                let cfg_snapshot = ctx.cfg.clone();
-                                if !sticky_editor::open_for_card(hwnd, &cfg_snapshot) {
-                                    let id = ctx.id.clone();
-                                    let body = cfg_snapshot.body.clone();
-                                    let _ = island_window::update_desktop_widget(&id, move |w| {
-                                        w.body = body;
-                                    });
+                                LButtonAction::StickyAddTodo {
+                                    id: ctx.id.clone(),
+                                    cfg: ctx.cfg.clone(),
                                 }
                             }
-                            StickyCardAction::Edit => {
-                                let cfg_snapshot = ctx.cfg.clone();
-                                if !sticky_editor::open_for_card(hwnd, &cfg_snapshot) {
-                                    let id = ctx.id.clone();
-                                    island_window::open_widget_detail_by_id(&id);
-                                }
-                            }
+                            StickyCardAction::Edit => LButtonAction::StickyEdit {
+                                id: ctx.id.clone(),
+                                cfg: ctx.cfg.clone(),
+                            },
                         }
-                        return LRESULT(0);
-                    }
-                    if let Some(line_idx) = sticky_note_checkbox_hit(&ctx.cfg, lx, ly) {
+                    } else if let Some(line_idx) = sticky_note_checkbox_hit(&ctx.cfg, lx, ly) {
                         if ctx.cfg.toggle_checklist_line(line_idx) {
                             let id = ctx.id.clone();
                             ctx.render();
-                            let _ = island_window::update_desktop_widget(&id, move |w| {
-                                let _ = w.toggle_checklist_line(line_idx);
-                            });
-                            return LRESULT(0);
+                            LButtonAction::StickyToggleCheckbox { id, line_idx }
+                        } else {
+                            begin_drag(ctx, lparam, !was_editing);
+                            LButtonAction::Handled
                         }
+                    } else {
+                        begin_drag(ctx, lparam, !was_editing);
+                        LButtonAction::Handled
+                    }
+                } else {
+                    begin_drag(ctx, lparam, !was_editing);
+                    LButtonAction::Handled
+                }
+            } else {
+                LButtonAction::Handled
+            };
+            match action {
+                LButtonAction::Handled => {}
+                LButtonAction::CalendarTagMenu(sy, sm, sd) => {
+                    show_calendar_tag_menu(hwnd, sy, sm, sd);
+                }
+                LButtonAction::CalendarOpenTimeline(sy, sm, sd) => {
+                    island_window::open_calendar_day_from_external(sy, sm, sd);
+                }
+                LButtonAction::StickyAddTodo { id, cfg } => {
+                    if !sticky_editor::open_for_card(hwnd, &cfg) {
+                        let body = cfg.body;
+                        let _ = island_window::update_desktop_widget(&id, move |w| {
+                            w.body = body;
+                        });
                     }
                 }
-                begin_drag(ctx, lparam, !was_editing);
+                LButtonAction::StickyEdit { id, cfg } => {
+                    if !sticky_editor::open_for_card(hwnd, &cfg) {
+                        island_window::open_widget_detail_by_id(&id);
+                    }
+                }
+                LButtonAction::StickyToggleCheckbox { id, line_idx } => {
+                    let _ = island_window::update_desktop_widget(&id, move |w| {
+                        let _ = w.toggle_checklist_line(line_idx);
+                    });
+                }
             }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            if let Some(ctx) = ctx_mut(hwnd) {
+            let action = if let Some(ctx) = ctx_mut(hwnd) {
                 if ctx.cfg.kind.is_calendar() {
                     let (lx, ly) = card_local_dip(ctx, lparam);
                     if let Some(CalendarCardHit::DayCell(y, m, d)) =
@@ -1354,16 +1438,29 @@ unsafe extern "system" fn widget_wnd_proc(
                         ctx.cal_sel_m = m;
                         ctx.cal_sel_d = d;
                         ctx.render();
-                        island_window::open_calendar_day_from_external(y, m, d);
+                        DblClickAction::CalendarOpen(y, m, d)
                     } else {
-                        let (sy, sm, sd) = (ctx.cal_sel_y, ctx.cal_sel_m, ctx.cal_sel_d);
-                        island_window::open_calendar_day_from_external(sy, sm, sd);
+                        DblClickAction::CalendarOpen(ctx.cal_sel_y, ctx.cal_sel_m, ctx.cal_sel_d)
                     }
                 } else if ctx.cfg.kind.is_sticky_note() {
-                    let cfg_snapshot = ctx.cfg.clone();
-                    sticky_editor::open_for_card(hwnd, &cfg_snapshot);
+                    DblClickAction::StickyOpen(ctx.cfg.clone())
                 } else if ctx.cfg.kind == WidgetKind::Text {
-                    let id = ctx.id.clone();
+                    DblClickAction::OpenDetail(ctx.id.clone())
+                } else {
+                    DblClickAction::None
+                }
+            } else {
+                DblClickAction::None
+            };
+            match action {
+                DblClickAction::None => {}
+                DblClickAction::CalendarOpen(y, m, d) => {
+                    island_window::open_calendar_day_from_external(y, m, d);
+                }
+                DblClickAction::StickyOpen(cfg_snapshot) => {
+                    sticky_editor::open_for_card(hwnd, &cfg_snapshot);
+                }
+                DblClickAction::OpenDetail(id) => {
                     island_window::open_widget_detail_by_id(&id);
                 }
             }
@@ -1423,8 +1520,8 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            sticky_editor::finish_for_card(hwnd);
             if let Some(ctx) = ctx_mut(hwnd) {
-                sticky_editor::finish_for_card(hwnd);
                 ctx.dpi = scale_of(hwnd);
                 ctx.render();
                 ctx.apply_z_order();
