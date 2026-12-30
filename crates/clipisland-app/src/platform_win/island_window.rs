@@ -2892,7 +2892,7 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
                 {
                     if let Ok(updated) = rt.engine.append_to_note(target_id, text) {
                         synced_widget_cfg =
-                            sync_note_to_desktop_cards_in_rt(rt, &updated.id, &updated.body);
+                            sync_note_to_desktop_cards_in_rt(rt, &updated.id, None, &updated.body);
                         sync_notes_view_if_open(rt, None);
                         trigger_pill_toast(rt, "已追加到便签");
                     } else {
@@ -3312,6 +3312,17 @@ fn build_notes_snapshot(
     feedback: Option<String>,
 ) -> notes_view::NotesSnapshot {
     let counts = rt.engine.note_counts().unwrap_or_default();
+    if filter == NoteFilter::OpenTodos {
+        let todos = rt.engine.list_open_todos(query).unwrap_or_default();
+        return notes_view::NotesSnapshot {
+            filter,
+            query: query.to_string(),
+            counts,
+            items: Vec::new(),
+            todos,
+            feedback,
+        };
+    }
     let on_desktop: std::collections::HashSet<&str> = rt
         .engine
         .config()
@@ -3330,6 +3341,7 @@ fn build_notes_snapshot(
             let display_title = n.display_title();
             let preview = n.preview(120);
             let (todo_done, todo_total) = n.todo_counts();
+            let high_priority_todos = n.high_priority_open_todos();
             let on_desk = on_desktop.contains(n.id.as_str());
             notes_view::NoteListItem {
                 id: n.id,
@@ -3337,6 +3349,7 @@ fn build_notes_snapshot(
                 preview,
                 todo_done,
                 todo_total,
+                high_priority_todos,
                 has_source_clip: n.source_clipboard_id.is_some(),
                 on_desktop: on_desk,
                 updated_at: n.updated_at,
@@ -3349,6 +3362,7 @@ fn build_notes_snapshot(
         query: query.to_string(),
         counts,
         items,
+        todos: Vec::new(),
         feedback,
     }
 }
@@ -3365,6 +3379,7 @@ fn sync_notes_view_if_open(rt: &AppRuntime, feedback: Option<String>) {
 fn sync_note_to_desktop_cards_in_rt(
     rt: &mut AppRuntime,
     note_id: &str,
+    new_title: Option<&str>,
     new_body: &str,
 ) -> Option<AppConfig> {
     let needs_update = rt
@@ -3373,13 +3388,20 @@ fn sync_note_to_desktop_cards_in_rt(
         .desktop_widgets
         .widgets
         .iter()
-        .any(|w| w.kind.is_sticky_note() && w.note_id == note_id && w.body != new_body);
+        .any(|w| {
+            w.kind.is_sticky_note()
+                && w.note_id == note_id
+                && (w.body != new_body || new_title.is_some_and(|t| w.title != t))
+        });
     if !needs_update {
         return None;
     }
     let mut cfg = rt.engine.config().clone();
     for w in &mut cfg.desktop_widgets.widgets {
         if w.kind.is_sticky_note() && w.note_id == note_id {
+            if let Some(t) = new_title {
+                w.title = t.to_string();
+            }
             w.body = new_body.to_string();
         }
     }
@@ -3407,7 +3429,7 @@ pub(super) fn save_note_body_from_editor(note_id: &str, body: String) -> bool {
         };
         if rt.engine.save_note_content(note_id, None, &body).is_ok() {
             ok = true;
-            synced_cfg = sync_note_to_desktop_cards_in_rt(rt, note_id, &body);
+            synced_cfg = sync_note_to_desktop_cards_in_rt(rt, note_id, None, &body);
             sync_notes_view_if_open(rt, Some("已保存".to_string()));
         }
     });
@@ -3625,6 +3647,165 @@ fn handle_notes_commands() {
                         }
                     }
                 });
+            }
+            notes_view::NotesCommand::ExportAllZip => {
+                let exported = APP.with(|slot| {
+                    let Ok(borrow) = slot.try_borrow() else {
+                        return None;
+                    };
+                    let rt = borrow.as_ref()?;
+                    match rt.engine.export_all_notes_zip() {
+                        Ok((path, count)) => {
+                            let msg = if count == 0 {
+                                "暂无可导出的便签".to_string()
+                            } else {
+                                format!("已导出 {count} 条便签 (.zip)")
+                            };
+                            sync_notes_view_if_open(rt, Some(msg));
+                            (count > 0).then_some(path)
+                        }
+                        Err(_) => {
+                            sync_notes_view_if_open(rt, Some("导出 ZIP 失败".to_string()));
+                            None
+                        }
+                    }
+                });
+                if let Some(path) = exported {
+                    let _ = reveal_in_explorer(&path);
+                }
+            }
+            notes_view::NotesCommand::ExportNoteMd { note_id } => {
+                let exported = APP.with(|slot| {
+                    let Ok(borrow) = slot.try_borrow() else {
+                        return None;
+                    };
+                    let rt = borrow.as_ref()?;
+                    match rt.engine.export_note_markdown(&note_id) {
+                        Ok(path) => {
+                            sync_notes_view_if_open(rt, Some("已导出 Markdown (.md)".to_string()));
+                            Some(path)
+                        }
+                        Err(_) => {
+                            sync_notes_view_if_open(rt, Some("导出 Markdown 失败".to_string()));
+                            None
+                        }
+                    }
+                });
+                if let Some(path) = exported {
+                    let _ = reveal_in_explorer(&path);
+                }
+            }
+            notes_view::NotesCommand::LoadVersions { note_id } => {
+                let snap = APP.with(|slot| {
+                    let Ok(borrow) = slot.try_borrow() else {
+                        return None;
+                    };
+                    let rt = borrow.as_ref()?;
+                    let note = rt.engine.get_note(&note_id).ok().flatten()?;
+                    let versions = rt
+                        .engine
+                        .list_note_versions(&note_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|v| {
+                            let char_count = v.char_count();
+                            let preview = v.preview(120);
+                            notes_view::NoteVersionItem {
+                                id: v.id,
+                                saved_at: v.saved_at,
+                                char_count,
+                                preview,
+                            }
+                        })
+                        .collect();
+                    Some(notes_view::NoteVersionsSnapshot {
+                        note_id: note.id.clone(),
+                        note_title: note.display_title(),
+                        versions,
+                    })
+                });
+                if let Some(snap) = snap {
+                    notes_view::update_versions(snap);
+                }
+            }
+            notes_view::NotesCommand::RestoreVersion {
+                note_id,
+                version_id,
+            } => {
+                sticky_editor::discard_for_note(&note_id);
+                let synced_cfg = APP.with(|slot| {
+                    let Ok(mut borrow) = slot.try_borrow_mut() else {
+                        return None;
+                    };
+                    let rt = borrow.as_mut()?;
+                    match rt.engine.restore_note_version(&note_id, &version_id) {
+                        Ok(restored) => {
+                            let cfg = sync_note_to_desktop_cards_in_rt(
+                                rt,
+                                &restored.id,
+                                Some(&restored.title),
+                                &restored.body,
+                            );
+                            sync_notes_view_if_open(rt, Some("已恢复历史版本".to_string()));
+                            cfg
+                        }
+                        Err(_) => {
+                            sync_notes_view_if_open(rt, Some("恢复历史版本失败".to_string()));
+                            None
+                        }
+                    }
+                });
+                if let Some(cfg) = synced_cfg {
+                    desktop_widgets::sync(&cfg);
+                }
+            }
+            notes_view::NotesCommand::ToggleTodoChecked { note_id, line_idx } => {
+                sticky_editor::discard_for_note(&note_id);
+                let synced_cfg = APP.with(|slot| {
+                    let Ok(mut borrow) = slot.try_borrow_mut() else {
+                        return None;
+                    };
+                    let rt = borrow.as_mut()?;
+                    if let Ok(updated) = rt.engine.toggle_note_todo_checked(&note_id, line_idx) {
+                        let cfg = sync_note_to_desktop_cards_in_rt(
+                            rt,
+                            &updated.id,
+                            None,
+                            &updated.body,
+                        );
+                        sync_notes_view_if_open(rt, Some("已完成 1 项待办".to_string()));
+                        cfg
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cfg) = synced_cfg {
+                    desktop_widgets::sync(&cfg);
+                }
+            }
+            notes_view::NotesCommand::ToggleTodoPriority { note_id, line_idx } => {
+                sticky_editor::discard_for_note(&note_id);
+                let synced_cfg = APP.with(|slot| {
+                    let Ok(mut borrow) = slot.try_borrow_mut() else {
+                        return None;
+                    };
+                    let rt = borrow.as_mut()?;
+                    if let Ok(updated) = rt.engine.toggle_note_todo_priority(&note_id, line_idx) {
+                        let cfg = sync_note_to_desktop_cards_in_rt(
+                            rt,
+                            &updated.id,
+                            None,
+                            &updated.body,
+                        );
+                        sync_notes_view_if_open(rt, None);
+                        cfg
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cfg) = synced_cfg {
+                    desktop_widgets::sync(&cfg);
+                }
             }
         }
     }
