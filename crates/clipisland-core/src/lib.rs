@@ -5,6 +5,7 @@ pub mod diagnostics;
 pub mod model;
 pub mod normalizer;
 pub mod notifications;
+pub mod popup_blocker;
 pub mod preview;
 pub mod privacy;
 pub mod search;

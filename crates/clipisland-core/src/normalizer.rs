@@ -5,7 +5,6 @@ use crate::model::{
 use image::GenericImageView;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::io::Cursor;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -116,15 +115,34 @@ impl DefaultNormalizer {
                     .map_err(|e| CoreError::Image(e.to_string()))?;
                 let (w, h) = decoded.dimensions();
 
-                let mut png_bytes = Vec::new();
-                decoded
-                    .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-                    .map_err(|e| CoreError::Image(e.to_string()))?;
+                // Reuse already-encoded PNG bytes directly (avoids ~1s redundant zlib level-6
+                // re-compression on 3K/4K screenshots); encode non-PNG inputs with Fast PNG.
+                const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+                let png_bytes = if raw_img.starts_with(&PNG_MAGIC) {
+                    raw_img
+                } else {
+                    let mut encoded = Vec::new();
+                    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                        &mut encoded,
+                        image::codecs::png::CompressionType::Fast,
+                        image::codecs::png::FilterType::Sub,
+                    );
+                    decoded
+                        .write_with_encoder(encoder)
+                        .map_err(|e| CoreError::Image(e.to_string()))?;
+                    encoded
+                };
 
-                let thumb = decoded.thumbnail(160, 160);
+                // Triangle filter is ~5x faster than Lanczos3 thumbnail() on 3K/4K images.
+                let thumb = decoded.resize(160, 160, image::imageops::FilterType::Triangle);
                 let mut thumb_bytes = Vec::new();
+                let thumb_enc = image::codecs::png::PngEncoder::new_with_quality(
+                    &mut thumb_bytes,
+                    image::codecs::png::CompressionType::Fast,
+                    image::codecs::png::FilterType::Sub,
+                );
                 thumb
-                    .write_to(&mut Cursor::new(&mut thumb_bytes), image::ImageFormat::Png)
+                    .write_with_encoder(thumb_enc)
                     .map_err(|e| CoreError::Image(e.to_string()))?;
 
                 let hash = sha256_hex(b"img:", &png_bytes);

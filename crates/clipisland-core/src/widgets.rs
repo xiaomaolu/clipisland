@@ -30,10 +30,14 @@ pub const WIDGET_MAX_TITLE_CHARS: usize = 80;
 pub const WIDGET_MAX_BODY_CHARS: usize = 4000;
 pub const MAX_WIDGET_ELEMENTS: usize = 24;
 
-pub const WIDGET_DEFAULT_BG: &str = "#141518";
-pub const WIDGET_DEFAULT_TITLE_COLOR: &str = "#8B919E";
-pub const WIDGET_DEFAULT_TEXT_COLOR: &str = "#F4F5F7";
-pub const WIDGET_DEFAULT_ACCENT_COLOR: &str = "#5B9BF8";
+pub const WIDGET_DEFAULT_BG: &str = "#FFFFFF";
+pub const WIDGET_DEFAULT_TITLE_COLOR: &str = "#6D7482";
+pub const WIDGET_DEFAULT_TEXT_COLOR: &str = "#111318";
+pub const WIDGET_DEFAULT_ACCENT_COLOR: &str = "#2563EB";
+pub const WIDGET_DEFAULT_DARK_BG: &str = "#141518";
+pub const WIDGET_DEFAULT_DARK_TITLE_COLOR: &str = "#8B919E";
+pub const WIDGET_DEFAULT_DARK_TEXT_COLOR: &str = "#F4F5F7";
+pub const WIDGET_DEFAULT_DARK_ACCENT_COLOR: &str = "#5B9BF8";
 pub const WIDGET_DEFAULT_OPACITY: f32 = 1.0;
 pub const WIDGET_DEFAULT_TITLE_SIZE: f32 = 13.0;
 pub const WIDGET_DEFAULT_BODY_SIZE: f32 = 28.0;
@@ -352,19 +356,19 @@ fn default_true_widget() -> bool {
 
 /// Curated pure flat matte paper presets for Sticky Note desktop cards: `(label, bg, title, text, accent)`.
 pub const STICKY_NOTE_PRESETS: [(&str, &str, &str, &str, &str); 6] = [
+    ("纯白瓷", "#FFFFFF", "#6D7482", "#111318", "#2563EB"),
     ("米黄", "#FDF8E1", "#82661E", "#262012", "#C77D10"),
     ("淡青", "#EEF9F2", "#236847", "#14291F", "#178F5B"),
     ("雾蓝", "#EFF5FD", "#2C518C", "#162338", "#2F6BC9"),
     ("薰衣草", "#F4F1FC", "#5B3B96", "#221936", "#7C5CE0"),
-    ("浅粉", "#FCF1F6", "#943A60", "#331723", "#CE4B82"),
-    ("碳墨", "#1A1B1F", "#9399A6", "#F2F3F5", "#E0A82E"),
+    ("碳墨", "#141518", "#8B919E", "#F4F5F7", "#5B9BF8"),
 ];
 
-/// Curated pure flat architectural palettes for standard desktop cards (Text / Weather / SystemMonitor / Network):
+/// Curated pure flat architectural palettes for standard desktop cards (Text / Weather / SystemMonitor / Network / Calendar):
 /// `(label, bg, title, text, accent)`.
 pub const CARD_THEME_PRESETS: [(&str, &str, &str, &str, &str); 8] = [
-    ("曜石黑", "#141518", "#8B919E", "#F4F5F7", "#5B9BF8"),
     ("纯白瓷", "#FFFFFF", "#6D7482", "#111318", "#2563EB"),
+    ("曜石黑", "#141518", "#8B919E", "#F4F5F7", "#5B9BF8"),
     ("深海靛", "#121A2B", "#8FA0BC", "#F4F7FB", "#E7B474"),
     ("松柏绿", "#131E1A", "#84A096", "#EEF5F1", "#52C79A"),
     ("亚麻纸", "#F8F5EF", "#7D7265", "#1F1C18", "#C25630"),
@@ -429,19 +433,32 @@ impl Default for DesktopWidgetConfig {
 }
 
 impl DesktopWidgetConfig {
+    /// Creates a new desktop card with a unified, consistent default visual style across all kinds.
     pub fn for_kind(kind: WidgetKind, index: usize) -> Self {
+        Self::for_kind_with_theme(kind, index, false)
+    }
+
+    /// Creates a new desktop card using the unified Light (`dark_mode = false`) or Dark (`dark_mode = true`)
+    /// card style so newly added cards always match each other and the active app theme.
+    pub fn for_kind_with_theme(kind: WidgetKind, index: usize, dark_mode: bool) -> Self {
         let mut cfg = Self {
             kind,
             title: kind.default_title().to_string(),
             body: match kind {
                 WidgetKind::Text => WIDGET_DEFAULT_BODY.into(),
                 WidgetKind::StickyNote => {
-                    "- [ ] 整理今日重要事项\n- [ ] 检查未读消息通知\n双击卡面直接编辑，或用下方按钮新建待办".into()
+                    "- [ ] 整理今日重要事项\n- [ ] 检查未读消息通知\n点击卡面直接编辑，或用下方按钮新建待办".into()
                 }
                 _ => String::new(),
             },
             ..Default::default()
         };
+        if dark_mode {
+            cfg.bg_color = WIDGET_DEFAULT_DARK_BG.into();
+            cfg.title_color = WIDGET_DEFAULT_DARK_TITLE_COLOR.into();
+            cfg.text_color = WIDGET_DEFAULT_DARK_TEXT_COLOR.into();
+            cfg.accent_color = WIDGET_DEFAULT_DARK_ACCENT_COLOR.into();
+        }
         cfg.x = 180 + (index % 8) as i32 * 32;
         cfg.y = 140 + (index % 8) as i32 * 32;
         match kind {
@@ -455,40 +472,21 @@ impl DesktopWidgetConfig {
             WidgetKind::Weather => {
                 cfg.width = 296;
                 cfg.height = 224;
-                cfg.bg_color = "#121A2B".into();
-                cfg.title_color = "#8FA0BC".into();
-                cfg.text_color = "#F4F7FB".into();
-                cfg.accent_color = "#E7B474".into();
                 cfg.body_size = 38.0;
             }
             WidgetKind::StickyNote => {
-                let (_, bg, tc, tx, ac) = STICKY_NOTE_PRESETS[index % STICKY_NOTE_PRESETS.len()];
                 cfg.width = 272;
                 cfg.height = 240;
-                cfg.bg_color = bg.into();
-                cfg.title_color = tc.into();
-                cfg.text_color = tx.into();
-                cfg.accent_color = ac.into();
                 cfg.body_size = 13.5;
             }
             WidgetKind::SystemMonitor => {
                 cfg.width = 328;
                 cfg.height = 236;
-                cfg.bg_color = "#141518".into();
-                cfg.title_color = "#8B919E".into();
-                cfg.text_color = "#F4F5F7".into();
-                cfg.accent_color = "#5B9BF8".into();
                 cfg.body_size = 24.0;
             }
             WidgetKind::Calendar => {
                 cfg.width = 304;
                 cfg.height = 384;
-                cfg.corner_radius = 18;
-                cfg.bg_color = "#FFFFFF".into();
-                cfg.title_color = "#6B7280".into();
-                cfg.text_color = "#1C2029".into();
-                cfg.accent_color = "#2563EB".into();
-                cfg.opacity = 1.0;
                 cfg.body_size = 13.0;
             }
             WidgetKind::Text => {}
@@ -1285,15 +1283,34 @@ mod tests {
         assert!(dw.widgets[2].show_cpu);
         assert!(dw.any_visible_system_monitor());
         assert_eq!(dw.visible_weather_cities().len(), 1);
-        for kind in [
+        let base_light = DesktopWidgetConfig::for_kind(WidgetKind::Text, 0);
+        let base_dark = DesktopWidgetConfig::for_kind_with_theme(WidgetKind::Text, 0, true);
+        for (i, kind) in [
             WidgetKind::Text,
             WidgetKind::Network,
             WidgetKind::Weather,
             WidgetKind::StickyNote,
             WidgetKind::SystemMonitor,
             WidgetKind::Calendar,
-        ] {
-            assert_eq!(DesktopWidgetConfig::for_kind(kind, 0).opacity, 1.0);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let c_light = DesktopWidgetConfig::for_kind(kind, i);
+            assert_eq!(c_light.opacity, 1.0);
+            assert_eq!(c_light.bg_color, base_light.bg_color);
+            assert_eq!(c_light.title_color, base_light.title_color);
+            assert_eq!(c_light.text_color, base_light.text_color);
+            assert_eq!(c_light.accent_color, base_light.accent_color);
+            assert_eq!(c_light.corner_radius, base_light.corner_radius);
+
+            let c_dark = DesktopWidgetConfig::for_kind_with_theme(kind, i, true);
+            assert_eq!(c_dark.opacity, 1.0);
+            assert_eq!(c_dark.bg_color, base_dark.bg_color);
+            assert_eq!(c_dark.title_color, base_dark.title_color);
+            assert_eq!(c_dark.text_color, base_dark.text_color);
+            assert_eq!(c_dark.accent_color, base_dark.accent_color);
+            assert_eq!(c_dark.corner_radius, base_dark.corner_radius);
         }
     }
 

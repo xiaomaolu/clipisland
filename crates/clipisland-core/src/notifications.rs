@@ -811,6 +811,9 @@ pub struct NotificationFeed {
     next_local_id: i64,
     initialized: bool,
     max_items: usize,
+    /// Distinct friendly app names seen across all notification channels (even if currently muted),
+    /// ordered most-recently-seen first so Settings always lets the user toggle any discovered app.
+    seen_apps: Vec<String>,
 }
 
 impl NotificationFeed {
@@ -825,7 +828,45 @@ impl NotificationFeed {
             next_local_id: -1,
             initialized: false,
             max_items: max_items.clamp(20, 200),
+            seen_apps: Vec::new(),
         }
+    }
+
+    /// Records a discovered app name so it appears in the per-app Settings filter even when muted.
+    pub fn record_seen_app(&mut self, app_name: &str) -> bool {
+        let t = app_name.trim();
+        if t.is_empty() || t == "布吉岛" || t == "布吉岛 · 日历复盘" {
+            return false;
+        }
+        if let Some(pos) = self
+            .seen_apps
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case(t))
+        {
+            if pos > 0 {
+                let existing = self.seen_apps.remove(pos);
+                self.seen_apps.insert(0, existing);
+                return true;
+            }
+            return false;
+        }
+        self.seen_apps.insert(0, t.to_string());
+        if self.seen_apps.len() > 48 {
+            self.seen_apps.truncate(48);
+        }
+        true
+    }
+
+    pub fn seen_apps(&self) -> &[String] {
+        &self.seen_apps
+    }
+
+    /// Removes existing feed entries belonging to apps disallowed by the updated filter.
+    /// Returns true if any item was removed.
+    pub fn prune_disallowed_apps(&mut self, is_allowed: impl Fn(&str) -> bool) -> bool {
+        let before = self.items.len();
+        self.items.retain(|n| is_allowed(&n.app_name));
+        self.items.len() != before
     }
 
     pub fn set_max_items(&mut self, max_items: usize) {
@@ -1693,5 +1734,26 @@ mod tests {
         let (t, b, _) = parse_toast_xml(&decoded);
         assert_eq!(t, "UTF16");
         assert_eq!(b, "测试");
+    }
+
+    #[test]
+    fn seen_apps_and_prune_disallowed_apps_work_cleanly() {
+        let mut feed = NotificationFeed::new(30);
+        assert!(feed.record_seen_app("微信"));
+        assert!(!feed.record_seen_app(" 微信 "));
+        assert!(feed.record_seen_app("Chrome"));
+        assert!(!feed.record_seen_app("chrome"));
+        assert!(!feed.record_seen_app("布吉岛"));
+        assert_eq!(feed.seen_apps(), &["Chrome".to_string(), "微信".to_string()]);
+
+        feed.ingest_live_toast("wx", "微信", "张三", "你好", None, 10_000, 0, 0, None);
+        feed.ingest_live_toast("ch", "Chrome", "GitHub", "CI passed", None, 10_500, 0, 0, None);
+        assert_eq!(feed.items().len(), 2);
+
+        let pruned = feed.prune_disallowed_apps(|app| !app.eq_ignore_ascii_case("chrome"));
+        assert!(pruned);
+        assert_eq!(feed.items().len(), 1);
+        assert_eq!(feed.items()[0].app_name, "微信");
+        assert!(!feed.prune_disallowed_apps(|app| !app.eq_ignore_ascii_case("chrome")));
     }
 }

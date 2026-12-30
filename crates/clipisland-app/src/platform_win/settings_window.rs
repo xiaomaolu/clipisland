@@ -9,18 +9,20 @@ pub use crate::platform_win::messages::{
     WM_SETTINGS_ACTION_CLEAR_EXECUTE, WM_SETTINGS_ACTION_CLEAR_PREVIEW,
     WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
     WM_SETTINGS_ACTION_OPEN_RELEASES, WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY,
-    WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_ACTION_RESET_ZONES,
+    WM_SETTINGS_ACTION_PICK_POPUP, WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_ACTION_RESET_ZONES,
     WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS, WM_SETTINGS_ACTION_TEST_NOTIFICATION,
     WM_SETTINGS_APPLIED, WM_SETTINGS_HOTKEY_RECORDING,
 };
+use crate::platform_win::popup_blocker::PopupBlockerWorker;
 use crate::platform_win::shell_icons::{self, WM_SHELL_ICON_READY};
 use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
 use crate::platform_win::widget_detail_view::{self, WM_WIDGET_DETAIL_ACTION};
 use crate::platform_win::zone_editor_view::{self, WM_ZONE_EDITOR_ACTION};
 use crate::ui_model::{format_bytes, friendly_app_name, ThemePalette, UiRadius};
+use clipisland_core::calendar::format_local_hhmm;
 use clipisland_core::config::{
-    AppConfig, IslandPillMode, LayoutMode, ThemeMode, TriggerConfig, EDGE_BAR_MAX_HEIGHT,
-    EDGE_BAR_MAX_WIDTH, EDGE_BAR_MIN_HEIGHT, EDGE_BAR_MIN_WIDTH,
+    AppConfig, IslandPillMode, LayoutMode, NotificationAppFilterMode, ThemeMode, TriggerConfig,
+    EDGE_BAR_MAX_HEIGHT, EDGE_BAR_MAX_WIDTH, EDGE_BAR_MIN_HEIGHT, EDGE_BAR_MIN_WIDTH,
 };
 use clipisland_core::desktop_zones::DesktopZonesConfig;
 use clipisland_core::model::{
@@ -63,14 +65,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, KillTimer,
-    LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETICON,
-    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, IsIconic,
+    KillTimer, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
+    WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 const TIMER_CLEAR_CONFIRM: usize = 9001;
@@ -140,19 +143,21 @@ enum SettingsTab {
     DesktopZones,
     DesktopWidgets,
     Notifications,
+    PopupBlocker,
     Storage,
     Privacy,
     Perf,
     About,
 }
 
-const ALL_TABS_ORDERED: [SettingsTab; 10] = [
+const ALL_TABS_ORDERED: [SettingsTab; 11] = [
     SettingsTab::Appearance,
     SettingsTab::Trigger,
     SettingsTab::Shortcuts,
     SettingsTab::DesktopWidgets,
     SettingsTab::DesktopZones,
     SettingsTab::Notifications,
+    SettingsTab::PopupBlocker,
     SettingsTab::Storage,
     SettingsTab::Privacy,
     SettingsTab::Perf,
@@ -166,7 +171,12 @@ const SIDEBAR_GROUPS: [(&str, &[SettingsTab]); 3] = [
     ),
     (
         ZH.grp_desktop,
-        &[SettingsTab::DesktopWidgets, SettingsTab::DesktopZones, SettingsTab::Notifications],
+        &[
+            SettingsTab::DesktopWidgets,
+            SettingsTab::DesktopZones,
+            SettingsTab::Notifications,
+            SettingsTab::PopupBlocker,
+        ],
     ),
     (
         ZH.grp_system,
@@ -186,6 +196,7 @@ fn tab_content_height(tab: SettingsTab) -> f32 {
         SettingsTab::DesktopWidgets => 560.0,
         SettingsTab::DesktopZones => 530.0,
         SettingsTab::Notifications => 490.0,
+        SettingsTab::PopupBlocker => 580.0,
         SettingsTab::Storage => 560.0,
         SettingsTab::Privacy => 320.0,
         SettingsTab::Perf => 370.0,
@@ -193,9 +204,28 @@ fn tab_content_height(tab: SettingsTab) -> f32 {
     }
 }
 
+const NOTIF_FILTER_HEADER_Y: f32 = 468.0;
+const NOTIF_MODE_TOP: f32 = 496.0;
+const NOTIF_MODE_H: f32 = 30.0;
+const NOTIF_APPS_GRID_TOP: f32 = 538.0;
+const NOTIF_APPS_ROW_H: f32 = 36.0;
+const NOTIF_APPS_COL_GAP: f32 = 8.0;
+const NOTIF_APPS_ROW_GAP: f32 = 6.0;
+const NOTIF_APPS_STRIDE_Y: f32 = NOTIF_APPS_ROW_H + NOTIF_APPS_ROW_GAP;
+
 fn tab_content_height_for(tab: SettingsTab, cfg: &AppConfig) -> f32 {
     if tab == SettingsTab::Trigger && edge_bar_style_visible(&cfg.trigger) {
         690.0
+    } else if tab == SettingsTab::Notifications {
+        let count = notification_known_apps(cfg).len();
+        let rows = count.div_ceil(2).max(1) as f32;
+        (NOTIF_APPS_GRID_TOP + rows * NOTIF_APPS_STRIDE_Y + 24.0).max(580.0)
+    } else if tab == SettingsTab::PopupBlocker {
+        let rules_n = cfg.popup_blocker.rules.len().min(8) as f32;
+        let rules_h = if rules_n == 0.0 { 36.0 } else { rules_n * 34.0 };
+        let log_n = PopupBlockerWorker::recent_log_snapshot().len().min(6) as f32;
+        let log_h = if log_n == 0.0 { 32.0 } else { log_n * 32.0 };
+        (320.0 + rules_h + 44.0 + log_h + 24.0).max(520.0)
     } else {
         tab_content_height(tab)
     }
@@ -321,6 +351,7 @@ impl SettingsTab {
             SettingsTab::DesktopZones => ZH.tab_zones,
             SettingsTab::DesktopWidgets => ZH.tab_widgets,
             SettingsTab::Notifications => ZH.tab_notifications,
+            SettingsTab::PopupBlocker => "弹窗拦截",
             SettingsTab::Storage => ZH.tab_storage,
             SettingsTab::Privacy => ZH.tab_privacy,
             SettingsTab::Perf => ZH.tab_perf,
@@ -336,6 +367,7 @@ impl SettingsTab {
             SettingsTab::DesktopZones => KubaiIcon::Folder,
             SettingsTab::DesktopWidgets => KubaiIcon::ListChecks,
             SettingsTab::Notifications => KubaiIcon::Bell,
+            SettingsTab::PopupBlocker => KubaiIcon::ShieldCheck,
             SettingsTab::Storage => KubaiIcon::HardDrive,
             SettingsTab::Privacy => KubaiIcon::ShieldCheck,
             SettingsTab::Perf => KubaiIcon::Activity,
@@ -1473,6 +1505,11 @@ thread_local! {
     static SETTINGS_WIN: RefCell<Option<SettingsState>> = const { RefCell::new(None) };
     static LAST_UPDATED_CONFIG: RefCell<Option<AppConfig>> = const { RefCell::new(None) };
     static LAST_NOTIF_STATUS: RefCell<NotificationListenerStatus> = RefCell::new(NotificationListenerStatus::default());
+    static LAST_NOTIF_APPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn notification_known_apps(cfg: &AppConfig) -> Vec<String> {
+    LAST_NOTIF_APPS.with(|slot| cfg.notifications.merged_known_apps(&slot.borrow()))
 }
 
 pub fn take_updated_config() -> Option<AppConfig> {
@@ -1577,6 +1614,32 @@ pub fn update_notification_status(status: NotificationListenerStatus) {
             st.notif_status = status;
             unsafe {
                 let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
+}
+
+pub fn update_notification_seen_apps(apps: Vec<String>) {
+    let changed = LAST_NOTIF_APPS.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if *guard == apps {
+            false
+        } else {
+            *guard = apps;
+            true
+        }
+    });
+    if !changed {
+        return;
+    }
+    SETTINGS_WIN.with(|slot| {
+        if let Ok(guard) = slot.try_borrow() {
+            if let Some(st) = guard.as_ref() {
+                if st.tab == SettingsTab::Notifications {
+                    unsafe {
+                        let _ = InvalidateRect(st.hwnd, None, false);
+                    }
+                }
             }
         }
     });
@@ -1689,7 +1752,11 @@ fn open_settings_internal(
             }
         });
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             let _ = SetForegroundWindow(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -1716,7 +1783,9 @@ fn open_settings_internal(
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
             | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
-        let ex_style = WINDOW_EX_STYLE::default();
+        // Unowned WS_EX_APPWINDOW ensures Settings gets a real Taskbar button and minimizes
+        // cleanly into the Taskbar rather than turning into a floating Win3.1 minimized bar.
+        let ex_style = WS_EX_APPWINDOW;
 
         // Create hidden first so we can query exact Per-Monitor V2 DPI and size client rect cleanly!
         let Ok(hwnd) = CreateWindowExW(
@@ -1728,7 +1797,7 @@ fn open_settings_internal(
             100,
             CLIENT_W_DIP,
             CLIENT_H_DIP,
-            owner_hwnd,
+            None,
             None,
             hinst,
             None,
@@ -1848,7 +1917,7 @@ pub fn apply_widget_launch(settings_hwnd: HWND, launch: WidgetLaunch) {
                 if count < MAX_DESKTOP_WIDGETS {
                     Some((
                         widget_detail_view::DetailTarget::NewCard(kind),
-                        DesktopWidgetConfig::for_kind(kind, count),
+                        DesktopWidgetConfig::for_kind_with_theme(kind, count, dark),
                         dark,
                     ))
                 } else {
@@ -1883,6 +1952,10 @@ pub fn apply_widget_launch(settings_hwnd: HWND, launch: WidgetLaunch) {
     unsafe {
         let _ = InvalidateRect(settings_hwnd, None, false);
     }
+}
+
+pub fn current_settings_hwnd() -> Option<HWND> {
+    SETTINGS_WIN.with(|slot| slot.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.hwnd)))
 }
 
 pub fn close_settings_window() {
@@ -2104,25 +2177,27 @@ unsafe extern "system" fn settings_wnd_proc(
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             if w > 0 && h > 0 {
                 SETTINGS_WIN.with(|slot| {
-                    if let Some(ref mut st) = *slot.borrow_mut() {
-                        if matches!(
-                            st.interaction,
-                            SettingsInteraction::HotkeyMenu { .. }
-                                | SettingsInteraction::SourceMenu { .. }
-                        ) {
-                            set_interaction(st, SettingsInteraction::Idle);
-                        }
-                        if let Some(ref d2d) = st.d2d {
-                            let _ = d2d.rt.Resize(&D2D_SIZE_U { width: w, height: h });
-                            let sz = d2d.rt.GetSize();
-                            let layout = compute_settings_layout(sz.width);
-                            let max_s = max_scroll_for_tab_cfg(
-                                st.tab,
-                                &st.config,
-                                sz.height,
-                                layout.top_bar_h,
-                            );
-                            st.scroll_y = st.scroll_y.clamp(0.0, max_s);
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ref mut st) = *guard {
+                            if matches!(
+                                st.interaction,
+                                SettingsInteraction::HotkeyMenu { .. }
+                                    | SettingsInteraction::SourceMenu { .. }
+                            ) {
+                                set_interaction(st, SettingsInteraction::Idle);
+                            }
+                            if let Some(ref d2d) = st.d2d {
+                                let _ = d2d.rt.Resize(&D2D_SIZE_U { width: w, height: h });
+                                let sz = d2d.rt.GetSize();
+                                let layout = compute_settings_layout(sz.width);
+                                let max_s = max_scroll_for_tab_cfg(
+                                    st.tab,
+                                    &st.config,
+                                    sz.height,
+                                    layout.top_bar_h,
+                                );
+                                st.scroll_y = st.scroll_y.clamp(0.0, max_s);
+                            }
                         }
                     }
                 });
@@ -2281,22 +2356,24 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_MOUSELEAVE => {
             SETTINGS_WIN.with(|slot| {
-                if let Some(ref mut st) = *slot.borrow_mut() {
-                    st.tracking_mouse = false;
-                    let mut dirty = false;
-                    if st.hover_tab.is_some() || st.hover_widget.is_some() {
-                        st.hover_tab = None;
-                        st.hover_widget = None;
-                        dirty = true;
-                    }
-                    if let SettingsInteraction::SourceMenu { ref mut hover_idx, .. } = st.interaction {
-                        if hover_idx.is_some() {
-                            *hover_idx = None;
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut st) = *guard {
+                        st.tracking_mouse = false;
+                        let mut dirty = false;
+                        if st.hover_tab.is_some() || st.hover_widget.is_some() {
+                            st.hover_tab = None;
+                            st.hover_widget = None;
                             dirty = true;
                         }
-                    }
-                    if dirty {
-                        let _ = InvalidateRect(hwnd, None, false);
+                        if let SettingsInteraction::SourceMenu { ref mut hover_idx, .. } = st.interaction {
+                            if hover_idx.is_some() {
+                                *hover_idx = None;
+                                dirty = true;
+                            }
+                        }
+                        if dirty {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
             });
@@ -2305,10 +2382,12 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
             let mut stopped = false;
             SETTINGS_WIN.with(|slot| {
-                if let Some(ref mut st) = *slot.borrow_mut() {
-                    if st.is_dragging_any_slider() {
-                        set_interaction(st, SettingsInteraction::Idle);
-                        stopped = true;
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut st) = *guard {
+                        if st.is_dragging_any_slider() {
+                            set_interaction(st, SettingsInteraction::Idle);
+                            stopped = true;
+                        }
                     }
                 }
             });
@@ -2319,10 +2398,12 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_KILLFOCUS => {
             SETTINGS_WIN.with(|slot| {
-                if let Some(ref mut st) = *slot.borrow_mut() {
-                    if st.interaction != SettingsInteraction::Idle {
-                        set_interaction(st, SettingsInteraction::Idle);
-                        let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut st) = *guard {
+                        if st.interaction != SettingsInteraction::Idle {
+                            set_interaction(st, SettingsInteraction::Idle);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
             });
@@ -2814,63 +2895,180 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             _ => {}
                         },
-                        SettingsTab::Notifications => match row {
-                            0 => {
-                                st.config.notifications.enabled = !st.config.notifications.enabled;
-                                changed = true;
-                            }
-                            1 => {
-                                st.config.notifications.island_banner =
-                                    !st.config.notifications.island_banner;
-                                changed = true;
-                            }
-                            2 => {
-                                let left = cr - NOTIF_DURATION_SEGMENT_W;
-                                let cell_w =
-                                    NOTIF_DURATION_SEGMENT_W / NOTIF_DURATION_OPTIONS.len() as f32;
-                                let next_ms = if x >= left && x <= cr {
-                                    let idx = ((x - left) / cell_w).floor() as usize;
-                                    NOTIF_DURATION_OPTIONS
-                                        .get(idx.min(NOTIF_DURATION_OPTIONS.len() - 1))
-                                        .map(|(_, ms)| *ms)
-                                        .unwrap_or(4500)
+                        SettingsTab::Notifications => {
+                            if y >= 62.0 && y < 454.0 {
+                                match row {
+                                    0 => {
+                                        st.config.notifications.enabled =
+                                            !st.config.notifications.enabled;
+                                        changed = true;
+                                    }
+                                    1 => {
+                                        st.config.notifications.island_banner =
+                                            !st.config.notifications.island_banner;
+                                        changed = true;
+                                    }
+                                    2 => {
+                                        let left = cr - NOTIF_DURATION_SEGMENT_W;
+                                        let cell_w = NOTIF_DURATION_SEGMENT_W
+                                            / NOTIF_DURATION_OPTIONS.len() as f32;
+                                        let next_ms = if x >= left && x <= cr {
+                                            let idx = ((x - left) / cell_w).floor() as usize;
+                                            NOTIF_DURATION_OPTIONS
+                                                .get(idx.min(NOTIF_DURATION_OPTIONS.len() - 1))
+                                                .map(|(_, ms)| *ms)
+                                                .unwrap_or(4500)
+                                        } else {
+                                            let cur = st.config.notifications.banner_duration_ms;
+                                            let next_idx = NOTIF_DURATION_OPTIONS
+                                                .iter()
+                                                .position(|(_, ms)| *ms == cur)
+                                                .map(|i| (i + 1) % NOTIF_DURATION_OPTIONS.len())
+                                                .unwrap_or(1);
+                                            NOTIF_DURATION_OPTIONS[next_idx].1
+                                        };
+                                        st.config.notifications.banner_duration_ms = next_ms;
+                                        changed = true;
+                                    }
+                                    3 => {
+                                        st.config.notifications.mute_in_fullscreen =
+                                            !st.config.notifications.mute_in_fullscreen;
+                                        changed = true;
+                                    }
+                                    4 => {
+                                        st.config.notifications.do_not_disturb =
+                                            !st.config.notifications.do_not_disturb;
+                                        changed = true;
+                                    }
+                                    5 => {
+                                        st.config.notifications.group_duplicates =
+                                            !st.config.notifications.group_duplicates;
+                                        changed = true;
+                                    }
+                                    6 => {
+                                        let _ = PostMessageW(
+                                            st.owner_hwnd,
+                                            WM_SETTINGS_ACTION_TEST_NOTIFICATION,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            } else if y >= NOTIF_MODE_TOP
+                                && y <= NOTIF_MODE_TOP + NOTIF_MODE_H
+                                && x >= cx
+                                && x <= cr
+                            {
+                                let mid = cx + (cr - cx) * 0.5;
+                                let next_mode = if x < mid {
+                                    NotificationAppFilterMode::AllExceptDisabled
                                 } else {
-                                    let cur = st.config.notifications.banner_duration_ms;
-                                    let next_idx = NOTIF_DURATION_OPTIONS
-                                        .iter()
-                                        .position(|(_, ms)| *ms == cur)
-                                        .map(|i| (i + 1) % NOTIF_DURATION_OPTIONS.len())
-                                        .unwrap_or(1);
-                                    NOTIF_DURATION_OPTIONS[next_idx].1
+                                    NotificationAppFilterMode::OnlyEnabled
                                 };
-                                st.config.notifications.banner_duration_ms = next_ms;
-                                changed = true;
+                                if st.config.notifications.app_filter_mode != next_mode {
+                                    st.config.notifications.app_filter_mode = next_mode;
+                                    changed = true;
+                                }
+                            } else if y >= NOTIF_APPS_GRID_TOP && x >= cx && x <= cr {
+                                let rel_y = y - NOTIF_APPS_GRID_TOP;
+                                let grid_row = (rel_y / NOTIF_APPS_STRIDE_Y).floor() as usize;
+                                let in_row_y = rel_y - grid_row as f32 * NOTIF_APPS_STRIDE_Y;
+                                if in_row_y <= NOTIF_APPS_ROW_H {
+                                    let col_w = ((cr - cx - NOTIF_APPS_COL_GAP) * 0.5).max(80.0);
+                                    let col = if x <= cx + col_w {
+                                        Some(0usize)
+                                    } else if x >= cx + col_w + NOTIF_APPS_COL_GAP {
+                                        Some(1usize)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(col) = col {
+                                        let idx = grid_row * 2 + col;
+                                        let apps = notification_known_apps(&st.config);
+                                        if let Some(app_name) = apps.get(idx) {
+                                            st.config.notifications.toggle_app_allowed(app_name);
+                                            changed = true;
+                                        }
+                                    }
+                                }
                             }
-                            3 => {
-                                st.config.notifications.mute_in_fullscreen =
-                                    !st.config.notifications.mute_in_fullscreen;
-                                changed = true;
+                        }
+                        SettingsTab::PopupBlocker => {
+                            if y >= 62.0 && y < 286.0 {
+                                match row {
+                                    0 => {
+                                        st.config.popup_blocker.enabled =
+                                            !st.config.popup_blocker.enabled;
+                                        changed = true;
+                                    }
+                                    1 => {
+                                        st.config.popup_blocker.use_builtin_rules =
+                                            !st.config.popup_blocker.use_builtin_rules;
+                                        changed = true;
+                                    }
+                                    2 => {
+                                        st.config.popup_blocker.notify_on_block =
+                                            !st.config.popup_blocker.notify_on_block;
+                                        changed = true;
+                                    }
+                                    3 => {
+                                        let _ = PostMessageW(
+                                            st.owner_hwnd,
+                                            WM_SETTINGS_ACTION_PICK_POPUP,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                let rules_top = 320.0f32;
+                                let rule_h = 34.0f32;
+                                let rules_vis = st.config.popup_blocker.rules.len().min(8);
+                                let rules_block_h = if rules_vis == 0 {
+                                    36.0
+                                } else {
+                                    rules_vis as f32 * rule_h
+                                };
+                                if rules_vis > 0
+                                    && y >= rules_top
+                                    && y < rules_top + rules_block_h
+                                {
+                                    let idx = ((y - rules_top) / rule_h).floor() as usize;
+                                    if idx < rules_vis {
+                                        if x >= cr - 48.0 && x <= cr {
+                                            let rid = st.config.popup_blocker.rules[idx].id.clone();
+                                            st.config.popup_blocker.rules.remove(idx);
+                                            PopupBlockerWorker::remove_log_for_rule(&rid);
+                                            changed = true;
+                                        } else if x >= cr - 104.0 && x < cr - 50.0 {
+                                            st.config.popup_blocker.rules[idx].enabled =
+                                                !st.config.popup_blocker.rules[idx].enabled;
+                                            changed = true;
+                                        }
+                                    }
+                                } else {
+                                    let log_top = rules_top + rules_block_h + 38.0;
+                                    let log_h = 32.0f32;
+                                    let logs = PopupBlockerWorker::recent_log_snapshot();
+                                    let log_vis = logs.len().min(6);
+                                    if log_vis > 0
+                                        && y >= log_top
+                                        && y < log_top + log_vis as f32 * log_h
+                                    {
+                                        let idx = ((y - log_top) / log_h).floor() as usize;
+                                        if idx < log_vis && x >= cr - 56.0 && x <= cr {
+                                            let rid = logs[idx].rule_id.clone();
+                                            if st.config.popup_blocker.allow_rule(&rid) {
+                                                PopupBlockerWorker::remove_log_for_rule(&rid);
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            4 => {
-                                st.config.notifications.do_not_disturb =
-                                    !st.config.notifications.do_not_disturb;
-                                changed = true;
-                            }
-                            5 => {
-                                st.config.notifications.group_duplicates =
-                                    !st.config.notifications.group_duplicates;
-                                changed = true;
-                            }
-                            6 => {
-                                let _ = PostMessageW(
-                                    st.owner_hwnd,
-                                    WM_SETTINGS_ACTION_TEST_NOTIFICATION,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                            _ => {}
-                        },
+                        }
                         SettingsTab::Storage => {
                             if y >= STORAGE_ROW_TOP && y < STORAGE_ROW_TOP + STORAGE_ROW_H * 4.0 {
                                 let srow = ((y - STORAGE_ROW_TOP) / STORAGE_ROW_H).floor() as usize;
@@ -4579,6 +4777,354 @@ fn paint_settings(st: &SettingsState) -> bool {
                     "测试",
                     &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
+
+                // Per-app notification takeover filter
+                let apps = notification_known_apps(&st.config);
+                let enabled_cnt = apps
+                    .iter()
+                    .filter(|a| st.config.notifications.is_app_allowed(a))
+                    .count();
+                draw_str(
+                    rt,
+                    &d2d.font_bold,
+                    "应用通知接管",
+                    D2D_RECT_F {
+                        left: cx,
+                        top: NOTIF_FILTER_HEADER_Y,
+                        right: cr - 120.0,
+                        bottom: NOTIF_FILTER_HEADER_Y + 20.0,
+                    },
+                    &b_ink1,
+                );
+                draw_str(
+                    rt,
+                    &d2d.font_val_right,
+                    &format!("已开启 {enabled_cnt} / {}", apps.len()),
+                    D2D_RECT_F {
+                        left: cr - 140.0,
+                        top: NOTIF_FILTER_HEADER_Y,
+                        right: cr,
+                        bottom: NOTIF_FILTER_HEADER_Y + 20.0,
+                    },
+                    &b_ink3,
+                );
+
+                // Filter mode segmented control
+                let mode_rect = D2D_RECT_F {
+                    left: cx,
+                    top: NOTIF_MODE_TOP,
+                    right: cr,
+                    bottom: NOTIF_MODE_TOP + NOTIF_MODE_H,
+                };
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: mode_rect,
+                        radiusX: UiRadius::CONTROL,
+                        radiusY: UiRadius::CONTROL,
+                    },
+                    &b_sel,
+                );
+                let half_w = (cr - cx) * 0.5;
+                let only_enabled = st.config.notifications.app_filter_mode
+                    == NotificationAppFilterMode::OnlyEnabled;
+                let modes = [
+                    ("全部接管（关闭即屏蔽）", !only_enabled),
+                    ("仅接管已开启", only_enabled),
+                ];
+                for (i, (label, selected)) in modes.iter().enumerate() {
+                    let start = cx + i as f32 * half_w;
+                    let pill = D2D_RECT_F {
+                        left: start + 2.0,
+                        top: NOTIF_MODE_TOP + 2.0,
+                        right: start + half_w - 2.0,
+                        bottom: NOTIF_MODE_TOP + NOTIF_MODE_H - 2.0,
+                    };
+                    if *selected {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: pill,
+                                radiusX: UiRadius::CONTROL_INNER,
+                                radiusY: UiRadius::CONTROL_INNER,
+                            },
+                            &b_accent,
+                        );
+                    }
+                    draw_str(
+                        rt,
+                        &d2d.font_seg_center,
+                        label,
+                        pill,
+                        if *selected { &b_white } else { &b_ink2 },
+                    );
+                }
+
+                // 2-column per-app toggle grid
+                let col_w = ((cr - cx - NOTIF_APPS_COL_GAP) * 0.5).max(80.0);
+                for (idx, app_name) in apps.iter().enumerate() {
+                    let grid_row = idx / 2;
+                    let col = idx % 2;
+                    let left = cx + col as f32 * (col_w + NOTIF_APPS_COL_GAP);
+                    let top = NOTIF_APPS_GRID_TOP + grid_row as f32 * NOTIF_APPS_STRIDE_Y;
+                    let card_rect = D2D_RECT_F {
+                        left,
+                        top,
+                        right: left + col_w,
+                        bottom: top + NOTIF_APPS_ROW_H,
+                    };
+                    let allowed = st.config.notifications.is_app_allowed(app_name);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: card_rect,
+                        radiusX: UiRadius::CONTROL,
+                        radiusY: UiRadius::CONTROL,
+                    };
+                    if allowed {
+                        rt.FillRoundedRectangle(&rr, &b_sel);
+                    }
+                    rt.DrawRoundedRectangle(&rr, &b_hair, 1.0, None);
+
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        app_name,
+                        D2D_RECT_F {
+                            left: left + 10.0,
+                            top: top + 9.0,
+                            right: left + col_w - 48.0,
+                            bottom: top + NOTIF_APPS_ROW_H - 7.0,
+                        },
+                        if allowed { &b_ink1 } else { &b_ink3 },
+                    );
+                    draw_compact_switch(
+                        rt,
+                        left + col_w - 42.0,
+                        top + (NOTIF_APPS_ROW_H - 18.0) * 0.5,
+                        allowed,
+                        &pal,
+                    );
+                }
+            }
+            SettingsTab::PopupBlocker => {
+                let pb = &st.config.popup_blocker;
+                let total_desc = format!(
+                    "事件驱动零轮询 · 已累计拦截 {} 次",
+                    pb.total_blocked
+                );
+                draw_switch_row(
+                    rt, d2d, cx, cr, 62.0,
+                    "启用弹窗拦截",
+                    &total_desc,
+                    pb.enabled,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+                let builtin_desc = format!(
+                    "内置 {} 条常见广告弹窗规则（WPS / 搜狗 / 迅雷 / 腾讯新闻 / 360 / 2345 等）",
+                    pb.active_builtin_count()
+                );
+                draw_switch_row(
+                    rt, d2d, cx, cr, 118.0,
+                    "内置常见广告规则",
+                    &builtin_desc,
+                    pb.use_builtin_rules,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+                draw_switch_row(
+                    rt, d2d, cx, cr, 174.0,
+                    "拦截时灵动岛轻提示",
+                    "自动关闭弹窗并在顶部灵动岛静默提示来源",
+                    pb.notify_on_block,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+                draw_value_row(
+                    rt, d2d, cx, cr, 230.0,
+                    "手动定位拦截弹窗",
+                    "框选屏幕上任意广告弹窗，一键关闭并记住规则（保护系统窗口）",
+                    "定位拦截",
+                    &b_ink1, &b_ink3, &b_hair, &b_accent,
+                );
+
+                // Custom captured rules section
+                let rules_hdr = format!("自定义拦截规则（{}）", pb.rules.len());
+                draw_str(
+                    rt,
+                    &d2d.font_bold,
+                    &rules_hdr,
+                    D2D_RECT_F {
+                        left: cx,
+                        top: 296.0,
+                        right: cr,
+                        bottom: 316.0,
+                    },
+                    &b_ink2,
+                );
+                let rules_top = 320.0f32;
+                let rule_h = 34.0f32;
+                let rules_vis = pb.rules.len().min(8);
+                let rules_block_h = if rules_vis == 0 {
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        "暂无自定义规则 · 点击上方「定位拦截」即可捕获屏幕上任意广告弹窗",
+                        D2D_RECT_F {
+                            left: cx,
+                            top: rules_top + 6.0,
+                            right: cr,
+                            bottom: rules_top + 28.0,
+                        },
+                        &b_ink3,
+                    );
+                    36.0
+                } else {
+                    for (idx, rule) in pb.rules.iter().take(rules_vis).enumerate() {
+                        let ry = rules_top + idx as f32 * rule_h;
+                        let meta = if rule.window_class.is_empty() {
+                            format!("{} · 命中 {} 次", rule.process_name, rule.hit_count)
+                        } else {
+                            format!(
+                                "{} · {} · 命中 {} 次",
+                                rule.process_name, rule.window_class, rule.hit_count
+                            )
+                        };
+                        let label = format!("{}  —  {meta}", rule.name);
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            &label,
+                            D2D_RECT_F {
+                                left: cx,
+                                top: ry + 7.0,
+                                right: cr - 110.0,
+                                bottom: ry + 27.0,
+                            },
+                            if rule.enabled { &b_ink1 } else { &b_ink3 },
+                        );
+                        let tog_r = D2D_RECT_F {
+                            left: cr - 102.0,
+                            top: ry + 5.0,
+                            right: cr - 52.0,
+                            bottom: ry + 27.0,
+                        };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: tog_r,
+                                radiusX: UiRadius::CONTROL_INNER,
+                                radiusY: UiRadius::CONTROL_INNER,
+                            },
+                            &b_sel,
+                        );
+                        draw_str(
+                            rt,
+                            &d2d.font_seg_center,
+                            if rule.enabled { "已启用" } else { "已停用" },
+                            tog_r,
+                            if rule.enabled { &b_accent } else { &b_ink3 },
+                        );
+                        let del_r = D2D_RECT_F {
+                            left: cr - 46.0,
+                            top: ry + 5.0,
+                            right: cr,
+                            bottom: ry + 27.0,
+                        };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: del_r,
+                                radiusX: UiRadius::CONTROL_INNER,
+                                radiusY: UiRadius::CONTROL_INNER,
+                            },
+                            &b_sel,
+                        );
+                        draw_str(rt, &d2d.font_seg_center, "删除", del_r, &b_ink2);
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: cx, y: ry + rule_h - 1.0 },
+                            D2D_POINT_2F { x: cr, y: ry + rule_h - 1.0 },
+                            &b_hair,
+                            1.0,
+                            None,
+                        );
+                    }
+                    rules_vis as f32 * rule_h
+                };
+
+                // Recent intercept log section with one-click "放行" (allow)
+                let log_hdr_y = rules_top + rules_block_h + 14.0;
+                let logs = PopupBlockerWorker::recent_log_snapshot();
+                let log_hdr = format!("最近拦截记录（{}）", logs.len());
+                draw_str(
+                    rt,
+                    &d2d.font_bold,
+                    &log_hdr,
+                    D2D_RECT_F {
+                        left: cx,
+                        top: log_hdr_y,
+                        right: cr,
+                        bottom: log_hdr_y + 20.0,
+                    },
+                    &b_ink2,
+                );
+                let log_top = log_hdr_y + 24.0;
+                let log_h = 32.0f32;
+                if logs.is_empty() {
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        "本次启动以来尚未拦截到广告弹窗",
+                        D2D_RECT_F {
+                            left: cx,
+                            top: log_top + 4.0,
+                            right: cr,
+                            bottom: log_top + 26.0,
+                        },
+                        &b_ink3,
+                    );
+                } else {
+                    for (idx, ev) in logs.iter().take(6).enumerate() {
+                        let ly = log_top + idx as f32 * log_h;
+                        let hhmm = format_local_hhmm(ev.timestamp_ms);
+                        let desc = if ev.title.trim().is_empty() {
+                            format!("{hhmm}  {} · {}", ev.process_name, ev.rule_name)
+                        } else {
+                            format!(
+                                "{hhmm}  {} · {} ({})",
+                                ev.process_name,
+                                ev.title.trim(),
+                                ev.rule_name
+                            )
+                        };
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            &desc,
+                            D2D_RECT_F {
+                                left: cx,
+                                top: ly + 6.0,
+                                right: cr - 62.0,
+                                bottom: ly + 26.0,
+                            },
+                            &b_ink2,
+                        );
+                        let allow_r = D2D_RECT_F {
+                            left: cr - 54.0,
+                            top: ly + 4.0,
+                            right: cr,
+                            bottom: ly + 26.0,
+                        };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: allow_r,
+                                radiusX: UiRadius::CONTROL_INNER,
+                                radiusY: UiRadius::CONTROL_INNER,
+                            },
+                            &b_sel,
+                        );
+                        draw_str(rt, &d2d.font_seg_center, "放行", allow_r, &b_accent);
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: cx, y: ly + log_h - 1.0 },
+                            D2D_POINT_2F { x: cr, y: ly + log_h - 1.0 },
+                            &b_hair,
+                            1.0,
+                            None,
+                        );
+                    }
+                }
             }
             SettingsTab::Storage => {
                 let lim = format!("{} 条", st.config.history.total_limit);
@@ -6786,10 +7332,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grouped_sidebar_hits_all_ten_tabs_without_overlap() {
+    fn grouped_sidebar_hits_all_tabs_without_overlap() {
         let (headers, items) = sidebar_layout();
         assert_eq!(headers.len(), 3);
-        assert_eq!(items.len(), 10);
+        assert_eq!(items.len(), 11);
         for pair in items.windows(2) {
             assert!(pair[1].1.top > pair[0].1.bottom, "sidebar items must not overlap");
         }

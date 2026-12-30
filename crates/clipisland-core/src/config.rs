@@ -1,5 +1,6 @@
 use crate::desktop_zones::DesktopZonesConfig;
 use crate::model::Result;
+use crate::popup_blocker::PopupBlockerConfig;
 use crate::widgets::DesktopWidgetsConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -376,6 +377,34 @@ impl Default for HotkeyConfig {
     }
 }
 
+/// How per-app notification takeover filtering is evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationAppFilterMode {
+    /// Take over notifications from every app except those explicitly disabled.
+    #[default]
+    AllExceptDisabled,
+    /// Only take over notifications from apps explicitly enabled by the user.
+    OnlyEnabled,
+}
+
+/// Curated common Windows apps surfaced in the per-app notification filter list alongside
+/// dynamically discovered apps that have sent notifications.
+pub const COMMON_NOTIFICATION_APPS: &[&str] = &[
+    "微信",
+    "企业微信",
+    "QQ",
+    "飞书",
+    "钉钉",
+    "Chrome",
+    "Edge",
+    "VS Code",
+    "Telegram",
+    "Discord",
+    "Outlook",
+    "Windows 系统",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationConfig {
@@ -391,6 +420,15 @@ pub struct NotificationConfig {
     #[serde(default = "default_true")]
     pub group_duplicates: bool,
     pub max_items: usize,
+    /// Per-app takeover mode: block-list (`AllExceptDisabled`) or allow-list (`OnlyEnabled`).
+    #[serde(default)]
+    pub app_filter_mode: NotificationAppFilterMode,
+    /// Apps whose notifications are ignored when `app_filter_mode == AllExceptDisabled`.
+    #[serde(default)]
+    pub disabled_apps: Vec<String>,
+    /// Apps whose notifications are accepted when `app_filter_mode == OnlyEnabled`.
+    #[serde(default)]
+    pub enabled_apps: Vec<String>,
 }
 
 impl Default for NotificationConfig {
@@ -403,7 +441,121 @@ impl Default for NotificationConfig {
             do_not_disturb: false,
             group_duplicates: true,
             max_items: 60,
+            app_filter_mode: NotificationAppFilterMode::AllExceptDisabled,
+            disabled_apps: Vec::new(),
+            enabled_apps: vec![
+                "微信".to_string(),
+                "企业微信".to_string(),
+                "QQ".to_string(),
+                "飞书".to_string(),
+                "钉钉".to_string(),
+            ],
         }
+    }
+}
+
+fn app_name_eq(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+fn dedup_app_list(list: &mut Vec<String>) {
+    let mut out: Vec<String> = Vec::with_capacity(list.len());
+    for raw in list.drain(..) {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| app_name_eq(existing, t)) {
+            out.push(t.to_string());
+        }
+    }
+    *list = out;
+}
+
+impl NotificationConfig {
+    pub fn normalize(&mut self) {
+        self.banner_duration_ms = self.banner_duration_ms.clamp(2000, 10000);
+        self.max_items = self.max_items.clamp(20, 200);
+        dedup_app_list(&mut self.disabled_apps);
+        dedup_app_list(&mut self.enabled_apps);
+    }
+
+    /// Returns whether notifications from `app_name` should be taken over by ClipIsland.
+    /// Internal ClipIsland notifications (such as nightly calendar digests) always pass through.
+    pub fn is_app_allowed(&self, app_name: &str) -> bool {
+        let t = app_name.trim();
+        if t.is_empty() || t == "布吉岛" || t == "布吉岛 · 日历复盘" {
+            return true;
+        }
+        match self.app_filter_mode {
+            NotificationAppFilterMode::AllExceptDisabled => {
+                !self.disabled_apps.iter().any(|d| app_name_eq(d, t))
+            }
+            NotificationAppFilterMode::OnlyEnabled => {
+                self.enabled_apps.iter().any(|e| app_name_eq(e, t))
+            }
+        }
+    }
+
+    /// Explicitly enables or disables notification takeover for `app_name` under the current mode.
+    pub fn set_app_allowed(&mut self, app_name: &str, allowed: bool) {
+        let t = app_name.trim();
+        if t.is_empty() || t == "布吉岛" || t == "布吉岛 · 日历复盘" {
+            return;
+        }
+        match self.app_filter_mode {
+            NotificationAppFilterMode::AllExceptDisabled => {
+                if allowed {
+                    self.disabled_apps.retain(|d| !app_name_eq(d, t));
+                } else if !self.disabled_apps.iter().any(|d| app_name_eq(d, t)) {
+                    self.disabled_apps.push(t.to_string());
+                }
+            }
+            NotificationAppFilterMode::OnlyEnabled => {
+                if allowed {
+                    if !self.enabled_apps.iter().any(|e| app_name_eq(e, t)) {
+                        self.enabled_apps.push(t.to_string());
+                    }
+                } else {
+                    self.enabled_apps.retain(|e| !app_name_eq(e, t));
+                }
+            }
+        }
+    }
+
+    /// Toggles takeover state for `app_name` and returns the new allowed state.
+    pub fn toggle_app_allowed(&mut self, app_name: &str) -> bool {
+        let next = !self.is_app_allowed(app_name);
+        self.set_app_allowed(app_name, next);
+        next
+    }
+
+    /// Merges dynamically discovered apps, user-configured apps, and common presets into a stable,
+    /// deduplicated list for display in Settings.
+    pub fn merged_known_apps(&self, seen_apps: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |name: &str| {
+            let t = name.trim();
+            if t.is_empty() || t == "布吉岛" || t == "布吉岛 · 日历复盘" {
+                return;
+            }
+            if !out.iter().any(|existing| app_name_eq(existing, t)) {
+                out.push(t.to_string());
+            }
+        };
+        for s in seen_apps {
+            push_unique(s);
+        }
+        for s in &self.disabled_apps {
+            push_unique(s);
+        }
+        for s in &self.enabled_apps {
+            push_unique(s);
+        }
+        for &s in COMMON_NOTIFICATION_APPS {
+            push_unique(s);
+        }
+        out
     }
 }
 
@@ -454,6 +606,9 @@ pub struct AppConfig {
     /// Smart categorized desktop organizer zones with roll-up folding.
     #[serde(default)]
     pub desktop_zones: DesktopZonesConfig,
+    /// Native event-driven Windows popup ad blocker ("弹窗拦截").
+    #[serde(default)]
+    pub popup_blocker: PopupBlockerConfig,
 }
 
 impl Default for AppConfig {
@@ -474,6 +629,7 @@ impl Default for AppConfig {
             shelf: ShelfConfig::default(),
             desktop_widgets: DesktopWidgetsConfig::default(),
             desktop_zones: DesktopZonesConfig::default(),
+            popup_blocker: PopupBlockerConfig::default(),
         }
     }
 }
@@ -507,11 +663,10 @@ impl AppConfig {
 
         self.appearance.bg_opacity_percent = self.appearance.bg_opacity_percent.clamp(40, 100);
         self.appearance.expanded_height_px = self.appearance.expanded_height_px.clamp(380, 760);
-        self.notifications.banner_duration_ms =
-            self.notifications.banner_duration_ms.clamp(2000, 10000);
-        self.notifications.max_items = self.notifications.max_items.clamp(20, 200);
+        self.notifications.normalize();
         self.desktop_widgets.normalize();
         self.desktop_zones.normalize();
+        self.popup_blocker.normalize();
     }
 
     pub fn load_or_default(path: &Path) -> Self {
@@ -611,5 +766,56 @@ mod tests {
         assert!((rgba[1] - 185.0 / 255.0).abs() < 0.01);
         assert!((rgba[2] - 129.0 / 255.0).abs() < 0.01);
         assert!((rgba[3] - 0.8).abs() < 0.001);
+    }
+
+    #[test]
+    fn notification_app_filter_supports_blocklist_and_allowlist_modes() {
+        let mut cfg = NotificationConfig::default();
+        assert_eq!(cfg.app_filter_mode, NotificationAppFilterMode::AllExceptDisabled);
+        assert!(cfg.is_app_allowed("微信"));
+        assert!(cfg.is_app_allowed("Chrome"));
+        assert!(cfg.is_app_allowed("布吉岛"));
+        assert!(cfg.is_app_allowed("布吉岛 · 日历复盘"));
+
+        // Blocklist mode: disable Chrome (case-insensitive)
+        assert!(!cfg.toggle_app_allowed("Chrome"));
+        assert!(!cfg.is_app_allowed("chrome"));
+        assert!(!cfg.is_app_allowed("  CHROME "));
+        assert!(cfg.is_app_allowed("微信"));
+        assert!(cfg.toggle_app_allowed("chrome"));
+        assert!(cfg.is_app_allowed("Chrome"));
+
+        // Internal ClipIsland notifications cannot be muted
+        cfg.set_app_allowed("布吉岛", false);
+        assert!(cfg.is_app_allowed("布吉岛"));
+
+        // Allowlist mode: only explicitly enabled apps pass
+        cfg.app_filter_mode = NotificationAppFilterMode::OnlyEnabled;
+        assert!(cfg.is_app_allowed("微信"));
+        assert!(!cfg.is_app_allowed("Chrome"));
+        cfg.set_app_allowed("Chrome", true);
+        assert!(cfg.is_app_allowed("chrome"));
+        cfg.set_app_allowed("微信", false);
+        assert!(!cfg.is_app_allowed("微信"));
+
+        // Normalize deduplicates case-insensitively and removes empty entries
+        cfg.disabled_apps = vec!["Edge".into(), "edge".into(), "  ".into()];
+        cfg.normalize();
+        assert_eq!(cfg.disabled_apps, vec!["Edge".to_string()]);
+
+        // merged_known_apps prioritizes seen apps, excludes internal names, and includes common apps
+        let seen = vec![
+            "CustomIM".to_string(),
+            "布吉岛".to_string(),
+            "chrome".to_string(),
+        ];
+        let merged = cfg.merged_known_apps(&seen);
+        assert_eq!(merged[0], "CustomIM");
+        assert!(!merged.iter().any(|n| n == "布吉岛"));
+        assert!(merged.iter().any(|n| n == "微信"));
+        assert_eq!(
+            merged.iter().filter(|n| n.eq_ignore_ascii_case("chrome")).count(),
+            1
+        );
     }
 }
