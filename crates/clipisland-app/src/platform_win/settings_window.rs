@@ -43,7 +43,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
@@ -61,7 +61,6 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1040,44 +1039,13 @@ fn edge_bar_preset_at(cr: f32, x: f32, y: f32) -> Option<&'static str> {
 }
 
 fn pick_edge_bar_color_hex(hwnd: HWND, current: &str) -> Option<String> {
-    unsafe {
-        let initial = parse_hex_color(current)
-            .map(|c| {
-                let r = (c[0] * 255.0).round() as u32;
-                let g = (c[1] * 255.0).round() as u32;
-                let b = (c[2] * 255.0).round() as u32;
-                r | (g << 8) | (b << 16)
-            })
-            .unwrap_or(0xFF913D);
-        let mut custom = [COLORREF(0); 16];
-        for (i, &(hex, _)) in EDGE_BAR_COLOR_PRESETS.iter().enumerate().take(16) {
-            if let Some(c) = parse_hex_color(hex) {
-                let r = (c[0] * 255.0).round() as u32;
-                let g = (c[1] * 255.0).round() as u32;
-                let b = (c[2] * 255.0).round() as u32;
-                custom[i] = COLORREF(r | (g << 8) | (b << 16));
-            }
-        }
-        let mut cc = CHOOSECOLORW {
-            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-            hwndOwner: hwnd,
-            rgbResult: COLORREF(initial),
-            lpCustColors: custom.as_mut_ptr(),
-            Flags: CC_RGBINIT | CC_FULLOPEN,
-            ..Default::default()
-        };
-        if ChooseColorW(&mut cc).as_bool() {
-            let c = cc.rgbResult.0;
-            Some(format!(
-                "#{:02X}{:02X}{:02X}",
-                c & 0xFF,
-                (c >> 8) & 0xFF,
-                (c >> 16) & 0xFF
-            ))
-        } else {
-            None
-        }
-    }
+    let dark = SETTINGS_WIN.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| resolve_dark(&s.config)))
+            .unwrap_or_else(is_system_dark_mode)
+    });
+    crate::platform_win::color_picker::pick_color_modal(hwnd, current, dark)
 }
 
 fn trigger_preview_screen_rect(cx: f32, cr: f32) -> D2D_RECT_F {
@@ -4981,7 +4949,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                 draw_switch_row(
                     rt, d2d, cx, cr, 62.0,
                     "启用全盘极速文件搜索（内置 NTFS）",
-                    "直接读取 NTFS 主文件表 · 开启/关闭时仅需授权一次",
+                    "支持本地与移动硬盘（NTFS 实时 + exFAT/FAT32 兼容）· 仅需授权一次",
                     st.config.file_search.enabled,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );

@@ -5971,9 +5971,26 @@ unsafe extern "system" fn wnd_proc(
                                 && !rt.ui.batch_mode
                                 && !is_key_down(VK_CONTROL.0) =>
                         {
-                            // Double-click on an Image (or any clipboard row) copies/pastes directly!
+                            // Double-click on any clipboard row copies/pastes directly!
                             rt.ui.selected_index = idx;
                             copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                        }
+                        HoverTarget::NotifRow(idx) => {
+                            if let Some(notif) = rt.ui.notifications.get(idx).cloned() {
+                                rt.ui.notif_selected_index = idx;
+                                if notif.can_activate_source() && !is_key_down(VK_SHIFT.0) {
+                                    rt.notif_feed.mark_read_ids(&notif.effective_ids());
+                                    refresh_notifications_view(rt);
+                                    collapse_to_pill(rt);
+                                    let _ = activate_notification_window(&notif);
+                                } else {
+                                    copy_notification_item(
+                                        rt,
+                                        &notif,
+                                        notif.otp_code.is_some() && !is_key_down(VK_SHIFT.0),
+                                    );
+                                }
+                            }
                         }
                         HoverTarget::PreviewBody
                             if rt
@@ -6021,8 +6038,10 @@ unsafe extern "system" fn wnd_proc(
                         match cand {
                             DragCandidate::ClipboardItem { idx, was_previewed, .. } => {
                                 if let Some(item) = rt.ui.items.get(idx) {
-                                    let is_img = item.item_type == ItemType::Image;
-                                    if is_img && !shift {
+                                    let preview_on_click =
+                                        (!rt.ui.is_horizontal() || item.item_type == ItemType::Image)
+                                            && !shift;
+                                    if preview_on_click {
                                         if was_previewed {
                                             set_preview_open(rt, false);
                                         } else {
@@ -7529,11 +7548,25 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
         }
     }
 
-    // 5. Preview popover hit-testing (Adaptive Image Lightbox vs minimal text/file/link preview)
+    // 5. Preview popover hit-testing (Notifications expand/detail OR Adaptive Image Lightbox OR non-image preview)
     let (px, py, pw, ph) = rt.ui.visual_preview_rect_logical();
     if rt.ui.preview_open && x >= px && x <= px + pw && y >= py && y <= py + ph {
         let ly = y - py;
         let lx = x - px;
+        if rt.ui.is_notifications_view() {
+            if ly < IslandUiModel::HEADER_HEIGHT && lx >= pw - 38.0 {
+                return HoverTarget::PreviewClose;
+            }
+            if ly >= ph - 44.0 {
+                if lx >= pw - 96.0 {
+                    return HoverTarget::PreviewCopyPrimary;
+                }
+                if lx >= 14.0 && lx <= 136.0 {
+                    return HoverTarget::PreviewCopySecondary;
+                }
+            }
+            return HoverTarget::PreviewBody;
+        }
         if let Some(item) = rt.ui.preview_item() {
             let locked = is_sensitive_locked(rt, item);
             if item.item_type == ItemType::Image && !locked {
@@ -7874,7 +7907,9 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             }
             HoverTarget::Row(idx) => {
                 if let Some(item) = rt.ui.items.get(idx).cloned() {
-                    if item.item_type == ItemType::Image && !is_key_down(VK_SHIFT.0) {
+                    if (!rt.ui.is_horizontal() || item.item_type == ItemType::Image)
+                        && !is_key_down(VK_SHIFT.0)
+                    {
                         open_or_toggle_image_preview(rt, idx);
                     } else {
                         rt.ui.selected_index = idx;
@@ -8007,6 +8042,10 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                     render_and_present(rt);
                 } else if notif.otp_code.is_some() && x >= ew - 124.0 && x <= ew - 46.0 {
                     copy_notification_item(rt, &notif, true);
+                } else if !is_key_down(VK_SHIFT.0) {
+                    let same = rt.ui.preview_open && rt.ui.notif_selected_index == idx;
+                    rt.ui.notif_selected_index = idx;
+                    set_preview_open(rt, !same);
                 } else if notif.is_group_header() {
                     rt.ui.notif_selected_index = idx;
                     toggle_notif_group_at(rt, idx, &notif);
@@ -8015,7 +8054,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                     return trigger_notification_primary_action(
                         rt,
                         &notif,
-                        is_key_down(VK_SHIFT.0),
+                        true,
                         false,
                     );
                 }
@@ -8120,6 +8159,21 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         let target = hit_test_hover(rt, x, y);
         if target == HoverTarget::PreviewClose {
             set_preview_open(rt, false);
+            return None;
+        }
+
+        if rt.ui.is_notifications_view() {
+            if let Some(notif) = rt.ui.selected_notification().cloned() {
+                match target {
+                    HoverTarget::PreviewCopyPrimary => {
+                        return trigger_notification_primary_action(rt, &notif, false, false);
+                    }
+                    HoverTarget::PreviewCopySecondary => {
+                        copy_notification_item(rt, &notif, notif.otp_code.is_some());
+                    }
+                    _ => {}
+                }
+            }
             return None;
         }
 
@@ -12320,7 +12374,9 @@ fn render_and_present(app: &mut AppRuntime) {
                 (hint, count)
             } else if app.ui.is_notifications_view() {
                 let sel_notif = app.ui.selected_notification();
-                let hint = if sel_notif.and_then(|n| n.otp_code.as_ref()).is_some() {
+                let hint = if !horiz {
+                    "单击右侧预览/展开 · 双击打开 · Tab 未读 · Del 清除".to_string()
+                } else if sel_notif.and_then(|n| n.otp_code.as_ref()).is_some() {
                     "Enter 复制验证码 · Tab 未读 · Del 清除".to_string()
                 } else if sel_notif.is_some_and(|n| !n.is_group_header() && n.can_activate_source())
                 {
@@ -12340,28 +12396,31 @@ fn render_and_present(app: &mut AppRuntime) {
                 } else {
                     "复制"
                 };
-                let hint = match app.ui.selected_item() {
-                    Some(item) if item.item_type == ItemType::Image => {
-                        format!("单击预览 · 双击{act_verb} · 滚轮缩放/拖拽 · R 旋转")
+                let hint = if !horiz {
+                    format!("单击右侧预览 · 双击{act_verb} · Enter {act_verb} · 拖拽直出")
+                } else {
+                    match app.ui.selected_item() {
+                        Some(item) if item.item_type == ItemType::Image => {
+                            format!("单击预览 · 双击{act_verb} · 滚轮缩放/拖拽 · R 旋转")
+                        }
+                        Some(item) if item.item_type == ItemType::Link => {
+                            format!("Enter {act_verb} · Ctrl+O 打开 · Shift+Enter MD")
+                        }
+                        Some(item) if item.item_type == ItemType::File => {
+                            format!("Enter {act_verb} · Shift+Enter 路径 · 拖拽直出")
+                        }
+                        Some(item) if item.item_type == ItemType::Rich => {
+                            format!("Enter {act_verb} · Shift+Enter 纯文本 · Space 预览")
+                        }
+                        Some(item)
+                            if item.item_type == ItemType::Text
+                                && parse_color(&item.preview).is_some() =>
+                        {
+                            format!("Enter {act_verb} · Shift+Enter 换算色值 · Space 色板")
+                        }
+                        _ if compact_footer => format!("Tab 分类 · Space 预览 · Enter {act_verb}"),
+                        _ => "←/→ 切换 · Tab 分类 · Alt+1~9 快选".to_string(),
                     }
-                    Some(item) if item.item_type == ItemType::Link => {
-                        format!("Enter {act_verb} · Ctrl+O 打开 · Shift+Enter MD")
-                    }
-                    Some(item) if item.item_type == ItemType::File => {
-                        format!("Enter {act_verb} · Shift+Enter 路径 · 拖拽直出")
-                    }
-                    Some(item) if item.item_type == ItemType::Rich => {
-                        format!("Enter {act_verb} · Shift+Enter 纯文本 · Space 预览")
-                    }
-                    Some(item)
-                        if item.item_type == ItemType::Text
-                            && parse_color(&item.preview).is_some() =>
-                    {
-                        format!("Enter {act_verb} · Shift+Enter 换算色值 · Space 色板")
-                    }
-                    _ if compact_footer => format!("Tab 分类 · Space 预览 · Enter {act_verb}"),
-                    _ if horiz => "←/→ 切换 · Tab 分类 · Alt+1~9 快选".to_string(),
-                    _ => format!("↑/↓ 切换 · Tab 分类 · Space 预览 · Enter {act_verb}"),
                 };
                 let count = format!(
                     "{} / {}",
@@ -12527,8 +12586,13 @@ fn render_and_present(app: &mut AppRuntime) {
             }
         }
 
-        // 6. Preview Popover: Adaptive Image Lightbox (frameless edge-to-edge) or minimal text/link/file viewer
-        if prev_e > 0.01 && expand_e > 0.5 && app.ui.preview_item().is_some() {
+        // 6. Preview Popover: Notifications detail/group expand OR Adaptive Image Lightbox OR text/link/file viewer
+        let has_preview_target = if app.ui.is_notifications_view() {
+            app.ui.selected_notification().is_some()
+        } else {
+            app.ui.preview_item().is_some()
+        };
+        if prev_e > 0.01 && expand_e > 0.5 && has_preview_target {
             let px = prev_draw_x;
             let py = prev_draw_y;
             let pw = prev_w;
@@ -12562,7 +12626,248 @@ fn render_and_present(app: &mut AppRuntime) {
                 rt.PushLayer(&lp, preview_layer.as_ref());
                 std::mem::ManuallyDrop::drop(&mut lp.geometricMask);
 
-                if let Some(item) = app.ui.preview_item().cloned() {
+                if app.ui.is_notifications_view() {
+                    if let Some(notif) = app.ui.selected_notification().cloned() {
+                        // Header bar: app name + group count + close button
+                        let hdr_title = if notif.is_group_header() {
+                            format!("{} · {} 条消息", notif.app_name, notif.effective_ids().len())
+                        } else {
+                            notif.app_name.clone()
+                        };
+                        draw_text(
+                            &rt,
+                            &d2d.font_bold,
+                            &hdr_title,
+                            D2D_RECT_F {
+                                left: px + 14.0,
+                                top: py + 12.0,
+                                right: px + pw - 42.0,
+                                bottom: py + 34.0,
+                            },
+                            &b_ink1,
+                        );
+                        if app.ui.hover == HoverTarget::PreviewClose {
+                            draw_icon_hover_pill(
+                                &rt,
+                                px + pw - 34.0,
+                                py + 9.0,
+                                26.0,
+                                &b_btn_hov,
+                            );
+                        }
+                        draw_close(&rt, px + pw - 29.0, py + 14.0, &b_ink2, stroke);
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: px + 12.0, y: py + IslandUiModel::HEADER_HEIGHT },
+                            D2D_POINT_2F { x: px + pw - 12.0, y: py + IslandUiModel::HEADER_HEIGHT },
+                            &b_hair,
+                            0.8,
+                            None,
+                        );
+
+                        let body_top = py + IslandUiModel::HEADER_HEIGHT + 10.0;
+                        let body_bot = py + ph - 50.0;
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+
+                        if notif.is_group_header() {
+                            let key = notif.dedup_key();
+                            let children: Vec<_> = app
+                                .notif_feed
+                                .items()
+                                .iter()
+                                .filter(|n| n.dedup_key() == key)
+                                .take(8)
+                                .collect();
+                            let mut cur_y = body_top;
+                            for (ci, child) in children.iter().enumerate() {
+                                if cur_y + 44.0 > body_bot {
+                                    break;
+                                }
+                                let title_str = if child.title.trim().is_empty() {
+                                    child.app_name.as_str()
+                                } else {
+                                    child.title.as_str()
+                                };
+                                let rel = format_relative_time(child.arrived_at_ms, now_ms);
+                                draw_text(
+                                    &rt,
+                                    &d2d.font_medium,
+                                    title_str,
+                                    D2D_RECT_F {
+                                        left: px + 14.0,
+                                        top: cur_y,
+                                        right: px + pw - 68.0,
+                                        bottom: cur_y + 18.0,
+                                    },
+                                    &b_ink1,
+                                );
+                                let _ = d2d
+                                    .font_small
+                                    .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                                draw_text(
+                                    &rt,
+                                    &d2d.font_small,
+                                    &rel,
+                                    D2D_RECT_F {
+                                        left: px + pw - 66.0,
+                                        top: cur_y + 1.0,
+                                        right: px + pw - 14.0,
+                                        bottom: cur_y + 18.0,
+                                    },
+                                    &b_ink3,
+                                );
+                                let _ = d2d
+                                    .font_small
+                                    .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                                let sub = if child.body.trim().is_empty() {
+                                    "点击打开应用查看详情"
+                                } else {
+                                    child.body.as_str()
+                                };
+                                draw_text(
+                                    &rt,
+                                    &d2d.font_small,
+                                    sub,
+                                    D2D_RECT_F {
+                                        left: px + 14.0,
+                                        top: cur_y + 19.0,
+                                        right: px + pw - 14.0,
+                                        bottom: cur_y + 38.0,
+                                    },
+                                    &b_ink2,
+                                );
+                                cur_y += 44.0;
+                                if ci + 1 < children.len() && cur_y + 4.0 < body_bot {
+                                    rt.DrawLine(
+                                        D2D_POINT_2F { x: px + 14.0, y: cur_y - 3.0 },
+                                        D2D_POINT_2F { x: px + pw - 14.0, y: cur_y - 3.0 },
+                                        &b_hair,
+                                        0.6,
+                                        None,
+                                    );
+                                }
+                            }
+                        } else {
+                            let title_str = if notif.title.trim().is_empty() {
+                                notif.app_name.as_str()
+                            } else {
+                                notif.title.as_str()
+                            };
+                            draw_text(
+                                &rt,
+                                &d2d.font_bold,
+                                title_str,
+                                D2D_RECT_F {
+                                    left: px + 14.0,
+                                    top: body_top,
+                                    right: px + pw - 14.0,
+                                    bottom: body_top + 22.0,
+                                },
+                                &b_ink1,
+                            );
+                            let rel = format_relative_time(notif.arrived_at_ms, now_ms);
+                            draw_text(
+                                &rt,
+                                &d2d.font_small,
+                                &rel,
+                                D2D_RECT_F {
+                                    left: px + 14.0,
+                                    top: body_top + 23.0,
+                                    right: px + pw - 14.0,
+                                    bottom: body_top + 39.0,
+                                },
+                                &b_ink3,
+                            );
+                            let body_text = if notif.body.trim().is_empty() {
+                                "（无正文内容，点击下方按钮可打开来源应用）"
+                            } else {
+                                notif.body.as_str()
+                            };
+                            draw_text(
+                                &rt,
+                                &d2d.font_card_wrap,
+                                body_text,
+                                D2D_RECT_F {
+                                    left: px + 14.0,
+                                    top: body_top + 46.0,
+                                    right: px + pw - 14.0,
+                                    bottom: body_bot,
+                                },
+                                &b_ink2,
+                            );
+                        }
+
+                        // Bottom action bar
+                        let foot_y = py + ph - 44.0;
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: px + 12.0, y: foot_y },
+                            D2D_POINT_2F { x: px + pw - 12.0, y: foot_y },
+                            &b_hair,
+                            0.8,
+                            None,
+                        );
+                        let sec_r = D2D_RECT_F {
+                            left: px + 14.0,
+                            top: foot_y + 8.0,
+                            right: px + 124.0,
+                            bottom: foot_y + 34.0,
+                        };
+                        if app.ui.hover == HoverTarget::PreviewCopySecondary {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: sec_r,
+                                    radiusX: UiRadius::CONTROL,
+                                    radiusY: UiRadius::CONTROL,
+                                },
+                                &b_hover,
+                            );
+                        }
+                        draw_text(
+                            &rt,
+                            &d2d.font_small_center,
+                            if notif.otp_code.is_some() {
+                                "复制验证码"
+                            } else {
+                                "复制内容"
+                            },
+                            sec_r,
+                            &b_ink2,
+                        );
+
+                        let pri_r = D2D_RECT_F {
+                            left: px + pw - 96.0,
+                            top: foot_y + 8.0,
+                            right: px + pw - 14.0,
+                            bottom: foot_y + 34.0,
+                        };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: pri_r,
+                                radiusX: UiRadius::CONTROL,
+                                radiusY: UiRadius::CONTROL,
+                            },
+                            if app.ui.hover == HoverTarget::PreviewCopyPrimary {
+                                &b_accent
+                            } else {
+                                &b_accent_soft
+                            },
+                        );
+                        draw_text(
+                            &rt,
+                            &d2d.font_small_center,
+                            if notif.can_activate_source() {
+                                "打开应用"
+                            } else {
+                                "复制"
+                            },
+                            pri_r,
+                            if app.ui.hover == HoverTarget::PreviewCopyPrimary {
+                                &b_white
+                            } else {
+                                &b_accent
+                            },
+                        );
+                    }
+                } else if let Some(item) = app.ui.preview_item().cloned() {
                     let locked = item.sensitive
                         && app.engine.config().privacy.mask_by_default
                         && !app.ui.revealed_sensitive.contains(&item.id);
