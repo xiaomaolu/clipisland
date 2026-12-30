@@ -982,11 +982,11 @@ fn parse_live_system_toast_texts(texts: &[String]) -> Option<(String, String, St
         0 => None,
         1 => Some(("系统通知".to_string(), texts[0].clone(), String::new())),
         2 => {
-            let app = resolve_app_display_name(&texts[0], Some(&texts[0]));
+            let app = resolve_app_display_name(&texts[0], None);
             Some((app, texts[1].clone(), String::new()))
         }
         _ => {
-            let app = resolve_app_display_name(&texts[0], Some(&texts[0]));
+            let app = resolve_app_display_name(&texts[0], None);
             let title = texts[1].clone();
             let body = texts[2..].join("\n");
             Some((app, title, body))
