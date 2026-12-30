@@ -376,6 +376,10 @@ pub fn detail_layout_w(
                 }
                 place_theme_dots(&mut l, cfg.kind, left, right, card_t + row_h * 5.0 + 20.0);
             }
+            WidgetKind::Calendar => {
+                l.title = Some(b(left, 76.0, right, 106.0));
+                place_theme_dots(&mut l, cfg.kind, left, right, 168.0);
+            }
             WidgetKind::Network => {
                 // 3x3 clean clickable pill chips
                 let gap_x = 6.0;
@@ -1701,6 +1705,21 @@ unsafe fn paint_detail(st: &DetailState) {
                 }
                 draw_theme_dots(rt, d2d, st, &l, &pal);
             }
+            WidgetKind::Calendar => {
+                draw_str(rt, &d2d.font_small, "卡片名称", D2D_RECT_F { left, top: 57.0, right, bottom: 73.0 }, &b_ink2, 0);
+                if let Some(tr) = l.title {
+                    draw_input_bg(rt, tr, st.focused == Some(ID_TITLE), dark, pal.accent);
+                }
+                draw_str(
+                    rt,
+                    &d2d.font_small,
+                    "点击日期查看当日剪贴板上下文，点击 + 打日标记，双击直达灵动岛时间轴。",
+                    D2D_RECT_F { left, top: 118.0, right, bottom: 158.0 },
+                    &b_ink3,
+                    0,
+                );
+                draw_theme_dots(rt, d2d, st, &l, &pal);
+            }
             WidgetKind::Network => {
                 draw_str(rt, &d2d.font_small, "显示模块（点击开关）", D2D_RECT_F { left, top: 57.0, right, bottom: 73.0 }, &b_ink2, 0);
                 let names = ["下载速率", "上传速率", "速率曲线", "流量统计", "本机 IP", "MAC", "网关", "延迟", "丢包率"];
@@ -2169,7 +2188,7 @@ pub fn classify_click(
                     }
                     DetailClick::None
                 }
-                WidgetKind::StickyNote => DetailClick::None,
+                WidgetKind::StickyNote | WidgetKind::Calendar => DetailClick::None,
                 WidgetKind::Weather => {
                     if l.weather_refresh.map(|r| r.contains(x, y)).unwrap_or(false) {
                         return DetailClick::RefreshWeatherNow;
@@ -2884,6 +2903,7 @@ mod tests {
             WidgetKind::StickyNote,
             WidgetKind::Weather,
             WidgetKind::SystemMonitor,
+            WidgetKind::Calendar,
             WidgetKind::Network,
         ];
         for kind in kinds {

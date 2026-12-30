@@ -97,11 +97,13 @@ pub enum KubaiIcon {
     Inbox,
     /// Kubai Icons `folder` (Desktop Smart Zones)
     Folder,
+    /// Kubai Icons `calendar` (Local Timeline Calendar)
+    Calendar,
 }
 
 impl KubaiIcon {
     #[allow(dead_code)]
-    pub const ALL: [KubaiIcon; 33] = [
+    pub const ALL: [KubaiIcon; 34] = [
         KubaiIcon::Clipboard,
         KubaiIcon::Search,
         KubaiIcon::Close,
@@ -135,6 +137,7 @@ impl KubaiIcon {
         KubaiIcon::Bell,
         KubaiIcon::Inbox,
         KubaiIcon::Folder,
+        KubaiIcon::Calendar,
     ];
 
     #[allow(dead_code)]
@@ -173,6 +176,7 @@ impl KubaiIcon {
             KubaiIcon::Bell => "bell",
             KubaiIcon::Inbox => "inbox",
             KubaiIcon::Folder => "folder",
+            KubaiIcon::Calendar => "calendar",
         }
     }
 
@@ -328,6 +332,10 @@ impl KubaiIcon {
             ],
             KubaiIcon::Folder => &[
                 IconLayer { role: LayerRole::Shell, key: "body", path: "M3 7C3 5.3 4.3 4 6 4L9.2 4C9.9 4 10.6 4.4 11 5L12 6.5C12.4 7.1 13.1 7.5 13.8 7.5L18 7.5C19.7 7.5 21 8.8 21 10.5L21 17C21 18.7 19.7 20 18 20L6 20C4.3 20 3 18.7 3 17Z" },
+            ],
+            KubaiIcon::Calendar => &[
+                IconLayer { role: LayerRole::Shell, key: "frame", path: "M3 7.25C3 5.455 4.455 4 6.25 4L17.75 4C19.545 4 21 5.455 21 7.25L21 17.75C21 19.545 19.545 21 17.75 21L6.25 21C4.455 21 3 19.545 3 17.75Z" },
+                IconLayer { role: LayerRole::Line, key: "pins", path: "M8 2L8 6M16 2L16 6M3 10L21 10" },
             ],
         }
     }

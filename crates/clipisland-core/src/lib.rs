@@ -1,3 +1,4 @@
+pub mod calendar;
 pub mod config;
 pub mod desktop_zones;
 pub mod diagnostics;
@@ -638,6 +639,59 @@ impl ClipIslandEngine {
             .join(format!("clipisland-img-{ts}-{short_id}.jpg"));
         std::fs::write(&dest, jpg)?;
         Ok(dest)
+    }
+
+    pub fn add_day_tag(&self, day_key: &str, tag: &str) -> Result<bool> {
+        self.storage
+            .add_day_tag(day_key, tag, Utc::now().timestamp_millis())
+    }
+
+    pub fn remove_day_tag(&self, day_key: &str, tag: &str) -> Result<bool> {
+        self.storage.remove_day_tag(day_key, tag)
+    }
+
+    pub fn toggle_day_tag(&self, day_key: &str, tag: &str) -> Result<bool> {
+        self.storage
+            .toggle_day_tag(day_key, tag, Utc::now().timestamp_millis())
+    }
+
+    pub fn list_day_tags(&self, day_key: &str) -> Result<Vec<String>> {
+        self.storage.list_day_tags(day_key)
+    }
+
+    pub fn calendar_month_summaries(
+        &self,
+        year: i32,
+        month: u32,
+    ) -> Result<std::collections::HashMap<String, crate::calendar::CalendarDaySummary>> {
+        self.storage.calendar_month_summaries(year, month)
+    }
+
+    pub fn calendar_day_digest(
+        &self,
+        year: i32,
+        month: u32,
+        day: u32,
+    ) -> Result<crate::calendar::DayContextDigest> {
+        let mut digest = self.storage.calendar_day_digest(year, month, day)?;
+        if self.config.privacy.mask_by_default {
+            for h in &mut digest.highlights {
+                if h.snippet.trim().is_empty() {
+                    h.snippet = "剪贴板记录".into();
+                }
+            }
+        }
+        Ok(digest)
+    }
+
+    pub fn build_nightly_digest_for_day(
+        &self,
+        year: i32,
+        month: u32,
+        day: u32,
+    ) -> Result<crate::calendar::NightlyDigestNotification> {
+        let digest = self.calendar_day_digest(year, month, day)?;
+        Ok(crate::calendar::build_nightly_digest_notification(&digest))
     }
 
     pub fn create_backup(&self) -> Result<PathBuf> {
@@ -1384,5 +1438,63 @@ mod tests {
         let cleaned = engine.clean_broken_file_items().unwrap();
         assert_eq!(cleaned.deleted_ids, vec![fi_temp.id]);
         assert!(engine.get_raw_item(&fi_pin.id).is_ok());
+    }
+
+    #[test]
+    fn phase2_calendar_timeline_day_tags_and_nightly_digest() {
+        use crate::calendar::{format_day_key, local_hour_bounds_ms};
+
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+        let (y, m, d) = (2026, 12, 30);
+        let key = format_day_key(y, m, d);
+        let (h10, _) = local_hour_bounds_ms(y, m, d, 10);
+        let (h15, _) = local_hour_bounds_ms(y, m, d, 15);
+
+        let a = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("上午客户需求纪要：支持日历时间轴".into()),
+                captured_at_ms: h10 + 120_000,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        engine.set_favorite(&a.id, true).unwrap();
+
+        let _b = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("https://github.com/xiaomaolu/clipisland".into()),
+                captured_at_ms: h15 + 60_000,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+
+        assert!(engine.toggle_day_tag(&key, "项目A").unwrap());
+        assert!(engine.toggle_day_tag(&key, "客户X").unwrap());
+        assert_eq!(engine.list_day_tags(&key).unwrap(), vec!["项目A", "客户X"]);
+
+        let month_map = engine.calendar_month_summaries(y, m).unwrap();
+        let day_sum = month_map.get(&key).expect("day summary present");
+        assert_eq!(day_sum.total_count, 2);
+        assert_eq!(day_sum.text_count, 1);
+        assert_eq!(day_sum.link_count, 1);
+        assert_eq!(day_sum.tags, vec!["项目A", "客户X"]);
+
+        let digest = engine.calendar_day_digest(y, m, d).unwrap();
+        assert_eq!(digest.total_count, 2);
+        assert_eq!(digest.hours[10].count, 1);
+        assert_eq!(digest.hours[15].count, 1);
+        assert!(digest.narrative.contains("上午"));
+        assert!(digest.narrative.contains("下午"));
+
+        let nightly = engine.build_nightly_digest_for_day(y, m, d).unwrap();
+        assert!(nightly.has_content);
+        assert!(nightly.title.contains("#项目A"));
+        assert!(nightly.body.contains("上午客户需求纪要"));
+
+        // Toggle off a tag
+        assert!(!engine.toggle_day_tag(&key, "项目A").unwrap());
+        assert_eq!(engine.list_day_tags(&key).unwrap(), vec!["客户X"]);
     }
 }

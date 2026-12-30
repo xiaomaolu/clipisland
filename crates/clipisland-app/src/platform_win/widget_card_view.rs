@@ -7,13 +7,17 @@
 use crate::platform_win::d2d_kit;
 use crate::platform_win::element_art::draw_element_art;
 use crate::platform_win::typography::TypographyContext;
-use crate::platform_win::{net_monitor, sys_monitor, weather_monitor};
+use crate::platform_win::{island_window, net_monitor, sys_monitor, weather_monitor};
+use clipisland_core::calendar::{
+    build_month_grid, format_day_key, today_local_ymd, weekday_cn, CalendarDaySummary,
+};
 use clipisland_core::widgets::{
     format_data_size, format_speed_rate, hex_to_rgba, network_content_top, network_section_weights,
     DesktopWidgetConfig, LatencyDisplay, LossDisplay, TrafficMode, WidgetKind, NET_SECTION_CHART,
     NET_SECTION_INFO, NET_SECTION_LATENCY, NET_SECTION_LOSS, NET_SECTION_SPEED,
     NET_SECTION_TRAFFIC, NETWORK_BOTTOM_MARGIN, NETWORK_SECTION_GAP,
 };
+use std::collections::HashMap;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
@@ -28,6 +32,36 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
+
+#[derive(Debug, Clone)]
+pub struct CalendarCardLive {
+    pub view_year: i32,
+    pub view_month: u32,
+    pub sel_year: i32,
+    pub sel_month: u32,
+    pub sel_day: u32,
+    pub month_summaries: HashMap<String, CalendarDaySummary>,
+    pub sel_total_count: usize,
+    pub sel_tags: Vec<String>,
+    pub sel_narrative: String,
+}
+
+impl Default for CalendarCardLive {
+    fn default() -> Self {
+        let (y, m, d) = today_local_ymd();
+        Self {
+            view_year: y,
+            view_month: m,
+            sel_year: y,
+            sel_month: m,
+            sel_day: d,
+            month_summaries: HashMap::new(),
+            sel_total_count: 0,
+            sel_tags: Vec::new(),
+            sel_narrative: "当天暂无剪贴板记录".into(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CardLiveData {
@@ -47,9 +81,11 @@ pub struct CardLiveData {
     pub sys: sys_monitor::SystemSnapshot,
     /// Live weather snapshot (for Weather cards).
     pub weather: weather_monitor::WeatherSnapshot,
+    /// Live local clipboard timeline calendar snapshot (for Calendar cards).
+    pub calendar: CalendarCardLive,
 }
 
-/// Builds live data for a card from the shared network/system/weather caches.
+/// Builds live data for a card from the shared network/system/weather/calendar caches.
 pub fn live_data_for(cfg: &DesktopWidgetConfig) -> CardLiveData {
     match cfg.kind {
         WidgetKind::Network => {
@@ -74,6 +110,13 @@ pub fn live_data_for(cfg: &DesktopWidgetConfig) -> CardLiveData {
             weather: weather_monitor::snapshot(&cfg.weather_city, HWND::default()),
             ..Default::default()
         },
+        WidgetKind::Calendar => {
+            let (y, m, d) = today_local_ymd();
+            CardLiveData {
+                calendar: island_window::calendar_card_live_snapshot(y, m, (y, m, d)),
+                ..Default::default()
+            }
+        }
         WidgetKind::Text | WidgetKind::StickyNote => CardLiveData::default(),
     }
 }
@@ -1048,7 +1091,7 @@ pub unsafe fn draw_card_ex(
     let plan = compute_layout(cfg);
     let cl = ox + plan.content_left;
     let cr = ox + plan.content_right;
-    let has_header = !cfg.title.trim().is_empty();
+    let has_header = !cfg.title.trim().is_empty() && !cfg.kind.is_calendar();
     // Clean pure-typography header band (zero decorative bars or status dots).
     if has_header {
         let title_top = oy + 19.0;
@@ -1269,6 +1312,22 @@ pub unsafe fn draw_card_ex(
         }
         WidgetKind::SystemMonitor => {
             draw_system_monitor_card(rt, typo, cfg, &live.sys, cl, oy + network_content_top(cfg), cr, oy + card_h - 14.0, bg_col, accent, text_col, title_col, opacity, !has_header);
+        }
+        WidgetKind::Calendar => {
+            draw_calendar_card(
+                rt,
+                typo,
+                cfg,
+                &live.calendar,
+                ox,
+                oy,
+                bg_col,
+                accent,
+                text_col,
+                title_col,
+                hairline_col,
+                opacity,
+            );
         }
     }
 }
@@ -1957,6 +2016,351 @@ unsafe fn draw_system_monitor_card(
                 draw_text(rt, &sf, &u_txt, rect(l, fy, r, fy + fh), &bm, 1);
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarCardHit {
+    PrevMonth,
+    NextMonth,
+    AddTag,
+    DayCell(i32, u32, u32),
+    OpenTimeline,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CalendarCardGeom {
+    pad_x: f32,
+    hdr_top: f32,
+    prev_rect: (f32, f32, f32, f32),
+    next_rect: (f32, f32, f32, f32),
+    add_rect: (f32, f32, f32, f32),
+    wk_top: f32,
+    grid_top: f32,
+    cell_w: f32,
+    cell_h: f32,
+    grid_bot: f32,
+    footer_top: f32,
+}
+
+fn calendar_card_geom(card_w: f32, card_h: f32) -> CalendarCardGeom {
+    let pad_x = 16.0f32.min(card_w * 0.08);
+    let inner_w = (card_w - pad_x * 2.0).max(120.0);
+    let hdr_top = 14.0f32;
+    let btn_y0 = hdr_top + 1.0;
+    let btn_y1 = hdr_top + 25.0;
+    let prev_x0 = (pad_x + 96.0).min(card_w - pad_x - 76.0).max(pad_x + 68.0);
+    let prev_rect = (prev_x0, btn_y0, prev_x0 + 22.0, btn_y1);
+    let next_rect = (prev_x0 + 24.0, btn_y0, prev_x0 + 46.0, btn_y1);
+    let add_rect = (card_w - pad_x - 24.0, btn_y0, card_w - pad_x, btn_y1);
+
+    let wk_top = hdr_top + 32.0;
+    let grid_top = wk_top + 20.0;
+    let footer_h = if card_h >= 300.0 { 66.0 } else { 44.0 };
+    let grid_h = (card_h - grid_top - footer_h - 10.0).max(114.0);
+    let cell_w = inner_w / 7.0;
+    let cell_h = grid_h / 6.0;
+    let grid_bot = grid_top + cell_h * 6.0;
+    let footer_top = grid_bot + 8.0;
+    CalendarCardGeom {
+        pad_x,
+        hdr_top,
+        prev_rect,
+        next_rect,
+        add_rect,
+        wk_top,
+        grid_top,
+        cell_w,
+        cell_h,
+        grid_bot,
+        footer_top,
+    }
+}
+
+#[inline]
+fn pt_in_box(px: f32, py: f32, b: (f32, f32, f32, f32)) -> bool {
+    px >= b.0 && px <= b.2 && py >= b.1 && py <= b.3
+}
+
+/// Shared hit-tester for Desktop Calendar Card controls (month arrows, `+` tag button,
+/// 6x7 day grid cells, and bottom summary bar to jump into Dynamic Island timeline).
+pub fn calendar_card_hit(
+    cfg: &DesktopWidgetConfig,
+    view_year: i32,
+    view_month: u32,
+    lx: f32,
+    ly: f32,
+) -> Option<CalendarCardHit> {
+    if !cfg.kind.is_calendar() {
+        return None;
+    }
+    let w = cfg.width as f32;
+    let h = cfg.height as f32;
+    if lx < 0.0 || ly < 0.0 || lx > w || ly > h {
+        return None;
+    }
+    let g = calendar_card_geom(w, h);
+    if pt_in_box(lx, ly, g.prev_rect) {
+        return Some(CalendarCardHit::PrevMonth);
+    }
+    if pt_in_box(lx, ly, g.next_rect) {
+        return Some(CalendarCardHit::NextMonth);
+    }
+    if pt_in_box(lx, ly, g.add_rect) {
+        return Some(CalendarCardHit::AddTag);
+    }
+    if lx >= g.pad_x
+        && lx < g.pad_x + g.cell_w * 7.0
+        && ly >= g.grid_top
+        && ly < g.grid_bot
+    {
+        let col = (((lx - g.pad_x) / g.cell_w).floor() as usize).min(6);
+        let row = (((ly - g.grid_top) / g.cell_h).floor() as usize).min(5);
+        let idx = row * 7 + col;
+        let cells = build_month_grid(view_year, view_month, today_local_ymd());
+        if let Some(cell) = cells.get(idx) {
+            return Some(CalendarCardHit::DayCell(cell.year, cell.month, cell.day));
+        }
+    }
+    if ly >= g.footer_top && ly <= h - 6.0 && lx >= g.pad_x && lx <= w - g.pad_x {
+        return Some(CalendarCardHit::OpenTimeline);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_calendar_card(
+    rt: &ID2D1RenderTarget,
+    typo: &TypographyContext,
+    cfg: &DesktopWidgetConfig,
+    cal: &CalendarCardLive,
+    ox: f32,
+    oy: f32,
+    bg_col: [f32; 4],
+    accent: [f32; 4],
+    text_col: [f32; 4],
+    title_col: [f32; 4],
+    hairline_col: [f32; 4],
+    opacity: f32,
+) {
+    let card_w = cfg.width as f32;
+    let card_h = cfg.height as f32;
+    let g = calendar_card_geom(card_w, card_h);
+    let light = is_light_bg(bg_col);
+
+    let muted_col = [title_col[0], title_col[1], title_col[2], title_col[3] * 0.85];
+    let dim_col = [title_col[0], title_col[1], title_col[2], title_col[3] * 0.45];
+    let sel_fill = [accent[0], accent[1], accent[2], if light { 0.14 } else { 0.24 } * opacity];
+    let sel_border = [accent[0], accent[1], accent[2], 0.72 * opacity];
+    let tag_dot_col = [0.95, 0.55, 0.16, 0.92 * opacity];
+
+    let Some(b_txt) = mk_brush(rt, text_col) else { return };
+    let Some(b_muted) = mk_brush(rt, muted_col) else { return };
+    let Some(b_dim) = mk_brush(rt, dim_col) else { return };
+    let Some(b_acc) = mk_brush(rt, accent) else { return };
+    let Some(b_sel_fill) = mk_brush(rt, sel_fill) else { return };
+    let Some(b_sel_bd) = mk_brush(rt, sel_border) else { return };
+    let Some(b_tag_dot) = mk_brush(rt, tag_dot_col) else { return };
+
+    // 1. Header: `2026年12月   <  >   +`
+    let month_title = format!("{}年{}月", cal.view_year, cal.view_month);
+    if let Ok(hf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0) {
+        let _ = hf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = hf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_text(
+            rt,
+            &hf,
+            &month_title,
+            rect(ox + g.pad_x, oy + g.hdr_top, ox + g.prev_rect.0 - 2.0, oy + g.hdr_top + 26.0),
+            &b_txt,
+            0,
+        );
+    }
+    if let Ok(bf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 13.5) {
+        let _ = bf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = bf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_text(
+            rt,
+            &bf,
+            "‹",
+            rect(ox + g.prev_rect.0, oy + g.prev_rect.1, ox + g.prev_rect.2, oy + g.prev_rect.3),
+            &b_muted,
+            2,
+        );
+        draw_text(
+            rt,
+            &bf,
+            "›",
+            rect(ox + g.next_rect.0, oy + g.next_rect.1, ox + g.next_rect.2, oy + g.next_rect.3),
+            &b_muted,
+            2,
+        );
+        draw_text(
+            rt,
+            &bf,
+            "+",
+            rect(ox + g.add_rect.0, oy + g.add_rect.1, ox + g.add_rect.2, oy + g.add_rect.3),
+            &b_txt,
+            2,
+        );
+    }
+
+    // 2. Weekday strip: 一 二 三 四 五 六 日 (Monday first)
+    let weekdays = ["一", "二", "三", "四", "五", "六", "日"];
+    if let Ok(wf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 11.0) {
+        let _ = wf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = wf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        for (i, wk) in weekdays.iter().enumerate() {
+            let x0 = ox + g.pad_x + i as f32 * g.cell_w;
+            draw_text(rt, &wf, wk, rect(x0, oy + g.wk_top, x0 + g.cell_w, oy + g.wk_top + 18.0), &b_muted, 2);
+        }
+    }
+
+    // 3. 6x7 Month Grid
+    let today = today_local_ymd();
+    let cells = build_month_grid(cal.view_year, cal.view_month, today);
+    let sel_key = format_day_key(cal.sel_year, cal.sel_month, cal.sel_day);
+    let num_fmt = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5).ok();
+    let sub_fmt = ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 9.0).ok();
+    if let Some(ref f) = num_fmt {
+        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    if let Some(ref f) = sub_fmt {
+        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    for (idx, cell) in cells.iter().enumerate() {
+        let col = (idx % 7) as f32;
+        let row = (idx / 7) as f32;
+        let x0 = ox + g.pad_x + col * g.cell_w;
+        let y0 = oy + g.grid_top + row * g.cell_h;
+        let is_selected = cell.day_key == sel_key;
+        let sum = cal.month_summaries.get(&cell.day_key);
+        let count = sum.map(|s| s.total_count).unwrap_or(0);
+        let first_tag = sum.and_then(|s| s.tags.first()).map(String::as_str);
+
+        if is_selected {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect(x0 + 2.0, y0 + 1.5, x0 + g.cell_w - 2.0, y0 + g.cell_h - 1.5),
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            rt.FillRoundedRectangle(&rr, &b_sel_fill);
+            rt.DrawRoundedRectangle(&rr, &b_sel_bd, 1.15, None);
+        } else if cell.is_today {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect(x0 + 2.0, y0 + 1.5, x0 + g.cell_w - 2.0, y0 + g.cell_h - 1.5),
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            rt.DrawRoundedRectangle(&rr, &b_sel_bd, 0.9, None);
+        }
+
+        let day_brush = if is_selected || cell.is_today {
+            &b_acc
+        } else if cell.in_current_month {
+            &b_txt
+        } else {
+            &b_dim
+        };
+        if let Some(ref nf) = num_fmt {
+            let d_str = format!("{}", cell.day);
+            let num_h = (g.cell_h * 0.56).max(14.0);
+            draw_text(rt, nf, &d_str, rect(x0, y0 + 2.0, x0 + g.cell_w, y0 + 2.0 + num_h), day_brush, 2);
+        }
+
+        // Subtle sub-label under day number: first tag or activity count (e.g., `12条`)
+        if let Some(ref sf) = sub_fmt {
+            let sub_top = y0 + (g.cell_h * 0.54).max(16.0);
+            let sub_bot = y0 + g.cell_h - 2.0;
+            if sub_bot > sub_top + 6.0 {
+                if let Some(tag) = first_tag {
+                    let short: String = tag.chars().take(3).collect();
+                    draw_text(rt, sf, &short, rect(x0 + 1.0, sub_top, x0 + g.cell_w - 1.0, sub_bot), &b_acc, 2);
+                } else if count > 0 {
+                    let c_str = format!("{count}条");
+                    let c_brush = if is_selected { &b_acc } else if cell.in_current_month { &b_muted } else { &b_dim };
+                    draw_text(rt, sf, &c_str, rect(x0 + 1.0, sub_top, x0 + g.cell_w - 1.0, sub_bot), c_brush, 2);
+                }
+            }
+        }
+        if first_tag.is_some() {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(x0 + g.cell_w - 6.5, y0 + 6.5),
+                    radiusX: 2.2,
+                    radiusY: 2.2,
+                },
+                &b_tag_dot,
+            );
+        }
+    }
+
+    // 4. Bottom context strip (date + weekday + tags + narrative)
+    if let Some(b_hair) = mk_brush(rt, hairline_col) {
+        rt.DrawLine(
+            pt(ox + g.pad_x, oy + g.footer_top - 4.0),
+            pt(ox + card_w - g.pad_x, oy + g.footer_top - 4.0),
+            &b_hair,
+            1.0,
+            None,
+        );
+    }
+    let is_sel_today = (cal.sel_year, cal.sel_month, cal.sel_day) == today;
+    let wk = weekday_cn(cal.sel_year, cal.sel_month, cal.sel_day);
+    let mut date_line = format!(
+        "{}月{}日 {}{}",
+        cal.sel_month,
+        cal.sel_day,
+        wk,
+        if is_sel_today { " · 今天" } else { "" }
+    );
+    if !cal.sel_tags.is_empty() {
+        let tags_str = cal
+            .sel_tags
+            .iter()
+            .take(2)
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        date_line.push_str("  ");
+        date_line.push_str(&tags_str);
+    }
+    if let Ok(df) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5) {
+        let _ = df.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = df.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        draw_text(
+            rt,
+            &df,
+            &date_line,
+            rect(ox + g.pad_x, oy + g.footer_top + 2.0, ox + card_w - g.pad_x, oy + g.footer_top + 20.0),
+            &b_txt,
+            0,
+        );
+    }
+    if let Ok(nf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 10.5) {
+        let _ = nf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = nf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        let sub = if cal.sel_total_count > 0 {
+            format!("{}条 · {}", cal.sel_total_count, cal.sel_narrative)
+        } else {
+            "当天暂无记录 · 双击查看时间轴".to_string()
+        };
+        draw_text(
+            rt,
+            &nf,
+            &sub,
+            rect(
+                ox + g.pad_x,
+                oy + g.footer_top + 24.0,
+                ox + card_w - g.pad_x,
+                (oy + card_h - 8.0).max(oy + g.footer_top + 40.0),
+            ),
+            &b_muted,
+            0,
+        );
     }
 }
 

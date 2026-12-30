@@ -72,11 +72,16 @@ use crate::platform_win::updater::{
     apply_staged_update, UpdateEvent, UpdateWorker, WM_UPDATE_EVENT,
 };
 use crate::platform_win::weather_monitor::{self, WM_WEATHER_UPDATED};
+use crate::platform_win::widget_card_view::CalendarCardLive;
 use crate::platform_win::widget_detail_view;
 use crate::ui_model::{
     format_bytes, format_relative_time, friendly_app_name, lerp,
     local_today_midnight_ms, FilterTab, HoverTarget, IslandUiModel, IslandView, NotifFilter,
     RowAction, ThemePalette, UiRadius,
+};
+use clipisland_core::calendar::{
+    build_month_grid, format_day_key, format_local_hhmm, parse_day_key, today_local_ymd,
+    weekday_cn, DayPart, PRESET_DAY_TAGS,
 };
 use clipisland_core::config::{AppConfig, IslandPillMode};
 use clipisland_core::desktop_zones::DesktopZoneConfig;
@@ -172,6 +177,10 @@ enum PendingPopupMenu {
     ClipboardClear,
     ClipboardContext {
         idx: usize,
+        anchor: Option<POINT>,
+    },
+    CalendarTagMenu {
+        day_key: String,
         anchor: Option<POINT>,
     },
     ShelfContext(usize),
@@ -347,6 +356,7 @@ struct AppRuntime {
     popup_menu_active: bool,
     drag_candidate: Option<DragCandidate>,
     preview_pan_drag: Option<(f32, f32)>,
+    last_nightly_digest_day: Option<String>,
     last_panel_ox: f32,
     last_panel_screen_rect: RECT,
     cached_blob_bytes: u64,
@@ -503,6 +513,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             popup_menu_active: false,
             drag_candidate: None,
             preview_pan_drag: None,
+            last_nightly_digest_day: None,
             last_panel_ox: IslandUiModel::SHADOW_PAD_X as f32,
             last_panel_screen_rect: RECT::default(),
             cached_blob_bytes: 0,
@@ -880,12 +891,105 @@ fn stop_anim_timer(rt: &mut AppRuntime) {
     }
 }
 
+const NIGHTLY_DIGEST_APP_NAME: &str = "布吉岛今日复盘";
+
+fn refresh_calendar_data(rt: &mut AppRuntime) {
+    if let Ok(map) = rt
+        .engine
+        .calendar_month_summaries(rt.ui.cal_grid_year, rt.ui.cal_grid_month)
+    {
+        rt.ui.cal_month_summaries = map;
+    }
+    if let Ok(digest) = rt
+        .engine
+        .calendar_day_digest(rt.ui.cal_year, rt.ui.cal_month, rt.ui.cal_day)
+    {
+        rt.ui.cal_day_digest = Some(digest);
+    }
+}
+
 fn refresh_list(rt: &mut AppRuntime) {
+    if rt.ui.is_calendar_view() {
+        refresh_calendar_data(rt);
+    }
     if let Ok(page) = rt.engine.list(&rt.ui.to_list_query()) {
         rt.ui.replace_results(page.items, page.total);
         refresh_preview_data(rt);
         if rt.ui.needs_visual_settle() {
             ensure_anim_timer(rt);
+        }
+    }
+}
+
+fn open_calendar_day_in_island(rt: &mut AppRuntime, year: i32, month: u32, day: u32) {
+    set_preview_open(rt, false);
+    rt.ui.clear_batch();
+    rt.ui.active_view = IslandView::Calendar;
+    rt.ui.search_clear();
+    rt.ui.set_calendar_date(year, month, day);
+    rt.ui.anim.sel_y_initialized = false;
+    rt.ui.anim.sel_x_initialized = false;
+    rt.ui.anim.clear_refill();
+    rt.ui.anim.scroll_visual_initialized = false;
+    if rt.ui.visibility == IslandVisibility::Expanded {
+        restart_results(rt);
+        render_and_present(rt);
+        unsafe {
+            let _ = SetForegroundWindow(rt.hwnd);
+        }
+    } else {
+        expand_island(rt, true);
+    }
+}
+
+fn trigger_nightly_digest_notification(
+    rt: &mut AppRuntime,
+    year: i32,
+    month: u32,
+    day: u32,
+    manual: bool,
+) {
+    let Ok(nightly) = rt.engine.build_nightly_digest_for_day(year, month, day) else {
+        return;
+    };
+    if !manual && !nightly.has_content {
+        return;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let sample = rt.notif_feed.push_local(
+        NIGHTLY_DIGEST_APP_NAME,
+        &nightly.title,
+        &nightly.body,
+        now_ms,
+    );
+    rt.last_nightly_digest_day = Some(nightly.day_key.clone());
+    refresh_notifications_view(rt);
+    if rt.ui.visibility == IslandVisibility::Expanded {
+        rt.ui.toast_message = Some(format!("已推送{}晚间复盘到通知中心", nightly.day_key));
+        render_and_present(rt);
+    } else {
+        trigger_notif_banner(rt, sample);
+    }
+}
+
+/// Piggybacks on the 5-minute backup timer (zero extra polling): once local time reaches >= 20:00,
+/// sends at most one privacy-safe nightly context digest citing today's tags & highlights.
+fn maybe_auto_nightly_digest(rt: &mut AppRuntime) {
+    if !rt.engine.config().notifications.enabled {
+        return;
+    }
+    let now_local = chrono::Local::now();
+    if chrono::Timelike::hour(&now_local) < 20 {
+        return;
+    }
+    let (y, m, d) = today_local_ymd();
+    let key = format_day_key(y, m, d);
+    if rt.last_nightly_digest_day.as_deref() == Some(key.as_str()) {
+        return;
+    }
+    if let Ok(digest) = rt.engine.calendar_day_digest(y, m, d) {
+        if !digest.tags.is_empty() || digest.total_count >= 3 {
+            trigger_nightly_digest_notification(rt, y, m, d, false);
         }
     }
 }
@@ -1025,6 +1129,15 @@ fn trigger_notification_primary_action(
     from_banner: bool,
 ) -> Option<PendingPopupMenu> {
     rt.notif_feed.mark_read_ids(&notif.effective_ids());
+    if !force_copy_only && notif.app_name == NIGHTLY_DIGEST_APP_NAME {
+        if from_banner {
+            dismiss_notif_banner(rt);
+        }
+        refresh_notifications_view(rt);
+        let (y, m, d) = today_local_ymd();
+        open_calendar_day_in_island(rt, y, m, d);
+        return None;
+    }
     if notif.source_hwnd != 0 || notif.source_pid != 0 || notif.is_wechat_family() {
         rt.notif_feed.mark_shell_attention_read_for_window(
             notif.source_hwnd,
@@ -1232,7 +1345,7 @@ fn restart_results(rt: &mut AppRuntime) {
             rt.ui.anim.sel_y_initialized = false;
             refresh_shelf_view(rt);
         }
-        IslandView::Clipboard => {
+        IslandView::Clipboard | IslandView::Calendar => {
             rt.ui.reset_results();
             refresh_list(rt);
         }
@@ -1899,6 +2012,9 @@ fn run_pending_popup_menu(menu: PendingPopupMenu) {
         PendingPopupMenu::ClipboardContext { idx, anchor } => {
             run_clipboard_context_menu_deferred(idx, anchor)
         }
+        PendingPopupMenu::CalendarTagMenu { day_key, anchor } => {
+            run_calendar_tag_menu_deferred(&day_key, anchor)
+        }
         PendingPopupMenu::ShelfContext(idx) => run_shelf_context_menu_deferred(idx),
         PendingPopupMenu::ActivateNotification { .. } => {}
     }
@@ -1911,6 +2027,69 @@ fn run_pending_popup_menu(menu: PendingPopupMenu) {
             }
         }
     });
+}
+
+/// Direct2D popup menu for toggling context tags on a calendar day (`项目A` / `客户X` / `bug排查` / `发票资料` / `重点复盘`)
+/// and optionally pushing that day's nightly context digest notification.
+fn run_calendar_tag_menu_deferred(day_key: &str, anchor: Option<POINT>) {
+    const CMD_TAG_BASE: usize = 0x760;
+    const CMD_PUSH_DIGEST: usize = 0x780;
+
+    let snapshot = APP.with(|slot| {
+        let borrow = slot.borrow();
+        let rt = borrow.as_ref()?;
+        let tags = rt.engine.list_day_tags(day_key).unwrap_or_default();
+        Some((rt.hwnd, rt.ui.dark_mode, tags))
+    });
+    let Some((hwnd, dark_mode, existing)) = snapshot else {
+        return;
+    };
+
+    let mut entries: Vec<MenuEntry<'_>> = Vec::with_capacity(PRESET_DAY_TAGS.len() + 3);
+    for (i, tag) in PRESET_DAY_TAGS.iter().enumerate() {
+        let active = existing.iter().any(|t| t == tag);
+        entries.push(
+            MenuEntry::action(CMD_TAG_BASE + i, tag)
+                .with_checked(active)
+                .with_meta(if active { "已标记" } else { "" }),
+        );
+    }
+    entries.push(MenuEntry::Separator);
+    entries.push(
+        MenuEntry::action(CMD_PUSH_DIGEST, "推送当日复盘通知").with_icon(KubaiIcon::Bell),
+    );
+
+    let cmd = show_popup_menu(hwnd, anchor, dark_mode, false, &entries);
+    if cmd == 0 {
+        return;
+    }
+
+    let mut tags_changed = false;
+    APP.with(|slot| {
+        let Some(ref mut rt) = *slot.borrow_mut() else {
+            return;
+        };
+        if cmd == CMD_PUSH_DIGEST {
+            if let Some((y, m, d)) = parse_day_key(day_key) {
+                trigger_nightly_digest_notification(rt, y, m, d, true);
+            }
+        } else if cmd >= CMD_TAG_BASE && cmd < CMD_TAG_BASE + PRESET_DAY_TAGS.len() {
+            let tag = PRESET_DAY_TAGS[cmd - CMD_TAG_BASE];
+            if let Ok(added) = rt.engine.toggle_day_tag(day_key, tag) {
+                tags_changed = true;
+                refresh_calendar_data(rt);
+                rt.ui.toast_message = Some(if added {
+                    format!("已标记 #{tag}")
+                } else {
+                    format!("已移除 #{tag}")
+                });
+                render_and_present(rt);
+            }
+        }
+    });
+    if tags_changed {
+        desktop_widgets::refresh_calendar_cards();
+    }
 }
 
 /// Fast 60fps helper: returns friendly primary source app name, appending `+N` when a copy session
@@ -3303,6 +3482,75 @@ pub(super) fn open_desktop_zones_settings() {
     });
 }
 
+/// Live zero-polling snapshot for Desktop Calendar Cards (`WidgetKind::Calendar`).
+pub(super) fn calendar_card_live_snapshot(
+    view_year: i32,
+    view_month: u32,
+    sel_ymd: (i32, u32, u32),
+) -> CalendarCardLive {
+    let mut live = CalendarCardLive {
+        view_year,
+        view_month,
+        sel_year: sel_ymd.0,
+        sel_month: sel_ymd.1,
+        sel_day: sel_ymd.2,
+        ..Default::default()
+    };
+    APP.with(|slot| {
+        let Ok(borrow) = slot.try_borrow() else {
+            return;
+        };
+        let Some(ref rt) = *borrow else {
+            return;
+        };
+        if let Ok(map) = rt.engine.calendar_month_summaries(view_year, view_month) {
+            live.month_summaries = map;
+        }
+        if let Ok(digest) = rt.engine.calendar_day_digest(sel_ymd.0, sel_ymd.1, sel_ymd.2) {
+            live.sel_total_count = digest.total_count;
+            live.sel_tags = digest.tags;
+            live.sel_narrative = digest.narrative;
+        }
+    });
+    live
+}
+
+pub(super) fn calendar_day_tags_snapshot(day_key: &str) -> Vec<String> {
+    APP.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().and_then(|rt| rt.engine.list_day_tags(day_key).ok()))
+            .unwrap_or_default()
+    })
+}
+
+pub(super) fn toggle_calendar_day_tag_from_external(day_key: &str, tag: &str) {
+    APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return;
+        };
+        if rt.engine.toggle_day_tag(day_key, tag).is_ok() && rt.ui.is_calendar_view() {
+            refresh_calendar_data(rt);
+            render_and_present(rt);
+        }
+    });
+}
+
+pub(super) fn open_calendar_day_from_external(year: i32, month: u32, day: u32) {
+    APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return;
+        };
+        open_calendar_day_in_island(rt, year, month, day);
+    });
+}
+
 /// Adds files into the Top File Drop Shelf from another component (such as a Desktop Zone menu).
 pub(super) fn add_files_to_shelf_from_external(paths: Vec<PathBuf>) {
     APP.with(|slot| {
@@ -3355,6 +3603,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CAPTURE_READY => {
+            let mut committed = false;
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     if let Some(result) = rt.capture.receive(&mut rt.engine) {
@@ -3363,6 +3612,7 @@ unsafe extern "system" fn wnd_proc(
                             None => Ok(None),
                         }) {
                             Ok(Some(item)) => {
+                                committed = true;
                                 rt.ui.undo_banner_active = false;
                                 if item.item_type == ItemType::Image
                                     && rt.engine.config().performance.ocr_enabled
@@ -3380,6 +3630,9 @@ unsafe extern "system" fn wnd_proc(
                                     };
                                     trigger_pill_toast(rt, tag);
                                 } else {
+                                    if rt.ui.is_calendar_view() {
+                                        refresh_calendar_data(rt);
+                                    }
                                     let mut query = rt.ui.to_list_query();
                                     // Allow a newly inserted row without dropping the previous last selection.
                                     query.limit += 1;
@@ -3399,6 +3652,9 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             });
+            if committed {
+                desktop_widgets::refresh_calendar_cards();
+            }
             LRESULT(0)
         }
         WM_OCR_READY => {
@@ -4202,6 +4458,7 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             }));
                         }
+                        maybe_auto_nightly_digest(rt);
                     }
                 }
             });
@@ -4771,7 +5028,10 @@ unsafe extern "system" fn wnd_proc(
                                 render_and_present(rt);
                                 pending_popup = Some(PendingPopupMenu::ShelfContext(idx));
                             }
-                        } else if rt.ui.active_view == IslandView::Clipboard {
+                        } else if matches!(
+                            rt.ui.active_view,
+                            IslandView::Clipboard | IslandView::Calendar
+                        ) {
                             if let HoverTarget::Row(idx) | HoverTarget::RowAction(idx, _) =
                                 hit_test_hover(rt, px, y)
                             {
@@ -4966,7 +5226,10 @@ unsafe extern "system" fn wnd_proc(
                             }
                             return;
                         }
-                        if rt.ui.active_view == IslandView::Clipboard {
+                        if matches!(
+                            rt.ui.active_view,
+                            IslandView::Clipboard | IslandView::Calendar
+                        ) {
                             if vk == VK_RETURN.0 && !rt.ui.items.is_empty() {
                                 let idx = rt.ui.selected_index.min(rt.ui.items.len() - 1);
                                 let anchor = compute_item_menu_anchor(rt, idx);
@@ -5167,7 +5430,19 @@ unsafe extern "system" fn wnd_proc(
                     }
 
                     if vk == VK_TAB.0 {
-                        rt.ui.cycle_filter(if shift { -1 } else { 1 });
+                        if rt.ui.is_calendar_view() {
+                            let cur = DayPart::ALL
+                                .iter()
+                                .position(|p| *p == rt.ui.cal_day_part)
+                                .unwrap_or(0) as isize;
+                            let next = (cur + if shift { -1 } else { 1 })
+                                .rem_euclid(DayPart::ALL.len() as isize)
+                                as usize;
+                            rt.ui.cal_day_part = DayPart::ALL[next];
+                            rt.ui.cal_selected_hour = None;
+                        } else {
+                            rt.ui.cycle_filter(if shift { -1 } else { 1 });
+                        }
                         restart_results(rt);
                         render_and_present(rt);
                     } else if vk == VK_ESCAPE.0 {
@@ -5178,12 +5453,27 @@ unsafe extern "system" fn wnd_proc(
                             rt.ui.caret_visible = true;
                             restart_results(rt);
                             render_and_present(rt);
+                        } else if rt.ui.is_calendar_view()
+                            && (rt.ui.cal_selected_hour.is_some()
+                                || rt.ui.cal_day_part != DayPart::All)
+                        {
+                            rt.ui.cal_selected_hour = None;
+                            rt.ui.cal_day_part = DayPart::All;
+                            restart_results(rt);
+                            render_and_present(rt);
+                        } else if rt.ui.is_calendar_view() && rt.ui.cal_show_month_grid {
+                            rt.ui.cal_show_month_grid = false;
+                            render_and_present(rt);
                         } else if rt.ui.batch_mode {
                             rt.ui.clear_batch();
                             render_and_present(rt);
                         } else {
                             collapse_to_pill(rt);
                         }
+                    } else if rt.ui.is_calendar_view() && (vk == VK_LEFT.0 || vk == VK_RIGHT.0) {
+                        rt.ui.shift_calendar_day(if vk == VK_LEFT.0 { -1 } else { 1 });
+                        restart_results(rt);
+                        render_and_present(rt);
                     } else if vk == VK_DOWN.0 || vk == VK_RIGHT.0 {
                         load_more(rt, 1);
                         rt.ui.move_selection(1);
@@ -5321,6 +5611,218 @@ fn to_island_local_x(rt: &AppRuntime, lx: f32) -> f32 {
     lx + IslandUiModel::SHADOW_PAD_X as f32 - rt.last_panel_ox
 }
 
+#[derive(Clone, Copy)]
+struct CalendarGridGeom {
+    left: f32,
+    top: f32,
+    prev_month: (f32, f32, f32, f32),
+    next_month: (f32, f32, f32, f32),
+    wk_top: f32,
+    cells_top: f32,
+    cell_w: f32,
+    cell_h: f32,
+}
+
+struct CalendarIslandGeom {
+    date_bar_top: f32,
+    prev_day: (f32, f32, f32, f32),
+    date_text: (f32, f32, f32, f32),
+    next_day: (f32, f32, f32, f32),
+    today_btn: (f32, f32, f32, f32),
+    toggle_grid_btn: Option<(f32, f32, f32, f32)>,
+    tag_add_btn: (f32, f32, f32, f32),
+    nightly_btn: (f32, f32, f32, f32),
+    day_parts: [(f32, f32, f32, f32); 4],
+    hour_bar_area: (f32, f32, f32, f32),
+    month_grid: Option<CalendarGridGeom>,
+    list_left: f32,
+    list_right: f32,
+    list_top: f32,
+    list_bottom: f32,
+    row_h: f32,
+}
+
+#[inline]
+fn hit_box(x: f32, y: f32, b: (f32, f32, f32, f32)) -> bool {
+    x >= b.0 && x <= b.2 && y >= b.1 && y <= b.3
+}
+
+fn calendar_island_geom(ui: &IslandUiModel, paused: bool, fs: bool) -> CalendarIslandGeom {
+    let (ew, eh) = ui.expanded_size();
+    let horiz = ui.is_horizontal();
+    let tb = ui.toolbar_top_y(paused, fs);
+
+    let prev_day = (12.0, tb + 5.0, 34.0, tb + 31.0);
+    let date_r = if horiz { 166.0 } else { 142.0 };
+    let date_text = (34.0, tb + 5.0, date_r, tb + 31.0);
+    let next_day = (date_r, tb + 5.0, date_r + 22.0, tb + 31.0);
+    let today_btn = (date_r + 28.0, tb + 6.0, date_r + 64.0, tb + 30.0);
+    let toggle_grid_btn = if horiz {
+        None
+    } else {
+        Some((date_r + 70.0, tb + 6.0, date_r + 114.0, tb + 30.0))
+    };
+    let nightly_btn = (ew - 58.0, tb + 6.0, ew - 12.0, tb + 30.0);
+    let tag_add_btn = (ew - 114.0, tb + 6.0, ew - 62.0, tb + 30.0);
+
+    let dp_x0 = if horiz {
+        IslandUiModel::CAL_HORIZ_SIDEBAR_W + 6.0
+    } else {
+        12.0
+    };
+    let dp_y0 = if horiz { tb + 39.0 } else { tb + 38.0 };
+    let mut day_parts = [(0.0, 0.0, 0.0, 0.0); 4];
+    for (i, slot) in day_parts.iter_mut().enumerate() {
+        let l = dp_x0 + i as f32 * 42.0;
+        *slot = (l, dp_y0, l + 38.0, dp_y0 + 20.0);
+    }
+
+    let hour_bar_area = if horiz {
+        (dp_x0 + 174.0, tb + 39.0, ew - 12.0, tb + 59.0)
+    } else {
+        (12.0, tb + 62.0, ew - 12.0, tb + 80.0)
+    };
+
+    let list_bottom = eh - IslandUiModel::FOOTER_HEIGHT;
+    let month_grid = if horiz || ui.cal_show_month_grid {
+        let (gl, gt, gr, gb) = if horiz {
+            (
+                10.0,
+                tb + IslandUiModel::CAL_DATE_BAR_H + 2.0,
+                IslandUiModel::CAL_HORIZ_SIDEBAR_W - 6.0,
+                list_bottom - 4.0,
+            )
+        } else {
+            (
+                12.0,
+                tb + IslandUiModel::CAL_DATE_BAR_H + IslandUiModel::CAL_HOUR_BAR_H + 2.0,
+                ew - 12.0,
+                tb + IslandUiModel::CAL_DATE_BAR_H
+                    + IslandUiModel::CAL_HOUR_BAR_H
+                    + IslandUiModel::CAL_MONTH_GRID_H
+                    - 4.0,
+            )
+        };
+        let prev_month = (gr - 46.0, gt + 1.0, gr - 25.0, gt + 21.0);
+        let next_month = (gr - 23.0, gt + 1.0, gr - 2.0, gt + 21.0);
+        let wk_top = gt + 22.0;
+        let cells_top = wk_top + 16.0;
+        let cell_w = ((gr - gl) / 7.0).max(16.0);
+        let cell_h = ((gb - cells_top) / 6.0).max(16.0);
+        Some(CalendarGridGeom {
+            left: gl,
+            top: gt,
+            prev_month,
+            next_month,
+            wk_top,
+            cells_top,
+            cell_w,
+            cell_h,
+        })
+    } else {
+        None
+    };
+
+    CalendarIslandGeom {
+        date_bar_top: tb,
+        prev_day,
+        date_text,
+        next_day,
+        today_btn,
+        toggle_grid_btn,
+        tag_add_btn,
+        nightly_btn,
+        day_parts,
+        hour_bar_area,
+        month_grid,
+        list_left: if horiz {
+            IslandUiModel::CAL_HORIZ_SIDEBAR_W + 4.0
+        } else {
+            8.0
+        },
+        list_right: ew - 8.0,
+        list_top: ui.list_top_y(paused, fs),
+        list_bottom,
+        row_h: ui.active_row_height(),
+    }
+}
+
+fn hit_test_calendar(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
+    let paused = rt.engine.is_paused();
+    let fs = rt.engine.runtime_state().fullscreen_detected;
+    let g = calendar_island_geom(&rt.ui, paused, fs);
+    if hit_box(x, y, g.prev_day) {
+        return HoverTarget::CalPrevDay;
+    }
+    if hit_box(x, y, g.next_day) {
+        return HoverTarget::CalNextDay;
+    }
+    if hit_box(x, y, g.today_btn) {
+        return HoverTarget::CalToday;
+    }
+    if let Some(tg) = g.toggle_grid_btn {
+        if hit_box(x, y, tg) {
+            return HoverTarget::CalToggleGrid;
+        }
+    }
+    if hit_box(x, y, g.tag_add_btn) {
+        return HoverTarget::CalTagAdd;
+    }
+    if hit_box(x, y, g.nightly_btn) {
+        return HoverTarget::CalNightlyDigest;
+    }
+    for (i, dp) in g.day_parts.iter().enumerate() {
+        if hit_box(x, y, *dp) {
+            return HoverTarget::CalDayPart(i);
+        }
+    }
+    if hit_box(x, y, g.hour_bar_area) {
+        let span = (g.hour_bar_area.2 - g.hour_bar_area.0).max(24.0);
+        let h = (((x - g.hour_bar_area.0) / span) * 24.0).floor().clamp(0.0, 23.0) as u8;
+        return HoverTarget::CalHourBar(h);
+    }
+    if let Some(mg) = g.month_grid {
+        if hit_box(x, y, mg.prev_month) {
+            return HoverTarget::CalGridPrevMonth;
+        }
+        if hit_box(x, y, mg.next_month) {
+            return HoverTarget::CalGridNextMonth;
+        }
+        if x >= mg.left
+            && x < mg.left + mg.cell_w * 7.0
+            && y >= mg.cells_top
+            && y < mg.cells_top + mg.cell_h * 6.0
+        {
+            let col = (((x - mg.left) / mg.cell_w).floor() as usize).min(6);
+            let row = (((y - mg.cells_top) / mg.cell_h).floor() as usize).min(5);
+            return HoverTarget::CalGridCell(row * 7 + col);
+        }
+    }
+    if x >= g.list_left && x <= g.list_right && y >= g.list_top && y < g.list_bottom {
+        let row = ((y - g.list_top) / g.row_h).floor() as usize;
+        let idx = rt.ui.scroll_offset + row;
+        if idx < rt.ui.items.len() {
+            if !rt.ui.batch_mode {
+                let r = g.list_right;
+                if x >= r - 32.0 && x <= r - 6.0 {
+                    return HoverTarget::RowAction(idx, RowAction::Delete);
+                }
+                if x >= r - 60.0 && x <= r - 34.0 {
+                    return HoverTarget::RowAction(idx, RowAction::Favorite);
+                }
+                if x >= r - 88.0 && x <= r - 62.0 {
+                    return HoverTarget::RowAction(idx, RowAction::Pin);
+                }
+                if x >= r - 116.0 && x <= r - 90.0 {
+                    return HoverTarget::RowAction(idx, RowAction::Preview);
+                }
+            }
+            return HoverTarget::Row(idx);
+        }
+    }
+    HoverTarget::None
+}
+
 fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     if rt.ui.visibility != IslandVisibility::Expanded || rt.ui.anim.expand_t < 0.85 {
         return HoverTarget::None;
@@ -5332,7 +5834,7 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     let fs = rt.engine.runtime_state().fullscreen_detected;
     let has_banner = rt.ui.has_status_banner(paused, fs);
 
-    // 1. Primary Navigation Bar (Row 1: [ Clipboard | Shelf | Notifications ] + global Settings / Collapse;
+    // 1. Primary Navigation Bar (Row 1: [ Clipboard | Calendar | Shelf | Notifications ] + global Settings / Collapse;
     //    in Horizontal mode the middle also hosts the search field)
     if x >= 0.0 && x < ew && y >= 0.0 && y < IslandUiModel::HEADER_HEIGHT {
         if x >= ew - 38.0 && x <= ew - 10.0 {
@@ -5342,21 +5844,24 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
             return HoverTarget::HeaderSettings;
         }
         if y >= 6.0 && y <= 38.0 {
-            if x >= 12.0 && x < 92.0 {
+            if x >= 12.0 && x < 85.0 {
                 return HoverTarget::HeaderClipboard;
             }
-            if x >= 92.0 && x < 170.0 {
+            if x >= 85.0 && x < 156.0 {
+                return HoverTarget::HeaderCalendar;
+            }
+            if x >= 156.0 && x < 227.0 {
                 return HoverTarget::HeaderShelf;
             }
-            if x >= 170.0 && x <= 252.0 {
+            if x >= 227.0 && x <= 300.0 {
                 return HoverTarget::HeaderNotifications;
             }
         }
         if horiz
             && !rt.ui.is_shelf_view()
             && !rt.ui.search_query.is_empty()
-            && x >= 560.0
-            && x <= 584.0
+            && x >= 608.0
+            && x <= 632.0
         {
             return HoverTarget::SearchClear;
         }
@@ -5374,6 +5879,10 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
             return HoverTarget::BannerUndo;
         }
         return HoverTarget::None;
+    }
+
+    if rt.ui.is_calendar_view() {
+        return hit_test_calendar(rt, x, y);
     }
 
     // 3. View-specific Toolbar (Vertical Row 2: Search + contextual actions)
@@ -5769,15 +6278,17 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
 
     // 2. Primary Navigation Bar, View Toolbar, and Filter Strip (shared geometry via hit_test_hover)
     let list_top = rt.ui.list_top_y(paused, fs);
-    if x >= 0.0 && x < ew && y >= 0.0 && y < list_top {
+    let in_header_or_non_cal_chrome = x >= 0.0
+        && x < ew
+        && y >= 0.0
+        && (y < IslandUiModel::HEADER_HEIGHT || (!rt.ui.is_calendar_view() && y < list_top));
+    if in_header_or_non_cal_chrome {
         let switch_view = |rt: &mut AppRuntime, target: IslandView| {
             if rt.ui.active_view == target {
                 return;
             }
-            if target != IslandView::Clipboard {
-                set_preview_open(rt, false);
-                rt.ui.clear_batch();
-            }
+            set_preview_open(rt, false);
+            rt.ui.clear_batch();
             rt.ui.active_view = target;
             rt.ui.search_clear();
             rt.ui.anim.sel_y_initialized = false;
@@ -5788,6 +6299,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         };
         match hit_test_hover(rt, x, y) {
             HoverTarget::HeaderClipboard => switch_view(rt, IslandView::Clipboard),
+            HoverTarget::HeaderCalendar => switch_view(rt, IslandView::Calendar),
             HoverTarget::HeaderShelf => switch_view(rt, IslandView::Shelf),
             HoverTarget::HeaderNotifications => switch_view(rt, IslandView::Notifications),
             HoverTarget::HeaderSettings => open_settings_from_runtime(rt),
@@ -5866,8 +6378,122 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         return None;
     }
 
-    // 3. Content area: Shelf OR Notifications OR Clipboard (Horizontal cards OR Vertical list rows)
+    // 2.5 Calendar Timeline View clicks (Date strip, DayPart pills, 24h histogram, Month Grid, Timeline rows)
     let list_bottom = eh - IslandUiModel::FOOTER_HEIGHT;
+    if rt.ui.is_calendar_view()
+        && x >= 0.0
+        && x < ew
+        && y >= IslandUiModel::HEADER_HEIGHT
+        && y < list_bottom
+    {
+        match hit_test_calendar(rt, x, y) {
+            HoverTarget::CalPrevDay => {
+                rt.ui.shift_calendar_day(-1);
+                restart_results(rt);
+                render_and_present(rt);
+            }
+            HoverTarget::CalNextDay => {
+                rt.ui.shift_calendar_day(1);
+                restart_results(rt);
+                render_and_present(rt);
+            }
+            HoverTarget::CalToday => {
+                let (ty, tm, td) = today_local_ymd();
+                rt.ui.set_calendar_date(ty, tm, td);
+                restart_results(rt);
+                render_and_present(rt);
+            }
+            HoverTarget::CalToggleGrid => {
+                rt.ui.cal_show_month_grid = !rt.ui.cal_show_month_grid;
+                rt.ui.clamp_selection();
+                render_and_present(rt);
+            }
+            HoverTarget::CalTagAdd => {
+                return Some(PendingPopupMenu::CalendarTagMenu {
+                    day_key: rt.ui.cal_day_key(),
+                    anchor: None,
+                });
+            }
+            HoverTarget::CalNightlyDigest => {
+                let (y, m, d) = (rt.ui.cal_year, rt.ui.cal_month, rt.ui.cal_day);
+                trigger_nightly_digest_notification(rt, y, m, d, true);
+            }
+            HoverTarget::CalDayPart(idx) => {
+                if let Some(&part) = DayPart::ALL.get(idx) {
+                    rt.ui.cal_day_part = part;
+                    rt.ui.cal_selected_hour = None;
+                    restart_results(rt);
+                    render_and_present(rt);
+                }
+            }
+            HoverTarget::CalHourBar(hour) => {
+                rt.ui.cal_selected_hour = if rt.ui.cal_selected_hour == Some(hour) {
+                    None
+                } else {
+                    Some(hour)
+                };
+                restart_results(rt);
+                render_and_present(rt);
+            }
+            HoverTarget::CalGridPrevMonth => {
+                rt.ui.shift_calendar_grid_month(-1);
+                refresh_calendar_data(rt);
+                render_and_present(rt);
+            }
+            HoverTarget::CalGridNextMonth => {
+                rt.ui.shift_calendar_grid_month(1);
+                refresh_calendar_data(rt);
+                render_and_present(rt);
+            }
+            HoverTarget::CalGridCell(idx) => {
+                let cells = build_month_grid(
+                    rt.ui.cal_grid_year,
+                    rt.ui.cal_grid_month,
+                    today_local_ymd(),
+                );
+                if let Some(cell) = cells.get(idx) {
+                    rt.ui.set_calendar_date(cell.year, cell.month, cell.day);
+                    restart_results(rt);
+                    render_and_present(rt);
+                }
+            }
+            HoverTarget::RowAction(idx, act) => {
+                if let Some(item) = rt.ui.items.get(idx).cloned() {
+                    match act {
+                        RowAction::Delete => delete_item_with_undo(rt, &item.id),
+                        RowAction::Favorite => {
+                            let _ = rt.engine.set_favorite(&item.id, !item.favorite);
+                            refresh_list(rt);
+                            render_and_present(rt);
+                        }
+                        RowAction::Pin => {
+                            let _ = rt.engine.set_pinned(&item.id, !item.pinned);
+                            refresh_list(rt);
+                            render_and_present(rt);
+                        }
+                        RowAction::Preview => open_or_toggle_image_preview(rt, idx),
+                    }
+                }
+            }
+            HoverTarget::Row(idx) => {
+                if let Some(item) = rt.ui.items.get(idx).cloned() {
+                    if item.item_type == ItemType::Image && !is_key_down(VK_SHIFT.0) {
+                        open_or_toggle_image_preview(rt, idx);
+                    } else {
+                        rt.ui.selected_index = idx;
+                        ensure_anim_timer(rt);
+                        copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                    }
+                }
+            }
+            _ => unsafe {
+                let _ = SetForegroundWindow(rt.hwnd);
+            },
+        }
+        return None;
+    }
+
+    // 3. Content area: Shelf OR Notifications OR Clipboard (Horizontal cards OR Vertical list rows)
     if rt.ui.is_shelf_view() {
         match hit_test_hover(rt, x, y) {
             HoverTarget::ShelfRemove(idx) => {
@@ -6858,14 +7484,14 @@ fn render_and_present(app: &mut AppRuntime) {
             };
 
             // 1. Primary Navigation Bar (Row 1, y=0..44):
-            //    Left: 3-module segmented switcher [ 剪贴板 | 中转站 | 通知• ]
+            //    Left: 4-module segmented switcher [ 剪贴板 | 日历 | 中转站 | 通知• ]
             //    Middle (Horizontal only): Search field / Shelf subtitle
             //    Right: Only 2 global window controls [ ⚙ | ^ ]
             let nav_track_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: ox + 12.0,
                     top: oy + 8.0,
-                    right: ox + 252.0,
+                    right: ox + 300.0,
                     bottom: oy + 36.0,
                 },
                 radiusX: 9.0,
@@ -6882,10 +7508,11 @@ fn render_and_present(app: &mut AppRuntime) {
             )
             .unwrap_or_else(|| b_sel.clone());
 
-            let nav_items: [(IslandView, HoverTarget, &str, f32, f32); 3] = [
-                (IslandView::Clipboard, HoverTarget::HeaderClipboard, "剪贴板", 14.0, 92.0),
-                (IslandView::Shelf, HoverTarget::HeaderShelf, "中转站", 92.0, 170.0),
-                (IslandView::Notifications, HoverTarget::HeaderNotifications, "通知", 170.0, 250.0),
+            let nav_items: [(IslandView, HoverTarget, &str, f32, f32); 4] = [
+                (IslandView::Clipboard, HoverTarget::HeaderClipboard, "剪贴板", 14.0, 85.0),
+                (IslandView::Calendar, HoverTarget::HeaderCalendar, "日历", 85.0, 156.0),
+                (IslandView::Shelf, HoverTarget::HeaderShelf, "中转站", 156.0, 227.0),
+                (IslandView::Notifications, HoverTarget::HeaderNotifications, "通知", 227.0, 298.0),
             ];
             for (view, target, label, nl, nr) in nav_items {
                 let active = app.ui.active_view == view;
@@ -6927,18 +7554,18 @@ fn render_and_present(app: &mut AppRuntime) {
                 if view == IslandView::Shelf && !app.shelf.is_empty() {
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: ox + nr - 11.0, y: oy + 17.5 },
-                            radiusX: 2.8,
-                            radiusY: 2.8,
+                            point: D2D_POINT_2F { x: ox + nr - 9.0, y: oy + 17.5 },
+                            radiusX: 2.6,
+                            radiusY: 2.6,
                         },
                         &b_accent,
                     );
                 } else if view == IslandView::Notifications && app.ui.unread_notifications > 0 {
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: ox + nr - 15.0, y: oy + 17.5 },
-                            radiusX: 3.0,
-                            radiusY: 3.0,
+                            point: D2D_POINT_2F { x: ox + nr - 13.0, y: oy + 17.5 },
+                            radiusX: 2.8,
+                            radiusY: 2.8,
                         },
                         &b_danger,
                     );
@@ -6957,7 +7584,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         &d2d.font_small,
                         &shelf_title,
                         D2D_RECT_F {
-                            left: ox + 268.0,
+                            left: ox + 314.0,
                             top: oy + 14.0,
                             right: ox + ew - 84.0,
                             bottom: oy + 32.0,
@@ -6965,7 +7592,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         &b_c_ink3,
                     );
                 } else {
-                    draw_search_field(ox + 266.0, oy + 7.0, ox + 586.0, oy + 37.0);
+                    draw_search_field(ox + 314.0, oy + 7.0, ox + 634.0, oy + 37.0);
                 }
             }
 
@@ -7020,8 +7647,546 @@ fn render_and_present(app: &mut AppRuntime) {
                 }
             }
 
-            // 3. View-specific Toolbar (Vertical Row 2: Search + contextual view actions)
-            if !horiz {
+            // 3. View-specific Toolbar / Calendar Timeline Chrome
+            if app.ui.is_calendar_view() {
+                let g = calendar_island_geom(&app.ui, paused, fs);
+                let to_rect = |b: (f32, f32, f32, f32)| D2D_RECT_F {
+                    left: ox + b.0,
+                    top: oy + b.1,
+                    right: ox + b.2,
+                    bottom: oy + b.3,
+                };
+                let (ty, tm, td) = today_local_ymd();
+                let is_today =
+                    app.ui.cal_year == ty && app.ui.cal_month == tm && app.ui.cal_day == td;
+
+                // 3a. Date navigation strip: [ ‹ ] [ 12月30日 周三 ] [ › ] [ 今天 ] ([ 月历 ]) ... [ +标记 ] [ 复盘 ]
+                let prev_r = to_rect(g.prev_day);
+                if app.ui.hover == HoverTarget::CalPrevDay {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: prev_r,
+                            radiusX: UiRadius::CONTROL,
+                            radiusY: UiRadius::CONTROL,
+                        },
+                        &b_btn_hov,
+                    );
+                }
+                draw_text(&rt, &d2d.font_small_center, "‹", prev_r, &b_c_ink2);
+
+                let wk = weekday_cn(app.ui.cal_year, app.ui.cal_month, app.ui.cal_day);
+                let date_lbl = format!("{}月{}日 {}", app.ui.cal_month, app.ui.cal_day, wk);
+                draw_text(&rt, &d2d.font_medium, &date_lbl, {
+                    let mut r = to_rect(g.date_text);
+                    r.top += 4.0;
+                    r
+                }, &b_c_ink1);
+
+                let next_r = to_rect(g.next_day);
+                if app.ui.hover == HoverTarget::CalNextDay {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: next_r,
+                            radiusX: UiRadius::CONTROL,
+                            radiusY: UiRadius::CONTROL,
+                        },
+                        &b_btn_hov,
+                    );
+                }
+                draw_text(&rt, &d2d.font_small_center, "›", next_r, &b_c_ink2);
+
+                let today_r = to_rect(g.today_btn);
+                let today_hov = app.ui.hover == HoverTarget::CalToday;
+                if !is_today || today_hov {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: today_r,
+                            radiusX: UiRadius::CONTROL,
+                            radiusY: UiRadius::CONTROL,
+                        },
+                        if today_hov {
+                            &b_btn_hov
+                        } else {
+                            &b_accent_soft
+                        },
+                    );
+                }
+                draw_text(
+                    &rt,
+                    &d2d.font_small_center,
+                    "今天",
+                    today_r,
+                    if is_today { &b_c_ink3 } else { &b_accent },
+                );
+
+                if let Some(tg) = g.toggle_grid_btn {
+                    let tg_r = to_rect(tg);
+                    let tg_hov = app.ui.hover == HoverTarget::CalToggleGrid;
+                    if app.ui.cal_show_month_grid || tg_hov {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: tg_r,
+                                radiusX: UiRadius::CONTROL,
+                                radiusY: UiRadius::CONTROL,
+                            },
+                            if app.ui.cal_show_month_grid {
+                                &b_accent_soft
+                            } else {
+                                &b_btn_hov
+                            },
+                        );
+                    }
+                    draw_text(
+                        &rt,
+                        &d2d.font_small_center,
+                        "月历",
+                        tg_r,
+                        if app.ui.cal_show_month_grid {
+                            &b_accent
+                        } else {
+                            &b_c_ink2
+                        },
+                    );
+                }
+
+                // Active tags + narrative pill in the wide center strip of Horizontal Date Bar
+                let tags_slice: &[String] = app
+                    .ui
+                    .cal_day_digest
+                    .as_ref()
+                    .map(|d| d.tags.as_slice())
+                    .unwrap_or(&[]);
+                let narrative = app
+                    .ui
+                    .cal_day_digest
+                    .as_ref()
+                    .map(|d| d.narrative.as_str())
+                    .unwrap_or("");
+                if horiz {
+                    let mut ctx_parts: Vec<String> = tags_slice
+                        .iter()
+                        .take(3)
+                        .map(|t| format!("#{t}"))
+                        .collect();
+                    if !narrative.is_empty() && narrative != "当天暂无剪贴板记录" {
+                        ctx_parts.push(narrative.to_string());
+                    }
+                    let ctx_text = if ctx_parts.is_empty() {
+                        "点击 +标记 记录当天项目或客户上下文".to_string()
+                    } else {
+                        ctx_parts.join("  ·  ")
+                    };
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        &ctx_text,
+                        D2D_RECT_F {
+                            left: ox + g.today_btn.2 + 12.0,
+                            top: oy + g.date_bar_top + 10.0,
+                            right: ox + g.tag_add_btn.0 - 8.0,
+                            bottom: oy + g.date_bar_top + 28.0,
+                        },
+                        if tags_slice.is_empty() { &b_c_ink3 } else { &b_accent },
+                    );
+                }
+
+                // Right actions: [ +标记 ] [ 复盘 ]
+                let tag_r = to_rect(g.tag_add_btn);
+                let tag_hov = app.ui.hover == HoverTarget::CalTagAdd;
+                if tag_hov || !tags_slice.is_empty() {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: tag_r,
+                            radiusX: UiRadius::CONTROL,
+                            radiusY: UiRadius::CONTROL,
+                        },
+                        if tag_hov { &b_btn_hov } else { &b_accent_soft },
+                    );
+                }
+                let tag_lbl = if tags_slice.is_empty() {
+                    "+标记".to_string()
+                } else {
+                    format!("标记({})", tags_slice.len())
+                };
+                draw_text(
+                    &rt,
+                    &d2d.font_small_center,
+                    &tag_lbl,
+                    tag_r,
+                    if tags_slice.is_empty() { &b_c_ink2 } else { &b_accent },
+                );
+
+                let night_r = to_rect(g.nightly_btn);
+                if app.ui.hover == HoverTarget::CalNightlyDigest {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: night_r,
+                            radiusX: UiRadius::CONTROL,
+                            radiusY: UiRadius::CONTROL,
+                        },
+                        &b_accent_soft,
+                    );
+                }
+                draw_text(
+                    &rt,
+                    &d2d.font_small_center,
+                    "复盘",
+                    night_r,
+                    if app.ui.hover == HoverTarget::CalNightlyDigest {
+                        &b_accent
+                    } else {
+                        &b_c_ink2
+                    },
+                );
+
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: ox,
+                        y: oy + g.date_bar_top + IslandUiModel::CAL_DATE_BAR_H,
+                    },
+                    D2D_POINT_2F {
+                        x: ox + ew,
+                        y: oy + g.date_bar_top + IslandUiModel::CAL_DATE_BAR_H,
+                    },
+                    &b_hair,
+                    1.0,
+                    None,
+                );
+
+                // 3b. Day-Part selector pills (全天 / 上午 / 下午 / 晚间)
+                for (i, &dp_box) in g.day_parts.iter().enumerate() {
+                    let part = DayPart::ALL[i];
+                    let active =
+                        app.ui.cal_selected_hour.is_none() && app.ui.cal_day_part == part;
+                    let hovered = app.ui.hover == HoverTarget::CalDayPart(i);
+                    let r = to_rect(dp_box);
+                    if active || hovered {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: r,
+                                radiusX: UiRadius::CONTROL_INNER,
+                                radiusY: UiRadius::CONTROL_INNER,
+                            },
+                            if active { &b_sel } else { &b_hover },
+                        );
+                    }
+                    draw_text(
+                        &rt,
+                        &d2d.font_small_center,
+                        part.label(),
+                        r,
+                        if active { &b_c_ink1 } else { &b_c_ink2 },
+                    );
+                }
+
+                // In Vertical mode, show active day tags / selected hour right next to DayPart pills
+                if !horiz {
+                    let meta_str = if let Some(h) = app.ui.cal_selected_hour {
+                        let cnt = app
+                            .ui
+                            .cal_day_digest
+                            .as_ref()
+                            .and_then(|d| d.hours.get(h as usize))
+                            .map(|b| b.count)
+                            .unwrap_or(0);
+                        format!("{h:02}:00–{h:02}:59 · {cnt} 条")
+                    } else if !tags_slice.is_empty() {
+                        tags_slice
+                            .iter()
+                            .take(3)
+                            .map(|t| format!("#{t}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        narrative.to_string()
+                    };
+                    let _ = d2d
+                        .font_small
+                        .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        &meta_str,
+                        D2D_RECT_F {
+                            left: ox + g.day_parts[3].2 + 8.0,
+                            top: oy + g.day_parts[0].1 + 2.0,
+                            right: ox + ew - 12.0,
+                            bottom: oy + g.day_parts[0].3,
+                        },
+                        if app.ui.cal_selected_hour.is_some() || !tags_slice.is_empty() {
+                            &b_accent
+                        } else {
+                            &b_c_ink3
+                        },
+                    );
+                    let _ = d2d
+                        .font_small
+                        .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+
+                // 3c. 24-Hour interactive activity histogram
+                let hb_r = to_rect(g.hour_bar_area);
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: hb_r,
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    &b_hover,
+                );
+                let max_hour_cnt = app
+                    .ui
+                    .cal_day_digest
+                    .as_ref()
+                    .map(|d| d.hours.iter().map(|h| h.count).max().unwrap_or(0))
+                    .unwrap_or(0)
+                    .max(1);
+                let hb_w = (hb_r.right - hb_r.left - 6.0).max(24.0);
+                let hb_h = (hb_r.bottom - hb_r.top - 4.0).max(6.0);
+                let step = hb_w / 24.0;
+                let (dp_start, dp_end) = app.ui.cal_day_part.hour_range();
+                for h in 0..24u8 {
+                    let cnt = app
+                        .ui
+                        .cal_day_digest
+                        .as_ref()
+                        .and_then(|d| d.hours.get(h as usize))
+                        .map(|b| b.count)
+                        .unwrap_or(0);
+                    let selected_h = app.ui.cal_selected_hour == Some(h);
+                    let hovered_h = app.ui.hover == HoverTarget::CalHourBar(h);
+                    let in_part = app.ui.cal_selected_hour.is_none()
+                        && h >= dp_start
+                        && h < dp_end;
+                    let frac = if cnt == 0 {
+                        0.0
+                    } else {
+                        (cnt as f32 / max_hour_cnt as f32).clamp(0.22, 1.0)
+                    };
+                    let bar_h = if cnt == 0 { 2.0 } else { (hb_h * frac).max(3.5) };
+                    let bl = hb_r.left + 3.0 + h as f32 * step + 1.0;
+                    let br = (bl + (step - 2.0).max(2.0)).min(hb_r.right - 3.0);
+                    let bb = hb_r.bottom - 2.0;
+                    let bt = (bb - bar_h).max(hb_r.top + 2.0);
+                    let brush = if selected_h || hovered_h {
+                        &b_accent
+                    } else if cnt > 0 && in_part {
+                        &b_accent_soft
+                    } else if cnt > 0 {
+                        &b_c_ink3
+                    } else {
+                        &b_hair
+                    };
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: bl,
+                                top: bt,
+                                right: br,
+                                bottom: bb,
+                            },
+                            radiusX: 1.5,
+                            radiusY: 1.5,
+                        },
+                        brush,
+                    );
+                }
+
+                // 3d. Monday-first 6x7 Month Calendar Grid (always visible left sidebar in Horiz, toggleable in Vertical)
+                if let Some(mg) = g.month_grid {
+                    if horiz {
+                        rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: ox + IslandUiModel::CAL_HORIZ_SIDEBAR_W,
+                                y: oy + g.date_bar_top + IslandUiModel::CAL_DATE_BAR_H,
+                            },
+                            D2D_POINT_2F {
+                                x: ox + IslandUiModel::CAL_HORIZ_SIDEBAR_W,
+                                y: oy + g.list_bottom,
+                            },
+                            &b_hair,
+                            1.0,
+                            None,
+                        );
+                    }
+                    let month_lbl =
+                        format!("{}年{}月", app.ui.cal_grid_year, app.ui.cal_grid_month);
+                    draw_text(
+                        &rt,
+                        &d2d.font_small,
+                        &month_lbl,
+                        D2D_RECT_F {
+                            left: ox + mg.left + 4.0,
+                            top: oy + mg.top + 3.0,
+                            right: ox + mg.prev_month.0 - 4.0,
+                            bottom: oy + mg.top + 20.0,
+                        },
+                        &b_c_ink1,
+                    );
+                    let pm_r = to_rect(mg.prev_month);
+                    if app.ui.hover == HoverTarget::CalGridPrevMonth {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: pm_r,
+                                radiusX: 5.0,
+                                radiusY: 5.0,
+                            },
+                            &b_btn_hov,
+                        );
+                    }
+                    draw_text(&rt, &d2d.font_small_center, "‹", pm_r, &b_c_ink2);
+
+                    let nm_r = to_rect(mg.next_month);
+                    if app.ui.hover == HoverTarget::CalGridNextMonth {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: nm_r,
+                                radiusX: 5.0,
+                                radiusY: 5.0,
+                            },
+                            &b_btn_hov,
+                        );
+                    }
+                    draw_text(&rt, &d2d.font_small_center, "›", nm_r, &b_c_ink2);
+
+                    // Weekday headers (Monday-first: 一 二 三 四 五 六 日)
+                    const WKS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
+                    for (col, wk_s) in WKS.iter().enumerate() {
+                        let cl = ox + mg.left + col as f32 * mg.cell_w;
+                        draw_text(
+                            &rt,
+                            &d2d.font_small_center,
+                            wk_s,
+                            D2D_RECT_F {
+                                left: cl,
+                                top: oy + mg.wk_top,
+                                right: cl + mg.cell_w,
+                                bottom: oy + mg.wk_top + 15.0,
+                            },
+                            &b_c_ink3,
+                        );
+                    }
+
+                    let cells = build_month_grid(
+                        app.ui.cal_grid_year,
+                        app.ui.cal_grid_month,
+                        (ty, tm, td),
+                    );
+                    let sel_key = app.ui.cal_day_key();
+                    for (idx, cell) in cells.iter().enumerate() {
+                        let row = idx / 7;
+                        let col = idx % 7;
+                        let cl = ox + mg.left + col as f32 * mg.cell_w;
+                        let ct = oy + mg.cells_top + row as f32 * mg.cell_h;
+                        let cr = cl + mg.cell_w;
+                        let cb = ct + mg.cell_h;
+                        let is_sel = cell.day_key == sel_key;
+                        let is_hov = app.ui.hover == HoverTarget::CalGridCell(idx);
+                        let summary = app.ui.cal_month_summaries.get(&cell.day_key);
+                        let count = summary.map(|s| s.total_count).unwrap_or(0);
+                        let has_tags = summary.is_some_and(|s| !s.tags.is_empty());
+
+                        let pill_rect = D2D_RECT_F {
+                            left: cl + 2.0,
+                            top: ct + 1.5,
+                            right: cr - 2.0,
+                            bottom: cb - 1.5,
+                        };
+                        let pill_rr = D2D1_ROUNDED_RECT {
+                            rect: pill_rect,
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+                        if is_sel {
+                            rt.FillRoundedRectangle(&pill_rr, &b_accent_soft);
+                            rt.DrawRoundedRectangle(&pill_rr, &b_accent, 1.1, None);
+                        } else if is_hov {
+                            rt.FillRoundedRectangle(&pill_rr, &b_hover);
+                        } else if cell.is_today {
+                            rt.DrawRoundedRectangle(&pill_rr, &b_card_border, 0.9, None);
+                        }
+
+                        let num_s = cell.day.to_string();
+                        let num_brush = if is_sel {
+                            &b_accent
+                        } else if !cell.in_current_month {
+                            &b_c_ink3
+                        } else {
+                            &b_c_ink1
+                        };
+                        draw_text(
+                            &rt,
+                            &d2d.font_small_center,
+                            &num_s,
+                            D2D_RECT_F {
+                                left: pill_rect.left,
+                                top: pill_rect.top,
+                                right: pill_rect.right,
+                                bottom: pill_rect.bottom - 5.0,
+                            },
+                            num_brush,
+                        );
+
+                        // Subtle activity dot (accent) + tag dot (amber) at bottom of active day cell
+                        if count > 0 || has_tags {
+                            let mid_x = (pill_rect.left + pill_rect.right) * 0.5;
+                            let dot_y = pill_rect.bottom - 3.5;
+                            if count > 0 && has_tags {
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F { x: mid_x - 3.0, y: dot_y },
+                                        radiusX: 1.8,
+                                        radiusY: 1.8,
+                                    },
+                                    &b_accent,
+                                );
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F { x: mid_x + 3.0, y: dot_y },
+                                        radiusX: 1.8,
+                                        radiusY: 1.8,
+                                    },
+                                    &b_warn,
+                                );
+                            } else if count > 0 {
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F { x: mid_x, y: dot_y },
+                                        radiusX: 1.8,
+                                        radiusY: 1.8,
+                                    },
+                                    &b_accent,
+                                );
+                            } else {
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F { x: mid_x, y: dot_y },
+                                        radiusX: 1.8,
+                                        radiusY: 1.8,
+                                    },
+                                    &b_warn,
+                                );
+                            }
+                        }
+                    }
+
+                    if !horiz {
+                        rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: ox + 12.0,
+                                y: oy + g.list_top - 2.0,
+                            },
+                            D2D_POINT_2F {
+                                x: ox + ew - 12.0,
+                                y: oy + g.list_top - 2.0,
+                            },
+                            &b_hair,
+                            1.0,
+                            None,
+                        );
+                    }
+                }
+            } else if !horiz {
                 let tb = oy + app.ui.toolbar_top_y(paused, fs);
                 if app.ui.is_notifications_view() {
                     draw_search_field(ox + 12.0, tb + 5.0, ox + ew - 134.0, tb + 35.0);
@@ -7179,7 +8344,7 @@ fn render_and_present(app: &mut AppRuntime) {
 
             // 4. Filter / Sub-Bar (Vertical Row 3 for Clipboard & Notifications; Horizontal Row 2 for all views)
             let filter_top = oy + app.ui.filter_top_y(paused, fs);
-            if horiz {
+            if !app.ui.is_calendar_view() && horiz {
                 if app.ui.is_notifications_view() {
                     let unread_lbl = if app.ui.unread_notifications > 0 {
                         format!("未读 ({})", app.ui.unread_notifications)
@@ -7387,7 +8552,7 @@ fn render_and_present(app: &mut AppRuntime) {
                     }
                     draw_text(&rt, &d2d.font_small_center, app.ui.sort_label(), sort_r, &b_c_ink2);
                 }
-            } else if !app.ui.is_shelf_view() {
+            } else if !app.ui.is_calendar_view() && !app.ui.is_shelf_view() {
                 if app.ui.is_notifications_view() {
                     let unread_lbl = if app.ui.unread_notifications > 0 {
                         format!("未读 ({})", app.ui.unread_notifications)
@@ -7443,7 +8608,7 @@ fn render_and_present(app: &mut AppRuntime) {
                 }
             }
 
-            // 4. Content: Top File Drop Shelf OR Notifications Center OR Clipboard
+            // 4. Content: Top File Drop Shelf OR Notifications Center OR Calendar Timeline OR Clipboard
             let list_top = oy + app.ui.list_top_y(paused, fs);
             let list_bot = oy + eh - IslandUiModel::FOOTER_HEIGHT;
             let visible = app.ui.visible_rows_with_state(paused, fs);
@@ -7454,7 +8619,11 @@ fn render_and_present(app: &mut AppRuntime) {
                 (app.ui.active_scroll_offset() as f32).clamp(0.0, max_vis_scroll)
             };
             let list_clip = D2D_RECT_F {
-                left: ox,
+                left: if horiz && app.ui.is_calendar_view() {
+                    ox + IslandUiModel::CAL_HORIZ_SIDEBAR_W + 2.0
+                } else {
+                    ox
+                },
                 top: list_top,
                 right: ox + ew,
                 bottom: list_bot,
@@ -8477,27 +9646,43 @@ fn render_and_present(app: &mut AppRuntime) {
                     }
                 }
             } else if app.ui.items.is_empty() {
-                let mid_x = ox + ew * 0.5;
-                let mid_y = (list_top + list_bot) * 0.5;
-                draw_brand_mark(&rt, mid_x - 8.0, mid_y - 26.0, &b_c_ink3, &b_accent, &b_c_ink3, stroke);
-                let empty_msg = if app.ui.search_query.is_empty() {
-                    "暂无剪贴板记录 · 复制任意文本或截图自动收入"
+                let empty_l = if horiz && app.ui.is_calendar_view() {
+                    ox + IslandUiModel::CAL_HORIZ_SIDEBAR_W + 12.0
                 } else {
+                    ox + 24.0
+                };
+                let empty_r = ox + ew - 24.0;
+                let mid_x = (empty_l + empty_r) * 0.5;
+                let mid_y = (list_top + list_bot) * 0.5;
+                if app.ui.is_calendar_view() {
+                    icons::draw_calendar(&rt, mid_x - 8.0, mid_y - 26.0, false, &b_accent, stroke);
+                } else {
+                    draw_brand_mark(&rt, mid_x - 8.0, mid_y - 26.0, &b_c_ink3, &b_accent, &b_c_ink3, stroke);
+                }
+                let empty_msg = if !app.ui.search_query.is_empty() {
                     "未找到匹配记录 · 按 Esc 清空搜索"
+                } else if app.ui.is_calendar_view() {
+                    if app.ui.cal_selected_hour.is_some() || app.ui.cal_day_part != DayPart::All {
+                        "该时段暂无记录 · 点击「全天」或切换日期查看"
+                    } else {
+                        "当天暂无剪贴板记录 · 点击「+标记」或切换日期"
+                    }
+                } else {
+                    "暂无剪贴板记录 · 复制任意文本或截图自动收入"
                 };
                 draw_text(
                     &rt,
                     &d2d.font_small_center,
                     empty_msg,
                     D2D_RECT_F {
-                        left: ox + 24.0,
+                        left: empty_l,
                         top: mid_y + 2.0,
-                        right: ox + ew - 24.0,
+                        right: empty_r,
                         bottom: mid_y + 28.0,
                     },
                     &b_c_ink3,
                 );
-            } else if horiz {
+            } else if horiz && !app.ui.is_calendar_view() {
                 let card_top = list_top + 10.0;
                 let card_bot = list_bot - 12.0;
                 let cw = IslandUiModel::HORIZ_CARD_WIDTH;
@@ -8888,7 +10073,21 @@ fn render_and_present(app: &mut AppRuntime) {
                     rt.FillRoundedRectangle(&thumb_rr, &b_scroll_thumb);
                 }
             } else {
-                // Vertical List Rows with smoothly gliding selection pill + bare icons + rounded thumbs
+                // Vertical List Rows (Clipboard vertical OR Calendar timeline with exact HH:MM timestamps)
+                let is_cal = app.ui.is_calendar_view();
+                let row_h = app.ui.active_row_height();
+                let row_left = if horiz && is_cal {
+                    ox + IslandUiModel::CAL_HORIZ_SIDEBAR_W + 4.0
+                } else {
+                    ox + 8.0
+                };
+                let row_right = ox + ew - 10.0;
+                let compact_row = row_h < 56.0;
+                let icon_off_y = if compact_row { 9.0 } else { 14.0 };
+                let title_top_off = if compact_row { 6.0 } else { 12.0 };
+                let meta_top_off = if compact_row { 27.0 } else { 35.0 };
+                let act_off_y = if compact_row { 12.0 } else { 18.0 };
+
                 if !app.ui.batch_mode {
                     if let Some(target_y) = app.ui.selected_row_target_y(paused, fs) {
                         let sy = if app.ui.anim.sel_y_initialized {
@@ -8898,10 +10097,10 @@ fn render_and_present(app: &mut AppRuntime) {
                         };
                         let sel_rr = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
-                                left: ox + 8.0,
+                                left: row_left,
                                 top: sy + 2.0,
-                                right: ox + ew - 10.0,
-                                bottom: sy + IslandUiModel::ROW_HEIGHT - 2.0,
+                                right: row_right,
+                                bottom: sy + row_h - 2.0,
                             },
                             radiusX: UiRadius::ITEM,
                             radiusY: UiRadius::ITEM,
@@ -8921,8 +10120,7 @@ fn render_and_present(app: &mut AppRuntime) {
                 {
                     let item_idx = vis_start + row_idx;
                     let shift = app.ui.refill_slot_shift(item_idx);
-                    let ry = list_top
-                        + (item_idx as f32 - vis_scroll + shift) * IslandUiModel::ROW_HEIGHT;
+                    let ry = list_top + (item_idx as f32 - vis_scroll + shift) * row_h;
                     let is_sel = item_idx == app.ui.selected_index;
                     let is_hov = matches!(
                         app.ui.hover,
@@ -8933,10 +10131,10 @@ fn render_and_present(app: &mut AppRuntime) {
                     if is_checked {
                         let rr = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
-                                left: ox + 8.0,
+                                left: row_left,
                                 top: ry + 2.0,
-                                right: ox + ew - 10.0,
-                                bottom: ry + IslandUiModel::ROW_HEIGHT - 2.0,
+                                right: row_right,
+                                bottom: ry + row_h - 2.0,
                             },
                             radiusX: UiRadius::ITEM,
                             radiusY: UiRadius::ITEM,
@@ -8945,10 +10143,10 @@ fn render_and_present(app: &mut AppRuntime) {
                     } else if is_hov && !is_sel {
                         let rr = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
-                                left: ox + 8.0,
+                                left: row_left,
                                 top: ry + 2.0,
-                                right: ox + ew - 10.0,
-                                bottom: ry + IslandUiModel::ROW_HEIGHT - 2.0,
+                                right: row_right,
+                                bottom: ry + row_h - 2.0,
                             },
                             radiusX: UiRadius::ITEM,
                             radiusY: UiRadius::ITEM,
@@ -8965,7 +10163,10 @@ fn render_and_present(app: &mut AppRuntime) {
                     if let Some(col) = smart_col {
                         if let Some(b_sw) = make_brush(&rt, col.rgba_f32()) {
                             let ell = D2D1_ELLIPSE {
-                                point: D2D_POINT_2F { x: ox + 26.0, y: ry + 22.0 },
+                                point: D2D_POINT_2F {
+                                    x: row_left + 18.0,
+                                    y: ry + icon_off_y + 8.0,
+                                },
                                 radiusX: 7.5,
                                 radiusY: 7.5,
                             };
@@ -8984,21 +10185,30 @@ fn render_and_present(app: &mut AppRuntime) {
                                 ItemType::Text => &b_c_ink2,
                             }
                         };
-                        draw_item_bare_icon(&rt, item, ox + 18.0, ry + 14.0, icon_brush, stroke);
+                        draw_item_bare_icon(
+                            &rt,
+                            item,
+                            row_left + 10.0,
+                            ry + icon_off_y,
+                            icon_brush,
+                            stroke,
+                        );
                     }
 
                     // Rounded-corner clipped image thumbnail via GPU ID2D1BitmapBrush (zero PushLayer!)
-                    let mut text_left = ox + 44.0;
+                    let mut text_left = row_left + 36.0;
                     if item.item_type == ItemType::Image {
                         let engine_ref = &app.engine;
                         if let Some((bmp, bw, bh)) = app.thumb_bitmaps.get_or_load(&rt, &item.id, || {
                             engine_ref.read_thumb_png(&item.id).ok().flatten()
                         }) {
+                            let thumb_h = if compact_row { 34.0 } else { 38.0 };
+                            let thumb_t = ry + (row_h - thumb_h) * 0.5;
                             let thumb_rect = D2D_RECT_F {
-                                left: ox + 44.0,
-                                top: ry + 11.0,
-                                right: ox + 92.0,
-                                bottom: ry + 49.0,
+                                left: row_left + 36.0,
+                                top: thumb_t,
+                                right: row_left + 84.0,
+                                bottom: thumb_t + thumb_h,
                             };
                             let thumb_rr = D2D1_ROUNDED_RECT {
                                 rect: thumb_rect,
@@ -9015,7 +10225,7 @@ fn render_and_present(app: &mut AppRuntime) {
                                 1.0,
                             );
                             rt.DrawRoundedRectangle(&thumb_rr, &b_hair, 1.0, None);
-                            text_left = ox + 102.0;
+                            text_left = row_left + 94.0;
                         }
                     }
 
@@ -9038,15 +10248,19 @@ fn render_and_present(app: &mut AppRuntime) {
                         &item.preview,
                         D2D_RECT_F {
                             left: text_left,
-                            top: ry + 12.0,
+                            top: ry + title_top_off,
                             right: text_right,
-                            bottom: ry + 32.0,
+                            bottom: ry + title_top_off + 20.0,
                         },
                         &b_c_ink1,
                     );
 
-                    // Clean human-readable metadata: domain/app · relative_time · size · OCR/broken/pin/fav
-                    let rel_time = format_relative_time(item.created_at, now_ms);
+                    // Clean human-readable metadata: exact HH:MM in Calendar view, relative time in Clipboard view
+                    let time_lbl = if is_cal {
+                        format_local_hhmm(item.created_at)
+                    } else {
+                        format_relative_time(item.created_at, now_ms)
+                    };
                     let size_str = format_bytes(item.size_bytes);
                     let app_name = format_item_source_badge(item);
                     let lead = if item.item_type == ItemType::Link {
@@ -9063,29 +10277,39 @@ fn render_and_present(app: &mut AppRuntime) {
                     let has_ocr = item.item_type == ItemType::Image
                         && has_ocr_text(&item.metadata_json);
                     let broken_file = is_broken_file_item(item);
-                    let meta = format!(
-                        "{lead}   {rel_time}   {size_str}{}{}{}{}",
-                        if has_ocr { "   OCR" } else { "" },
-                        if broken_file { "   已失效" } else { "" },
-                        if item.pinned { "   已固定" } else { "" },
-                        if item.favorite { "   收藏" } else { "" }
-                    );
+                    let meta = if is_cal {
+                        format!(
+                            "{time_lbl}   {lead}   {size_str}{}{}{}{}",
+                            if has_ocr { "   OCR" } else { "" },
+                            if broken_file { "   已失效" } else { "" },
+                            if item.pinned { "   已固定" } else { "" },
+                            if item.favorite { "   收藏" } else { "" }
+                        )
+                    } else {
+                        format!(
+                            "{lead}   {time_lbl}   {size_str}{}{}{}{}",
+                            if has_ocr { "   OCR" } else { "" },
+                            if broken_file { "   已失效" } else { "" },
+                            if item.pinned { "   已固定" } else { "" },
+                            if item.favorite { "   收藏" } else { "" }
+                        )
+                    };
                     draw_text(
                         &rt,
                         &d2d.font_small,
                         &meta,
                         D2D_RECT_F {
                             left: text_left,
-                            top: ry + 35.0,
+                            top: ry + meta_top_off,
                             right: text_right,
-                            bottom: ry + 53.0,
+                            bottom: ry + meta_top_off + 18.0,
                         },
                         &b_c_ink3,
                     );
 
                     // 4 Crisp Round-Cap Vector Icon Buttons on Hover/Selection
                     if show_actions {
-                        let ay = ry + 18.0;
+                        let ay = ry + act_off_y;
                         let actions = [
                             (ox + ew - 124.0, RowAction::Preview),
                             (ox + ew - 96.0, RowAction::Pin),
@@ -9143,7 +10367,27 @@ fn render_and_present(app: &mut AppRuntime) {
                 None,
             );
             let compact_footer = ew < 500.0;
-            let (footer_hint, quota) = if app.ui.is_shelf_view() {
+            let (footer_hint, quota) = if app.ui.is_calendar_view() {
+                let hint = if let Some(h) = app.ui.cal_selected_hour {
+                    format!("{h:02}:00–{h:02}:59 · Esc 返回全天 · ←/→ 切日 · Enter 复制")
+                } else if compact_footer {
+                    "←/→ 切日 · Tab 时段 · Enter 复制 · 右键复制为".to_string()
+                } else {
+                    "←/→ 切日 · Tab 时段 · 点击小时条定位 · Enter 复制 · 右键复制为".to_string()
+                };
+                let tag_cnt = app
+                    .ui
+                    .cal_day_digest
+                    .as_ref()
+                    .map(|d| d.tags.len())
+                    .unwrap_or(0);
+                let count = if tag_cnt > 0 {
+                    format!("{} 条 · {} 标记", app.ui.total_items, tag_cnt)
+                } else {
+                    format!("{} 条", app.ui.total_items)
+                };
+                (hint, count)
+            } else if app.ui.is_shelf_view() {
                 let hint = if compact_footer {
                     "拖拽直出 · Enter 打开 · Del 移除".to_string()
                 } else {
@@ -9203,7 +10447,7 @@ fn render_and_present(app: &mut AppRuntime) {
                 );
                 (hint, count)
             };
-            let right_reserve = if app.ui.is_notifications_view() {
+            let right_reserve = if app.ui.is_notifications_view() || app.ui.is_calendar_view() {
                 98.0
             } else {
                 72.0
@@ -9283,9 +10527,10 @@ fn render_and_present(app: &mut AppRuntime) {
                     if let Some(tip_text) = IslandUiModel::header_tooltip_text(tip_target, paused) {
                         let tb_tip_y = oy + app.ui.toolbar_top_y(paused, fs) + 38.0;
                         let (icon_cx, tip_t) = match tip_target {
-                            HoverTarget::HeaderClipboard => (ox + 53.0, oy + 40.0),
-                            HoverTarget::HeaderShelf => (ox + 131.0, oy + 40.0),
-                            HoverTarget::HeaderNotifications => (ox + 210.0, oy + 40.0),
+                            HoverTarget::HeaderClipboard => (ox + 49.0, oy + 40.0),
+                            HoverTarget::HeaderCalendar => (ox + 120.0, oy + 40.0),
+                            HoverTarget::HeaderShelf => (ox + 191.0, oy + 40.0),
+                            HoverTarget::HeaderNotifications => (ox + 262.0, oy + 40.0),
                             HoverTarget::HeaderSettings => (ox + ew - 56.0, oy + 40.0),
                             HoverTarget::HeaderCollapse => (ox + ew - 24.0, oy + 40.0),
                             HoverTarget::HeaderPause => {

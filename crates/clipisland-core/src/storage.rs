@@ -257,6 +257,15 @@ impl SqliteStorage {
                     item_id TEXT,
                     detail_json TEXT NOT NULL DEFAULT '{}'
                 );
+
+                CREATE TABLE IF NOT EXISTS day_tags (
+                    day_key TEXT NOT NULL,
+                    tag TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (day_key, tag)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_day_tags_day ON day_tags(day_key);
                 ",
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -1813,6 +1822,153 @@ impl SqliteStorage {
         let blob_size = dir_size_bytes(&self.layout.blobs_dir);
         let thumb_size = dir_size_bytes(&self.layout.thumbs_dir);
         Ok((count, db_size, blob_size, thumb_size))
+    }
+
+    pub fn add_day_tag(&self, day_key: &str, tag: &str, now_ms: i64) -> Result<bool> {
+        let clean: String = tag.trim().chars().take(24).collect();
+        if clean.is_empty() || crate::calendar::parse_day_key(day_key).is_none() {
+            return Ok(false);
+        }
+        let changed = self
+            .conn
+            .execute(
+                "INSERT OR IGNORE INTO day_tags (day_key, tag, created_at) VALUES (?1, ?2, ?3)",
+                params![day_key, clean, now_ms],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    pub fn remove_day_tag(&self, day_key: &str, tag: &str) -> Result<bool> {
+        let clean = tag.trim();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let changed = self
+            .conn
+            .execute(
+                "DELETE FROM day_tags WHERE day_key = ?1 AND tag = ?2",
+                params![day_key, clean],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    /// Toggles a day tag; returns `true` if the tag is now attached, `false` if removed.
+    pub fn toggle_day_tag(&self, day_key: &str, tag: &str, now_ms: i64) -> Result<bool> {
+        if self.remove_day_tag(day_key, tag)? {
+            return Ok(false);
+        }
+        self.add_day_tag(day_key, tag, now_ms)
+    }
+
+    pub fn list_day_tags(&self, day_key: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag FROM day_tags WHERE day_key = ?1 ORDER BY rowid ASC")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![day_key], |r| r.get::<_, String>(0))
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_day_tags_in_range(
+        &self,
+        from_key: &str,
+        to_key: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<String>>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT day_key, tag FROM day_tags
+                 WHERE day_key >= ?1 AND day_key <= ?2
+                 ORDER BY day_key ASC, rowid ASC",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![from_key, to_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut map: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for r in rows {
+            let (k, t) = r.map_err(|e| CoreError::Storage(e.to_string()))?;
+            map.entry(k).or_default().push(t);
+        }
+        Ok(map)
+    }
+
+    /// Aggregates clipboard counts and day tags across all 42 cells of a calendar month grid.
+    pub fn calendar_month_summaries(
+        &self,
+        year: i32,
+        month: u32,
+    ) -> Result<std::collections::HashMap<String, crate::calendar::CalendarDaySummary>> {
+        let (start_ms, end_ms, from_key, to_key) =
+            crate::calendar::local_month_grid_bounds_ms(year, month);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT created_at, type, favorite
+                 FROM items
+                 WHERE created_at >= ?1 AND created_at < ?2",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows_iter = stmt
+            .query_map(params![start_ms, end_ms], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    ItemType::from_db(&r.get::<_, String>(1)?),
+                    r.get::<_, i32>(2)? != 0,
+                ))
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut rows = Vec::new();
+        for r in rows_iter {
+            rows.push(r.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        let tags_by_day = self.list_day_tags_in_range(&from_key, &to_key)?;
+        Ok(crate::calendar::assemble_month_summaries(&rows, tags_by_day))
+    }
+
+    /// Builds a complete 24-hour context digest (buckets, narrative, highlights, tags) for one local day.
+    pub fn calendar_day_digest(
+        &self,
+        year: i32,
+        month: u32,
+        day: u32,
+    ) -> Result<crate::calendar::DayContextDigest> {
+        let (start_ms, end_ms) = crate::calendar::local_day_bounds_ms(year, month, day);
+        let day_key = crate::calendar::format_day_key(year, month, day);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, type, hash, preview, text_ref, image_ref, rich_ref, thumb_ref,
+                        link_url, link_title, source_app, window_title, created_at, last_used_at,
+                        use_count, pinned, favorite, sensitive, size_bytes, metadata_json,
+                        source_process_path
+                 FROM items
+                 WHERE created_at >= ?1 AND created_at < ?2
+                 ORDER BY created_at DESC",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![start_ms, end_ms], row_to_item)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut items = Vec::new();
+        for r in rows {
+            items.push(r.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        let tags = self.list_day_tags(&day_key)?;
+        Ok(crate::calendar::assemble_day_digest(
+            year, month, day, &items, tags,
+        ))
     }
 
     fn record_audit(&self, action: &str, item_id: Option<&str>, detail_json: &str) -> Result<()> {
