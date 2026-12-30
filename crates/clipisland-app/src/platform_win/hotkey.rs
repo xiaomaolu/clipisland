@@ -7,11 +7,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 pub const HOTKEY_ID_OPEN: i32 = 1;
 pub const HOTKEY_ID_PAUSE: i32 = 2;
+pub const HOTKEY_ID_FILE_SEARCH: i32 = 3;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HotkeyRegistrationStatus {
     pub open_registered: bool,
     pub pause_registered: bool,
+    pub file_search_registered: bool,
 }
 
 /// Parses a human-readable hotkey string such as `"Alt+V"`, `"Ctrl+Shift+V"`, `"Win+Shift+V"`,
@@ -168,9 +170,16 @@ pub fn register_configured_hotkeys(hwnd: HWND, cfg: &HotkeyConfig) -> HotkeyRegi
             }
             None => true,
         };
+        let file_search_ok = match parse_hotkey_spec(&cfg.file_search) {
+            Some((mods, vk)) => {
+                RegisterHotKey(hwnd, HOTKEY_ID_FILE_SEARCH, HOT_KEY_MODIFIERS(mods), vk).is_ok()
+            }
+            None => true,
+        };
         HotkeyRegistrationStatus {
             open_registered: open_ok,
             pause_registered: pause_ok,
+            file_search_registered: file_search_ok,
         }
     }
 }
@@ -179,6 +188,7 @@ pub fn unregister_all_hotkeys(hwnd: HWND) {
     unsafe {
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID_OPEN);
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID_PAUSE);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_FILE_SEARCH);
     }
 }
 

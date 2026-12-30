@@ -211,7 +211,9 @@ impl UpdateWorker {
 /// 2. Silently removes any leftover `clipisland.exe.old` binary from the previous update.
 pub fn handle_post_update_startup() {
     let args: Vec<String> = std::env::args().collect();
+    let mut after_update = false;
     if let Some(pos) = args.iter().position(|a| a == "--after-update-pid") {
+        after_update = true;
         if let Some(pid_str) = args.get(pos + 1) {
             if let Ok(pid) = pid_str.parse::<u32>() {
                 unsafe {
@@ -222,6 +224,10 @@ pub fn handle_post_update_startup() {
                 }
             }
         }
+    }
+
+    if after_update && crate::platform_win::file_search_service::is_service_installed() {
+        let _ = crate::platform_win::file_search_service::request_restart_service_elevated();
     }
 
     if let Ok(current) = std::env::current_exe() {

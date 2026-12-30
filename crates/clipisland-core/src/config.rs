@@ -364,8 +364,14 @@ impl Default for AppearanceConfig {
 pub struct HotkeyConfig {
     pub open: String,
     pub pause: String,
+    #[serde(default = "default_file_search_hotkey")]
+    pub file_search: String,
     #[serde(default = "default_true")]
     pub auto_paste: bool,
+}
+
+fn default_file_search_hotkey() -> String {
+    "Ctrl+Alt+F".into()
 }
 
 impl Default for HotkeyConfig {
@@ -373,6 +379,7 @@ impl Default for HotkeyConfig {
         Self {
             open: "Alt+V".into(),
             pause: "Ctrl+Shift+Alt+V".into(),
+            file_search: default_file_search_hotkey(),
             auto_paste: true,
         }
     }

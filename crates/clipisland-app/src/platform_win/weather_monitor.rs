@@ -207,16 +207,33 @@ fn worker_loop() {
             }
         }
 
-        if hwnd_raw != 0 {
+        let notify_raw = svc
+            .ctrl
+            .lock()
+            .map(|g| if g.0 != 0 { g.0 } else { hwnd_raw })
+            .unwrap_or(hwnd_raw);
+        if notify_raw != 0 {
             unsafe {
                 let _ = PostMessageW(
-                    HWND(hwnd_raw as *mut c_void),
+                    HWND(notify_raw as *mut c_void),
                     WM_WEATHER_UPDATED,
                     WPARAM(0),
                     LPARAM(0),
                 );
             }
         }
+    }
+}
+
+/// Registers the main island HWND early at startup so initial weather card fetches
+/// (which call `snapshot` with `HWND::default()`) always deliver `WM_WEATHER_UPDATED`.
+pub fn register_notify_hwnd(notify_hwnd: HWND) {
+    if notify_hwnd.0 as usize == 0 {
+        return;
+    }
+    let svc = service();
+    if let Ok(mut st) = svc.ctrl.lock() {
+        st.0 = notify_hwnd.0 as usize;
     }
 }
 
