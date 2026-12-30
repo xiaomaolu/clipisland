@@ -30,7 +30,9 @@ use crate::platform_win::icons::{
     draw_pin, draw_search, draw_settings, draw_star, draw_trash,
 };
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
-use crate::platform_win::messages::WM_PERF_STATS_READY;
+use crate::platform_win::messages::{
+    WM_PERF_STATS_READY, WM_POPUP_BLOCKED, WM_POPUP_PICKED, WM_SETTINGS_ACTION_PICK_POPUP,
+};
 use crate::platform_win::net_monitor::{self, NetMonitor, WM_WIDGET_NET_SAMPLE};
 use crate::platform_win::notifications::{
     activate_notification_window, inspect_window_origin, install_shell_hook, uninstall_shell_hook,
@@ -39,13 +41,14 @@ use crate::platform_win::notifications::{
 };
 use crate::platform_win::ocr::{OcrWorker, WM_OCR_READY};
 use crate::platform_win::paste::send_direct_paste;
+use crate::platform_win::popup_blocker::{self, PopupBlockerWorker};
 use crate::platform_win::settings_window::{
-    close_settings_window, open_desktop_widgets_settings,
+    close_settings_window, current_settings_hwnd, open_desktop_widgets_settings,
     open_desktop_zones_settings as open_zones_settings_win, open_settings_window,
     open_storage_settings, peek_clear_draft_filter, refresh_settings_config, resolve_dark,
     restore_settings, sync_settings_trigger_config, take_updated_config,
-    update_clear_storage_snapshot, update_hotkey_status, update_notification_status,
-    update_perf_snapshot, update_updater_state, ClearStorageSnapshot,
+    update_clear_storage_snapshot, update_hotkey_status, update_notification_seen_apps,
+    update_notification_status, update_perf_snapshot, update_updater_state, ClearStorageSnapshot,
     WM_SETTINGS_ACTION_APPLY_UPDATE, WM_SETTINGS_ACTION_CHECK_UPDATE,
     WM_SETTINGS_ACTION_CLEAR_EXECUTE, WM_SETTINGS_ACTION_CLEAR_PREVIEW,
     WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
@@ -184,6 +187,10 @@ enum PendingPopupMenu {
         anchor: Option<POINT>,
     },
     ShelfContext(usize),
+    NotifContext {
+        idx: usize,
+        app_name: String,
+    },
     ActivateNotification {
         notif: SystemNotification,
         from_banner: bool,
@@ -326,6 +333,7 @@ struct AppRuntime {
     net_monitor: Option<NetMonitor>,
     update_state: UpdateState,
     notif_watcher: Option<NotificationWatcher>,
+    popup_blocker: PopupBlockerWorker,
     notif_feed: NotificationFeed,
     notif_status: NotificationListenerStatus,
     shell_hook_msg: Option<u32>,
@@ -470,6 +478,8 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         update_notification_status(notif_status.clone());
         let notif_feed = NotificationFeed::new(config.notifications.max_items);
 
+        let popup_blocker = PopupBlockerWorker::start(hwnd, config.popup_blocker.clone());
+
         let mut runtime = AppRuntime {
             hwnd,
             engine,
@@ -483,6 +493,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             net_monitor: NetMonitor::start(hwnd, config.resolve_data_dir()).ok(),
             update_state: UpdateState::Idle,
             notif_watcher,
+            popup_blocker,
             notif_feed,
             notif_status,
             shell_hook_msg,
@@ -533,7 +544,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                 let Some(ref mut rt) = *borrow else {
                     return;
                 };
-                if !rt.engine.config().shelf.enabled {
+                if rt.ole_drag_active || !rt.engine.config().shelf.enabled {
                     return;
                 }
                 match ev {
@@ -1031,6 +1042,23 @@ fn toggle_notif_group_at(rt: &mut AppRuntime, idx: usize, notif: &SystemNotifica
 fn sync_notification_watcher(rt: &mut AppRuntime) {
     let ncfg = rt.engine.config().notifications.clone();
     rt.notif_feed.set_max_items(ncfg.max_items);
+    if rt
+        .notif_feed
+        .prune_disallowed_apps(|app| ncfg.is_app_allowed(app))
+    {
+        if rt
+            .ui
+            .active_banner
+            .as_ref()
+            .is_some_and(|b| !ncfg.is_app_allowed(&b.app_name))
+        {
+            dismiss_notif_banner(rt);
+        }
+        rt.notif_status.total_synced = rt.notif_feed.items().len();
+        update_notification_status(rt.notif_status.clone());
+        refresh_notifications_view(rt);
+        render_and_present(rt);
+    }
     if ncfg.enabled {
         if rt.shell_hook_msg.is_none() {
             rt.shell_hook_msg = install_shell_hook(rt.hwnd);
@@ -1208,6 +1236,7 @@ fn handle_shell_hook_event(wparam: WPARAM, lparam: LPARAM) {
         if origin.is_foreground || origin.exe_path.is_empty() {
             return;
         }
+        let app_name = resolve_app_display_name(&origin.exe_path, None);
         let now_ms = chrono::Utc::now().timestamp_millis();
         APP.with(|slot| {
             let Ok(mut guard) = slot.try_borrow_mut() else {
@@ -1217,6 +1246,12 @@ fn handle_shell_hook_event(wparam: WPARAM, lparam: LPARAM) {
                 return;
             };
             if !rt.engine.config().notifications.enabled {
+                return;
+            }
+            if rt.notif_feed.record_seen_app(&app_name) {
+                update_notification_seen_apps(rt.notif_feed.seen_apps().to_vec());
+            }
+            if !rt.engine.config().notifications.is_app_allowed(&app_name) {
                 return;
             }
             if let Some(item) = rt.notif_feed.ingest_shell_flash(
@@ -1586,7 +1621,7 @@ fn build_drag_payload(rt: &AppRuntime, item: &ClipboardItem) -> Option<DragPaylo
             let png = rt.engine.read_copy_image_png(&item.id).ok()?;
             let dir = rt.engine.config().resolve_data_dir();
             let path = materialize_drag_image(&dir, &item.id, &png)?;
-            Some(DragPayload::Files(vec![path]))
+            Some(DragPayload::Image { path, png_bytes: png })
         }
         ItemType::File => {
             let paths: Vec<PathBuf> = item
@@ -1603,7 +1638,7 @@ fn build_drag_payload(rt: &AppRuntime, item: &ClipboardItem) -> Option<DragPaylo
         }
         ItemType::Link => {
             let url = item.link_url.clone().unwrap_or_else(|| item.preview.clone());
-            Some(DragPayload::Text(url))
+            Some(DragPayload::Link(url))
         }
         ItemType::Text | ItemType::Rich => rt
             .engine
@@ -2016,6 +2051,9 @@ fn run_pending_popup_menu(menu: PendingPopupMenu) {
             run_calendar_tag_menu_deferred(&day_key, anchor)
         }
         PendingPopupMenu::ShelfContext(idx) => run_shelf_context_menu_deferred(idx),
+        PendingPopupMenu::NotifContext { idx, app_name } => {
+            run_notif_context_menu_deferred(idx, &app_name)
+        }
         PendingPopupMenu::ActivateNotification { .. } => {}
     }
     APP.with(|slot| {
@@ -2027,6 +2065,69 @@ fn run_pending_popup_menu(menu: PendingPopupMenu) {
             }
         }
     });
+}
+
+/// Right-click context menu for a notification card/row: one-click mute for the source app
+/// (persisted to `notifications` filter config) or dismiss the single notification.
+fn run_notif_context_menu_deferred(idx: usize, app_name: &str) {
+    const CMD_MUTE_APP: usize = 0x790;
+    const CMD_DISMISS_ONE: usize = 0x791;
+
+    let snapshot = APP.with(|slot| {
+        let borrow = slot.borrow();
+        let rt = borrow.as_ref()?;
+        Some((rt.hwnd, rt.ui.dark_mode))
+    });
+    let Some((hwnd, dark_mode)) = snapshot else {
+        return;
+    };
+
+    let trimmed = app_name.trim();
+    let can_mute = !trimmed.is_empty() && trimmed != "布吉岛" && trimmed != "布吉岛 · 日历复盘";
+    let mute_label = format!("屏蔽「{trimmed}」的通知");
+    let mut entries: Vec<MenuEntry<'_>> = Vec::with_capacity(2);
+    if can_mute {
+        entries.push(
+            MenuEntry::action(CMD_MUTE_APP, &mute_label)
+                .with_icon(KubaiIcon::Bell)
+                .danger(),
+        );
+    }
+    entries.push(MenuEntry::action(CMD_DISMISS_ONE, "忽略此条通知").with_icon(KubaiIcon::Trash));
+
+    let cmd = show_popup_menu(hwnd, None, dark_mode, false, &entries);
+    if cmd == 0 {
+        return;
+    }
+
+    let mut updated_cfg: Option<AppConfig> = None;
+    APP.with(|slot| {
+        let Some(ref mut rt) = *slot.borrow_mut() else {
+            return;
+        };
+        if cmd == CMD_MUTE_APP && can_mute {
+            let mut next_cfg = rt.engine.config().clone();
+            next_cfg.notifications.set_app_allowed(trimmed, false);
+            let protector = WindowsDpapiProtector;
+            if rt.engine.update_config(next_cfg.clone(), &protector).is_ok() {
+                updated_cfg = Some(next_cfg);
+                sync_notification_watcher(rt);
+                trigger_pill_toast(rt, &format!("已屏蔽 {trimmed} 通知"));
+            }
+        } else if cmd == CMD_DISMISS_ONE {
+            if let Some(notif) = rt.ui.notifications.get(idx).cloned() {
+                if notif.is_group_header() {
+                    rt.ui.expanded_notif_groups.remove(&notif.dedup_key());
+                }
+                rt.notif_feed.dismiss_ids(&notif.effective_ids());
+                refresh_notifications_view(rt);
+                render_and_present(rt);
+            }
+        }
+    });
+    if let Some(cfg) = updated_cfg {
+        refresh_settings_config(&cfg);
+    }
 }
 
 /// Direct2D popup menu for toggling context tags on a calendar day (`项目A` / `客户X` / `bug排查` / `发票资料` / `重点复盘`)
@@ -3896,6 +3997,7 @@ unsafe extern "system" fn wnd_proc(
                             rt.ui.low_power = next_cfg.performance.low_power;
                             sync_notification_watcher(rt);
                             let live_cfg = rt.engine.config().clone();
+                            rt.popup_blocker.update_config(&live_cfg.popup_blocker);
                             refresh_settings_config(&live_cfg);
                             configure_net_monitor(rt);
                             synced_cfg = Some(live_cfg);
@@ -3977,7 +4079,22 @@ unsafe extern "system" fn wnd_proc(
                     let mut list_changed = false;
                     for ev in events {
                         match ev {
-                            NotificationWorkerEvent::Snapshot { items, status } => {
+                            NotificationWorkerEvent::Snapshot { mut items, status } => {
+                                let mut seen_added = false;
+                                for item in &items {
+                                    if rt.notif_feed.record_seen_app(&item.app_name) {
+                                        seen_added = true;
+                                    }
+                                }
+                                if seen_added {
+                                    update_notification_seen_apps(
+                                        rt.notif_feed.seen_apps().to_vec(),
+                                    );
+                                }
+                                {
+                                    let ncfg = &rt.engine.config().notifications;
+                                    items.retain(|i| ncfg.is_app_allowed(&i.app_name));
+                                }
                                 let newly = rt.notif_feed.ingest_wpn_snapshot(items);
                                 let mut next_status = status;
                                 next_status.total_synced = rt.notif_feed.items().len();
@@ -3998,22 +4115,29 @@ unsafe extern "system" fn wnd_proc(
                                 source_pid,
                                 source_exe,
                             } => {
-                                if let Some(latest) = rt.notif_feed.ingest_live_toast(
-                                    app_id,
-                                    app_name,
-                                    title,
-                                    body,
-                                    None,
-                                    arrived_at_ms,
-                                    source_hwnd,
-                                    source_pid,
-                                    source_exe,
-                                ) {
-                                    newest_arrived = Some(latest);
+                                if rt.notif_feed.record_seen_app(&app_name) {
+                                    update_notification_seen_apps(
+                                        rt.notif_feed.seen_apps().to_vec(),
+                                    );
                                 }
-                                rt.notif_status.total_synced = rt.notif_feed.items().len();
-                                update_notification_status(rt.notif_status.clone());
-                                list_changed = true;
+                                if rt.engine.config().notifications.is_app_allowed(&app_name) {
+                                    if let Some(latest) = rt.notif_feed.ingest_live_toast(
+                                        app_id,
+                                        app_name,
+                                        title,
+                                        body,
+                                        None,
+                                        arrived_at_ms,
+                                        source_hwnd,
+                                        source_pid,
+                                        source_exe,
+                                    ) {
+                                        newest_arrived = Some(latest);
+                                    }
+                                    rt.notif_status.total_synced = rt.notif_feed.items().len();
+                                    update_notification_status(rt.notif_status.clone());
+                                    list_changed = true;
+                                }
                             }
                             NotificationWorkerEvent::Status(status) => {
                                 let mut next_status = status;
@@ -4121,6 +4245,63 @@ unsafe extern "system" fn wnd_proc(
                     open_trigger_overlay_from_runtime(rt);
                 }
             });
+            LRESULT(0)
+        }
+        WM_SETTINGS_ACTION_PICK_POPUP => {
+            popup_blocker::start_window_picker(hwnd, current_settings_hwnd());
+            LRESULT(0)
+        }
+        WM_POPUP_BLOCKED => {
+            APP.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut rt) = *guard {
+                        let events = rt.popup_blocker.drain_pending_events();
+                        if !events.is_empty() {
+                            let mut next_cfg = rt.engine.config().clone();
+                            for ev in &events {
+                                next_cfg.popup_blocker.record_block_hit(&ev.rule_id);
+                            }
+                            let notify = next_cfg.popup_blocker.notify_on_block;
+                            let protector = WindowsDpapiProtector;
+                            let _ = rt.engine.update_config(next_cfg.clone(), &protector);
+                            rt.popup_blocker.update_config(&next_cfg.popup_blocker);
+                            refresh_settings_config(&next_cfg);
+                            if notify {
+                                if let Some(last) = events.last() {
+                                    let short_proc = last.process_name.trim_end_matches(".exe");
+                                    trigger_pill_toast(rt, &format!("已拦截弹窗 · {short_proc}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_POPUP_PICKED => {
+            if let Some(snap) = popup_blocker::take_picked_popup_snapshot() {
+                APP.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ref mut rt) = *guard {
+                            let mut next_cfg = rt.engine.config().clone();
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            if let Some(rule) =
+                                next_cfg.popup_blocker.add_rule_from_snapshot(&snap, now_ms)
+                            {
+                                let protector = WindowsDpapiProtector;
+                                if rt.engine.update_config(next_cfg.clone(), &protector).is_ok() {
+                                    rt.popup_blocker.update_config(&next_cfg.popup_blocker);
+                                    refresh_settings_config(&next_cfg);
+                                    trigger_pill_toast(
+                                        rt,
+                                        &format!("已拦截并记住 · {}", rule.name),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_TRIGGER_OVERLAY_CHANGED => {
@@ -4488,6 +4669,20 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        0x0305 /* WM_RENDERFORMAT */ => {
+            if wparam.0 as u32 == windows::Win32::System::Ole::CF_DIB.0 as u32 {
+                crate::platform_win::clipboard::render_delayed_dib_format();
+            }
+            LRESULT(0)
+        }
+        0x0306 /* WM_RENDERALLFORMATS */ => {
+            crate::platform_win::clipboard::render_all_delayed_formats(hwnd);
+            LRESULT(0)
+        }
+        0x0307 /* WM_DESTROYCLIPBOARD */ => {
+            crate::platform_win::clipboard::clear_delayed_image();
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
@@ -4730,6 +4925,7 @@ unsafe extern "system" fn wnd_proc(
                                     idx,
                                     was_previewed,
                                 });
+                                SetCapture(hwnd);
                                 ensure_anim_timer(rt);
                                 render_and_present(rt);
                                 return;
@@ -4741,12 +4937,14 @@ unsafe extern "system" fn wnd_proc(
                                     sy: y,
                                     idx,
                                 });
+                                SetCapture(hwnd);
                                 ensure_anim_timer(rt);
                                 render_and_present(rt);
                                 return;
                             }
                             HoverTarget::ShelfDragAll if !rt.ui.shelf_items.is_empty() => {
                                 rt.drag_candidate = Some(DragCandidate::ShelfAll { sx: px, sy: y });
+                                SetCapture(hwnd);
                                 return;
                             }
                             _ => {}
@@ -4766,7 +4964,9 @@ unsafe extern "system" fn wnd_proc(
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     let px = to_island_local_x(rt, x);
-                    rt.drag_candidate = None;
+                    if rt.drag_candidate.take().is_some() {
+                        let _ = ReleaseCapture();
+                    }
                     if rt.preview_pan_drag.take().is_some() {
                         rt.ui.preview_panning = false;
                         let _ = ReleaseCapture();
@@ -4825,6 +5025,7 @@ unsafe extern "system" fn wnd_proc(
                         return;
                     }
                     if let Some(cand) = rt.drag_candidate.take() {
+                        let _ = ReleaseCapture();
                         let shift = is_key_down(VK_SHIFT.0);
                         match cand {
                             DragCandidate::ClipboardItem { idx, was_previewed, .. } => {
@@ -4911,6 +5112,7 @@ unsafe extern "system" fn wnd_proc(
                             };
                             if (px - sx).hypot(y - sy) >= 6.0 {
                                 rt.drag_candidate = None;
+                                let _ = ReleaseCapture();
                                 match cand {
                                     DragCandidate::ClipboardItem { idx, .. } => {
                                         if let Some(item) = rt.ui.items.get(idx).cloned() {
@@ -4941,8 +5143,8 @@ unsafe extern "system" fn wnd_proc(
                                 return;
                             }
                         }
-                    } else {
-                        rt.drag_candidate = None;
+                    } else if rt.drag_candidate.take().is_some() {
+                        let _ = ReleaseCapture();
                     }
 
                     let next_hover = hit_test_hover(rt, px, y);
@@ -4965,23 +5167,36 @@ unsafe extern "system" fn wnd_proc(
             });
 
             if let Some(launch) = drag_to_launch {
+                // Temporarily make the Island click-through while dragging out so the cursor
+                // passes cleanly to any target app underneath and never triggers self-drop.
+                let prev_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let _ = SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    prev_ex | WS_EX_TRANSPARENT.0 as isize,
+                );
                 APP.with(|slot| {
-                    if let Some(ref mut rt) = *slot.borrow_mut() {
-                        rt.ole_drag_active = true;
-                        set_trigger_timer_active(rt, false);
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ref mut rt) = *guard {
+                            rt.ole_drag_active = true;
+                            set_trigger_timer_active(rt, false);
+                        }
                     }
                 });
                 match launch {
                     DragLaunch::Clipboard { item_id, payload } => {
                         let dropped = start_ole_drag(payload);
+                        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, prev_ex);
                         APP.with(|slot| {
-                            if let Some(ref mut rt) = *slot.borrow_mut() {
-                                rt.ole_drag_active = false;
-                                if dropped {
-                                    let _ = rt.engine.mark_used(&item_id);
-                                    if !rt.ui.preview_pinned {
-                                        collapse_to_pill(rt);
-                                        trigger_pill_toast(rt, "已拖放");
+                            if let Ok(mut guard) = slot.try_borrow_mut() {
+                                if let Some(ref mut rt) = *guard {
+                                    rt.ole_drag_active = false;
+                                    if dropped {
+                                        let _ = rt.engine.mark_used(&item_id);
+                                        if !rt.ui.preview_pinned {
+                                            collapse_to_pill(rt);
+                                            trigger_pill_toast(rt, "已拖放");
+                                        }
                                     }
                                 }
                             }
@@ -4990,19 +5205,22 @@ unsafe extern "system" fn wnd_proc(
                     DragLaunch::Shelf { paths } => {
                         let count = paths.len();
                         let dropped = start_ole_drag(DragPayload::Files(paths.clone()));
+                        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, prev_ex);
                         APP.with(|slot| {
-                            if let Some(ref mut rt) = *slot.borrow_mut() {
-                                rt.ole_drag_active = false;
-                                if dropped {
-                                    if rt.engine.config().shelf.auto_clear_after_drag {
-                                        rt.shelf.remove_paths(&paths);
-                                        refresh_shelf_view(rt);
-                                    }
-                                    if !rt.ui.preview_pinned {
-                                        collapse_to_pill(rt);
-                                        trigger_pill_toast(rt, &format!("已拖出 {count} 个文件"));
-                                    } else {
-                                        render_and_present(rt);
+                            if let Ok(mut guard) = slot.try_borrow_mut() {
+                                if let Some(ref mut rt) = *guard {
+                                    rt.ole_drag_active = false;
+                                    if dropped {
+                                        if rt.engine.config().shelf.auto_clear_after_drag {
+                                            rt.shelf.remove_paths(&paths);
+                                            refresh_shelf_view(rt);
+                                        }
+                                        if !rt.ui.preview_pinned {
+                                            collapse_to_pill(rt);
+                                            trigger_pill_toast(rt, &format!("已拖出 {count} 个文件"));
+                                        } else {
+                                            render_and_present(rt);
+                                        }
                                     }
                                 }
                             }
@@ -5027,6 +5245,22 @@ unsafe extern "system" fn wnd_proc(
                                 ensure_anim_timer(rt);
                                 render_and_present(rt);
                                 pending_popup = Some(PendingPopupMenu::ShelfContext(idx));
+                            }
+                        } else if rt.ui.is_notifications_view() {
+                            if let HoverTarget::NotifRow(idx)
+                            | HoverTarget::NotifCopyOtp(idx)
+                            | HoverTarget::NotifDismiss(idx) = hit_test_hover(rt, px, y)
+                            {
+                                if let Some(notif) = rt.ui.notifications.get(idx) {
+                                    let app_name = notif.app_name.clone();
+                                    rt.ui.notif_selected_index = idx;
+                                    ensure_anim_timer(rt);
+                                    render_and_present(rt);
+                                    pending_popup = Some(PendingPopupMenu::NotifContext {
+                                        idx,
+                                        app_name,
+                                    });
+                                }
                             }
                         } else if matches!(
                             rt.ui.active_view,

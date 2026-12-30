@@ -47,7 +47,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetCursorPos,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
     GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, LoadIconW,
     MA_NOACTIVATE, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
@@ -418,10 +418,9 @@ impl WidgetCtx {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
-                    let anchor = desktop_anchor();
                     let _ = SetWindowPos(
                         self.hwnd,
-                        anchor,
+                        HWND_BOTTOM,
                         0,
                         0,
                         0,
@@ -515,30 +514,6 @@ fn widget_ex_style(cfg: &DesktopWidgetConfig) -> windows::Win32::UI::WindowsAndM
         style |= WS_EX_TOPMOST;
     }
     style
-}
-
-unsafe fn desktop_anchor() -> HWND {
-    if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
-        if FindWindowExW(Some(&progman), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
-            return progman;
-        }
-        // Wallpaper slideshow / third-party wallpaper hosts can move the icon view into a
-        // WorkerW window: use that one when present.
-        let mut worker = HWND::default();
-        loop {
-            match FindWindowExW(None, Some(&worker), w!("WorkerW"), PCWSTR::null()) {
-                Ok(next) if !next.is_invalid() => {
-                    worker = next;
-                    if FindWindowExW(Some(&worker), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
-                        return worker;
-                    }
-                }
-                _ => break,
-            }
-        }
-        return progman;
-    }
-    HWND_BOTTOM
 }
 
 unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool, visible: bool) -> Option<HWND> {
@@ -1441,11 +1416,12 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_WINDOWPOSCHANGING => {
-            if let Some(ctx) = ctx_mut(hwnd) {
-                if ctx.cfg.layer == WidgetLayer::Desktop && lparam.0 != 0 {
+            if lparam.0 != 0 {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WidgetCtx;
+                if !ptr.is_null() && (*ptr).cfg.layer == WidgetLayer::Desktop {
                     let wp = &mut *(lparam.0 as *mut WINDOWPOS);
                     if (wp.flags & SWP_NOZORDER).0 == 0 {
-                        wp.hwndInsertAfter = desktop_anchor();
+                        wp.hwndInsertAfter = HWND_BOTTOM;
                     }
                 }
             }

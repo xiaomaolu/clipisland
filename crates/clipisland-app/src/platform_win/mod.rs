@@ -20,6 +20,7 @@ pub mod net_monitor;
 pub mod notifications;
 pub mod ocr;
 pub mod paste;
+pub mod popup_blocker;
 pub mod settings_window;
 pub mod shortcut;
 pub mod shell_icons;

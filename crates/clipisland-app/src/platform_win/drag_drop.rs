@@ -14,10 +14,11 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalUnlock, GHND, GLOBAL_ALLOC_FLAGS,
 };
+use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, RegisterDragDrop,
-    ReleaseStgMedium, RevokeDragDrop, CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY,
-    DROPEFFECT_NONE,
+    ReleaseStgMedium, RevokeDragDrop, CF_DIB, CF_HDROP, CF_TEXT, CF_UNICODETEXT, DROPEFFECT,
+    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{
@@ -26,10 +27,105 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-/// Payload prepared for a native Win32 OLE Drag-Out operation.
+/// Payload prepared for a native Win32 OLE Drag-Out operation across diverse target apps
+/// (WeChat, Feishu, Explorer, Chrome/Edge, VS Code, Office, Photoshop, Figma, Notepad).
 pub enum DragPayload {
     Files(Vec<PathBuf>),
     Text(String),
+    Link(String),
+    Image { path: PathBuf, png_bytes: Vec<u8> },
+}
+
+fn registered_format(name: &str) -> u16 {
+    let wide: Vec<u16> = OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) as u16 }
+}
+
+fn png_clip_format() -> u16 {
+    use std::sync::OnceLock;
+    static FMT: OnceLock<u16> = OnceLock::new();
+    *FMT.get_or_init(|| registered_format("PNG"))
+}
+
+fn url_wide_clip_format() -> u16 {
+    use std::sync::OnceLock;
+    static FMT: OnceLock<u16> = OnceLock::new();
+    *FMT.get_or_init(|| registered_format("UniformResourceLocatorW"))
+}
+
+fn url_ansi_clip_format() -> u16 {
+    use std::sync::OnceLock;
+    static FMT: OnceLock<u16> = OnceLock::new();
+    *FMT.get_or_init(|| registered_format("UniformResourceLocator"))
+}
+
+fn make_format_etc(cf: u16) -> FORMATETC {
+    FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
+
+unsafe fn alloc_hglobal_bytes(bytes: &[u8]) -> Result<HGLOBAL> {
+    let hmem = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GHND.0), bytes.len())?;
+    let ptr = GlobalLock(hmem) as *mut u8;
+    if ptr.is_null() {
+        return Err(Error::from_win32());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+    let _ = GlobalUnlock(hmem);
+    Ok(hmem)
+}
+
+unsafe fn alloc_hglobal_wide_nul(text: &str) -> Result<HGLOBAL> {
+    let wide: Vec<u16> = OsStr::new(text)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let byte_slice = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+    alloc_hglobal_bytes(byte_slice)
+}
+
+unsafe fn alloc_hglobal_ansi_nul(text: &str) -> Result<HGLOBAL> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    alloc_hglobal_bytes(&bytes)
+}
+
+unsafe fn alloc_hglobal_hdrop(paths: &[PathBuf]) -> Result<HGLOBAL> {
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        wide.extend(p.as_os_str().encode_wide());
+        wide.push(0);
+    }
+    wide.push(0);
+    let header_sz = std::mem::size_of::<DROPFILES>();
+    let total_bytes = header_sz + wide.len() * 2;
+    let hmem = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GHND.0), total_bytes)?;
+    let ptr = GlobalLock(hmem) as *mut u8;
+    if ptr.is_null() {
+        return Err(Error::from_win32());
+    }
+    let df = DROPFILES {
+        pFiles: header_sz as u32,
+        pt: POINT::default(),
+        fNC: BOOL(0),
+        fWide: BOOL(1),
+    };
+    std::ptr::write(ptr as *mut DROPFILES, df);
+    std::ptr::copy_nonoverlapping(
+        wide.as_ptr() as *const u8,
+        ptr.add(header_sz),
+        wide.len() * 2,
+    );
+    let _ = GlobalUnlock(hmem);
+    Ok(hmem)
 }
 
 /// High-level events emitted by a registered native Win32 OLE [`FileDropTarget`].
@@ -46,13 +142,7 @@ struct FileDropTarget {
 }
 
 fn hdrop_format_etc() -> FORMATETC {
-    FORMATETC {
-        cfFormat: CF_HDROP.0,
-        ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
-    }
+    make_format_etc(CF_HDROP.0)
 }
 
 fn has_hdrop_files(data_obj: &Option<IDataObject>) -> bool {
@@ -213,75 +303,96 @@ struct ClipDataObject {
 }
 
 impl ClipDataObject {
-    fn format_etc(&self) -> FORMATETC {
-        let cf = match self.payload {
-            DragPayload::Files(_) => CF_HDROP.0,
-            DragPayload::Text(_) => CF_UNICODETEXT.0,
-        };
-        FORMATETC {
-            cfFormat: cf,
-            ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as u32,
+    fn supported_formats(&self) -> Vec<FORMATETC> {
+        match &self.payload {
+            DragPayload::Files(_) => {
+                vec![make_format_etc(CF_HDROP.0), make_format_etc(CF_UNICODETEXT.0)]
+            }
+            DragPayload::Text(_) => {
+                vec![make_format_etc(CF_UNICODETEXT.0), make_format_etc(CF_TEXT.0)]
+            }
+            DragPayload::Link(_) => {
+                let mut v = vec![make_format_etc(CF_UNICODETEXT.0), make_format_etc(CF_TEXT.0)];
+                let uw = url_wide_clip_format();
+                if uw != 0 {
+                    v.push(make_format_etc(uw));
+                }
+                let ua = url_ansi_clip_format();
+                if ua != 0 {
+                    v.push(make_format_etc(ua));
+                }
+                v
+            }
+            DragPayload::Image { .. } => {
+                let mut v = vec![make_format_etc(CF_HDROP.0)];
+                let png_cf = png_clip_format();
+                if png_cf != 0 {
+                    v.push(make_format_etc(png_cf));
+                }
+                v.push(make_format_etc(CF_DIB.0));
+                v
+            }
         }
     }
 
     fn matches(&self, fmt: &FORMATETC) -> bool {
-        let expected = self.format_etc();
-        fmt.cfFormat == expected.cfFormat
-            && (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) != 0
-            && (fmt.dwAspect == DVASPECT_CONTENT.0 || fmt.dwAspect == 0)
+        if (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) == 0
+            || (fmt.dwAspect != DVASPECT_CONTENT.0 && fmt.dwAspect != 0)
+        {
+            return false;
+        }
+        self.supported_formats()
+            .iter()
+            .any(|f| f.cfFormat == fmt.cfFormat)
     }
 
-    fn alloc_hglobal(&self) -> Result<HGLOBAL> {
-        match &self.payload {
-            DragPayload::Text(text) => {
-                let wide: Vec<u16> = OsStr::new(text)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let bytes = wide.len() * 2;
-                unsafe {
-                    let hmem = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GHND.0), bytes)?;
-                    let ptr = GlobalLock(hmem) as *mut u16;
-                    if ptr.is_null() {
-                        return Err(Error::from_win32());
+    fn alloc_hglobal_for(&self, cf: u16) -> Result<HGLOBAL> {
+        unsafe {
+            match &self.payload {
+                DragPayload::Text(text) => {
+                    if cf == CF_UNICODETEXT.0 {
+                        alloc_hglobal_wide_nul(text)
+                    } else if cf == CF_TEXT.0 {
+                        alloc_hglobal_ansi_nul(text)
+                    } else {
+                        Err(Error::from_hresult(DV_E_FORMATETC))
                     }
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                    let _ = GlobalUnlock(hmem);
-                    Ok(hmem)
                 }
-            }
-            DragPayload::Files(paths) => {
-                let mut wide: Vec<u16> = Vec::new();
-                for p in paths {
-                    wide.extend(p.as_os_str().encode_wide());
-                    wide.push(0);
-                }
-                wide.push(0);
-                let header_sz = std::mem::size_of::<DROPFILES>();
-                let total_bytes = header_sz + wide.len() * 2;
-                unsafe {
-                    let hmem = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GHND.0), total_bytes)?;
-                    let ptr = GlobalLock(hmem) as *mut u8;
-                    if ptr.is_null() {
-                        return Err(Error::from_win32());
+                DragPayload::Link(url) => {
+                    if cf == CF_UNICODETEXT.0 || (cf != 0 && cf == url_wide_clip_format()) {
+                        alloc_hglobal_wide_nul(url)
+                    } else if cf == CF_TEXT.0 || (cf != 0 && cf == url_ansi_clip_format()) {
+                        alloc_hglobal_ansi_nul(url)
+                    } else {
+                        Err(Error::from_hresult(DV_E_FORMATETC))
                     }
-                    let df = DROPFILES {
-                        pFiles: header_sz as u32,
-                        pt: POINT::default(),
-                        fNC: BOOL(0),
-                        fWide: BOOL(1),
-                    };
-                    std::ptr::write(ptr as *mut DROPFILES, df);
-                    std::ptr::copy_nonoverlapping(
-                        wide.as_ptr() as *const u8,
-                        ptr.add(header_sz),
-                        wide.len() * 2,
-                    );
-                    let _ = GlobalUnlock(hmem);
-                    Ok(hmem)
+                }
+                DragPayload::Files(paths) => {
+                    if cf == CF_HDROP.0 {
+                        alloc_hglobal_hdrop(paths)
+                    } else if cf == CF_UNICODETEXT.0 {
+                        let joined = paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("\r\n");
+                        alloc_hglobal_wide_nul(&joined)
+                    } else {
+                        Err(Error::from_hresult(DV_E_FORMATETC))
+                    }
+                }
+                DragPayload::Image { path, png_bytes } => {
+                    if cf == CF_HDROP.0 {
+                        alloc_hglobal_hdrop(std::slice::from_ref(path))
+                    } else if cf != 0 && cf == png_clip_format() {
+                        alloc_hglobal_bytes(png_bytes)
+                    } else if cf == CF_DIB.0 {
+                        let dib = crate::platform_win::clipboard::png_to_dib_bytes(png_bytes)
+                            .ok_or_else(|| Error::from_hresult(DV_E_FORMATETC))?;
+                        alloc_hglobal_bytes(&dib)
+                    } else {
+                        Err(Error::from_hresult(DV_E_FORMATETC))
+                    }
                 }
             }
         }
@@ -296,7 +407,7 @@ impl IDataObject_Impl for ClipDataObject_Impl {
         if !self.matches(fmt) {
             return Err(Error::from_hresult(DV_E_FORMATETC));
         }
-        let hglobal = self.alloc_hglobal()?;
+        let hglobal = self.alloc_hglobal_for(fmt.cfFormat)?;
         Ok(STGMEDIUM {
             tymed: TYMED_HGLOBAL.0 as u32,
             u: STGMEDIUM_0 { hGlobal: hglobal },
@@ -345,7 +456,7 @@ impl IDataObject_Impl for ClipDataObject_Impl {
         if dwdirection != DATADIR_GET.0 as u32 {
             return Err(Error::from_hresult(E_NOTIMPL));
         }
-        let fmts = [self.format_etc()];
+        let fmts = self.supported_formats();
         unsafe { SHCreateStdEnumFmtEtc(&fmts) }
     }
 
@@ -367,13 +478,20 @@ impl IDataObject_Impl for ClipDataObject_Impl {
     }
 }
 
-/// Runs a native Win32 OLE Drag-and-Drop session (`DoDragDrop`) so images, files, and text
-/// can be dragged directly from ClipIsland into WeChat, Figma, Feishu, Explorer, or browsers.
+/// Runs a native Win32 OLE Drag-and-Drop session (`DoDragDrop`) so images, files, links, and text
+/// can be dragged directly from ClipIsland into WeChat, Figma, Feishu, Explorer, Word, VS Code, or browsers.
 pub fn start_ole_drag(payload: DragPayload) -> bool {
     let data_obj: IDataObject = ClipDataObject { payload }.into();
     let drop_src: IDropSource = ClipDropSource.into();
     let mut effect = DROPEFFECT::default();
-    let hr = unsafe { DoDragDrop(&data_obj, &drop_src, DROPEFFECT_COPY, &mut effect) };
+    let hr = unsafe {
+        DoDragDrop(
+            &data_obj,
+            &drop_src,
+            DROPEFFECT_COPY | DROPEFFECT_LINK,
+            &mut effect,
+        )
+    };
     hr == DRAGDROP_S_DROP && effect.0 != 0
 }
 
@@ -381,6 +499,19 @@ pub fn start_ole_drag(payload: DragPayload) -> bool {
 pub fn materialize_drag_image(data_dir: &Path, item_id: &str, png_bytes: &[u8]) -> Option<PathBuf> {
     let dir = data_dir.join("drag_tmp");
     let _ = fs::create_dir_all(&dir);
+    let short: String = item_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    let path = dir.join(format!("clipisland-{short}.png"));
+    // Fast-path cache hit: skip re-writing multi-MB PNG if already materialized on disk
+    if fs::metadata(&path)
+        .map(|m| m.len() as usize == png_bytes.len())
+        .unwrap_or(false)
+    {
+        return Some(path);
+    }
     // Keep drag_tmp bounded (at most 12 recent files)
     if let Ok(entries) = fs::read_dir(&dir) {
         let mut files: Vec<_> = entries
@@ -395,8 +526,6 @@ pub fn materialize_drag_image(data_dir: &Path, item_id: &str, png_bytes: &[u8]) 
             }
         }
     }
-    let short: String = item_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
-    let path = dir.join(format!("clipisland-{short}.png"));
     fs::write(&path, png_bytes).ok()?;
     Some(path)
 }

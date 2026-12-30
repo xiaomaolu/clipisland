@@ -837,10 +837,14 @@ unsafe extern "system" fn host_proc(
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 let ready = EDITOR.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .filter(|s| s.host == hwnd)
-                        .map(|s| !s.opening)
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|guard| {
+                            guard
+                                .as_ref()
+                                .filter(|s| s.host == hwnd)
+                                .map(|s| !s.opening)
+                        })
                         .unwrap_or(false)
                 });
                 if ready {

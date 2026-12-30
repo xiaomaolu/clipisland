@@ -32,6 +32,7 @@ pub const WM_SETTINGS_ACTION_RESET_ZONES: u32 = WM_APP + 41;
 pub const WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS: u32 = WM_APP + 42;
 pub const WM_SETTINGS_ACTION_CLEAR_PREVIEW: u32 = WM_APP + 43;
 pub const WM_SETTINGS_ACTION_CLEAR_EXECUTE: u32 = WM_APP + 44;
+pub const WM_SETTINGS_ACTION_PICK_POPUP: u32 = WM_APP + 57;
 
 // Overlays, shell icons, and telemetry workers
 pub const WM_TRIGGER_OVERLAY_CHANGED: u32 = WM_APP + 45;
@@ -43,6 +44,8 @@ pub const WM_SYS_SAMPLE: u32 = WM_APP + 53;
 pub const WM_WEATHER_UPDATED: u32 = WM_APP + 54;
 pub const WM_PERF_STATS_READY: u32 = WM_APP + 55;
 pub const WM_ZONE_EDITOR_ACTION: u32 = WM_APP + 56;
+pub const WM_POPUP_BLOCKED: u32 = WM_APP + 58;
+pub const WM_POPUP_PICKED: u32 = WM_APP + 59;
 
 #[cfg(test)]
 mod tests {
@@ -76,6 +79,7 @@ mod tests {
             WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS,
             WM_SETTINGS_ACTION_CLEAR_PREVIEW,
             WM_SETTINGS_ACTION_CLEAR_EXECUTE,
+            WM_SETTINGS_ACTION_PICK_POPUP,
             WM_TRIGGER_OVERLAY_CHANGED,
             WM_TRIGGER_OVERLAY_CLOSED,
             WM_SHELL_ICON_READY,
@@ -85,6 +89,8 @@ mod tests {
             WM_WEATHER_UPDATED,
             WM_PERF_STATS_READY,
             WM_ZONE_EDITOR_ACTION,
+            WM_POPUP_BLOCKED,
+            WM_POPUP_PICKED,
         ];
         let set: HashSet<u32> = all.into_iter().collect();
         assert_eq!(set.len(), all.len(), "duplicate WM_APP message ID detected");

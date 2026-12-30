@@ -2055,10 +2055,9 @@ impl ZoneCtx {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
-            let anchor = desktop_anchor();
             let _ = SetWindowPos(
                 self.hwnd,
-                anchor,
+                HWND_BOTTOM,
                 0,
                 0,
                 0,
@@ -2943,30 +2942,6 @@ fn show_zone_context_menu(hwnd: HWND, screen_pt: POINT, hit: ZoneHover) {
     }
 }
 
-unsafe fn desktop_anchor() -> HWND {
-    if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
-        if FindWindowExW(Some(&progman), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
-            return progman;
-        }
-        let mut worker = HWND::default();
-        loop {
-            match FindWindowExW(None, Some(&worker), w!("WorkerW"), PCWSTR::null()) {
-                Ok(next) if !next.is_invalid() => {
-                    worker = next;
-                    if FindWindowExW(Some(&worker), None, w!("SHELLDLL_DefView"), PCWSTR::null())
-                        .is_ok()
-                    {
-                        return worker;
-                    }
-                }
-                _ => break,
-            }
-        }
-        return progman;
-    }
-    HWND_BOTTOM
-}
-
 unsafe fn create_zone_window(
     cfg: &DesktopZoneConfig,
     entries: Vec<DesktopEntry>,
@@ -3099,12 +3074,13 @@ unsafe extern "system" fn zone_wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        // Event-driven desktop Z-order pinning: zero periodic 2.5s timers!
+        // Event-driven desktop Z-order pinning: O(1) HWND_BOTTOM with zero cross-process Win32 calls
+        // so Windows "Show Desktop" (Win+D / taskbar corner) can never deadlock or freeze.
         WM_WINDOWPOSCHANGING => {
             if lparam.0 != 0 {
                 let wp = &mut *(lparam.0 as *mut WINDOWPOS);
                 if (wp.flags & SWP_NOZORDER).0 == 0 {
-                    wp.hwndInsertAfter = desktop_anchor();
+                    wp.hwndInsertAfter = HWND_BOTTOM;
                 }
             }
             LRESULT(0)
