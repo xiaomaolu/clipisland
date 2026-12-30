@@ -12,6 +12,11 @@ use clipisland_core::config::AppConfig;
 
 fn main() {
     #[cfg(windows)]
+    if platform_win::file_search_service::handle_cli_args() {
+        return;
+    }
+
+    #[cfg(windows)]
     platform_win::updater::handle_post_update_startup();
 
     let mut config = AppConfig::default();

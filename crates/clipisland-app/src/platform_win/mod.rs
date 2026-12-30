@@ -11,6 +11,7 @@ pub mod drag_drop;
 pub mod dwm;
 pub mod edge_trigger;
 pub mod element_art;
+pub mod file_search_service;
 pub mod hotkey;
 pub mod icons;
 pub mod island_window;

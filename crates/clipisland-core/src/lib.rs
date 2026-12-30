@@ -2,6 +2,7 @@ pub mod calendar;
 pub mod config;
 pub mod desktop_zones;
 pub mod diagnostics;
+pub mod file_search;
 pub mod model;
 pub mod normalizer;
 pub mod notes;
