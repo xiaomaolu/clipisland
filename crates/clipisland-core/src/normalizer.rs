@@ -1,5 +1,7 @@
 use crate::config::HistoryConfig;
-use crate::model::{ClipboardPayload, CoreError, FileEntry, ItemType, NormalizedItem, Result};
+use crate::model::{
+    ClipboardFormatEntry, ClipboardPayload, CoreError, FileEntry, ItemType, NormalizedItem, Result,
+};
 use image::GenericImageView;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -24,15 +26,29 @@ impl DefaultNormalizer {
     pub fn update_config(&mut self, config: HistoryConfig) {
         self.config = config;
     }
-}
 
-impl Normalizer for DefaultNormalizer {
+    pub fn to_item_with_manifest(
+        &self,
+        payload: ClipboardPayload,
+        sensitive: bool,
+        mut manifest: Vec<ClipboardFormatEntry>,
+    ) -> Result<Option<NormalizedItem>> {
+        if manifest.is_empty() {
+            manifest = synthesize_format_manifest(&payload, self.config.save_rich_text);
+        }
+        let Some(mut item) = self.normalize_inner(payload, sensitive)? else {
+            return Ok(None);
+        };
+        attach_manifest_and_source(&mut item, &manifest);
+        Ok(Some(item))
+    }
+
     /// FR-001 normalization priority:
     /// 1. CF_HDROP (files) -> File
     /// 2. Bitmap / PNG / JPEG -> Image (normalized PNG + 160px thumbnail)
     /// 3. HTML / RTF (when enabled) -> Rich
     /// 4. Unicode text -> Link (if URL detected) or Text
-    fn to_item(&self, payload: ClipboardPayload, sensitive: bool) -> Result<Option<NormalizedItem>> {
+    fn normalize_inner(&self, payload: ClipboardPayload, sensitive: bool) -> Result<Option<NormalizedItem>> {
         // 1. Files (CF_HDROP)
         if let Some(paths) = payload.files {
             let cleaned: Vec<String> = paths
@@ -279,6 +295,91 @@ impl Normalizer for DefaultNormalizer {
             metadata_json: meta,
             searchable_text: searchable,
         }))
+    }
+}
+
+impl Normalizer for DefaultNormalizer {
+    fn to_item(&self, payload: ClipboardPayload, sensitive: bool) -> Result<Option<NormalizedItem>> {
+        self.to_item_with_manifest(payload, sensitive, Vec::new())
+    }
+}
+
+fn synthesize_format_manifest(
+    payload: &ClipboardPayload,
+    save_rich_text: bool,
+) -> Vec<ClipboardFormatEntry> {
+    let mut out = Vec::new();
+    if let Some(ref files) = payload.files {
+        let non_empty: usize = files.iter().filter(|s| !s.trim().is_empty()).count();
+        if non_empty > 0 {
+            let bytes: usize = files.iter().map(|s| s.len() + 2).sum();
+            out.push(ClipboardFormatEntry {
+                name: "CF_HDROP".to_string(),
+                bytes,
+                replayable: true,
+            });
+        }
+    }
+    if let Some(ref img) = payload.image_bytes {
+        if !img.is_empty() {
+            out.push(ClipboardFormatEntry {
+                name: "PNG/CF_DIB".to_string(),
+                bytes: img.len(),
+                replayable: true,
+            });
+        }
+    }
+    if let Some(ref html) = payload.html {
+        if !html.trim().is_empty() {
+            out.push(ClipboardFormatEntry {
+                name: "HTML Format".to_string(),
+                bytes: html.len(),
+                replayable: save_rich_text,
+            });
+        }
+    }
+    if let Some(ref rtf) = payload.rtf {
+        if !rtf.trim().is_empty() {
+            out.push(ClipboardFormatEntry {
+                name: "Rich Text Format".to_string(),
+                bytes: rtf.len(),
+                replayable: save_rich_text,
+            });
+        }
+    }
+    if let Some(ref plain) = payload.plain_text {
+        if !plain.trim().is_empty() {
+            out.push(ClipboardFormatEntry {
+                name: "CF_UNICODETEXT".to_string(),
+                bytes: plain.encode_utf16().count() * 2,
+                replayable: true,
+            });
+        }
+    }
+    out
+}
+
+fn attach_manifest_and_source(item: &mut NormalizedItem, manifest: &[ClipboardFormatEntry]) {
+    let mut val: serde_json::Value =
+        serde_json::from_str(&item.metadata_json).unwrap_or_else(|_| json!({}));
+    if !val.is_object() {
+        val = json!({});
+    }
+    if let Some(obj) = val.as_object_mut() {
+        if !manifest.is_empty() {
+            if let Ok(mv) = serde_json::to_value(manifest) {
+                obj.insert("formats".to_string(), mv);
+            }
+        }
+        if let Some(ref src) = item.source_app {
+            let trimmed = src.trim();
+            if !trimmed.is_empty() {
+                obj.insert("sources".to_string(), json!([trimmed]));
+            }
+        }
+    }
+    if let Ok(s) = serde_json::to_string(&val) {
+        item.metadata_json = s;
     }
 }
 

@@ -89,7 +89,11 @@ use clipisland_core::notifications::{
 };
 use clipisland_core::shelf::FileShelf;
 use clipisland_core::smart::{
-    extract_link_domain, extract_ocr_text, parse_color, try_pretty_json,
+    can_convert_to_markdown_table, clean_text_whitespace, convert_path_style,
+    convert_to_markdown_table, extract_link_domain, extract_merged_sources, extract_ocr_text,
+    flatten_png_onto_white_png, format_manifest_summary, has_ocr_text, is_valid_json,
+    looks_like_file_path, normalize_fullwidth_and_quotes, parse_color, try_minify_json,
+    try_pretty_json, PathStyle,
 };
 use clipisland_core::storage::{SqliteStorage, StorageLayout};
 use clipisland_core::trigger::{EdgeTriggerStateMachine, IslandVisibility, TriggerAction};
@@ -136,8 +140,8 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_A, VK_BACK, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MENU, VK_O, VK_OEM_COMMA, VK_P, VK_R,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_Z,
+    VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_J, VK_K, VK_LBUTTON, VK_LEFT, VK_MENU, VK_N, VK_O,
+    VK_OEM_COMMA, VK_P, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_Z,
 };
 use crate::platform_win::d2d_menu::{show_popup_menu, MenuEntry};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -166,6 +170,10 @@ const TIMER_STARTUP_SHORTCUT_PROMPT: usize = 13;
 /// `APP` `RefCell` borrow so nested messages can never cause a `BorrowMutError`.
 enum PendingPopupMenu {
     ClipboardClear,
+    ClipboardContext {
+        idx: usize,
+        anchor: Option<POINT>,
+    },
     ShelfContext(usize),
     ActivateNotification {
         notif: SystemNotification,
@@ -1888,6 +1896,9 @@ fn run_pending_popup_menu(menu: PendingPopupMenu) {
     });
     match menu {
         PendingPopupMenu::ClipboardClear => run_clipboard_clear_menu_deferred(),
+        PendingPopupMenu::ClipboardContext { idx, anchor } => {
+            run_clipboard_context_menu_deferred(idx, anchor)
+        }
         PendingPopupMenu::ShelfContext(idx) => run_shelf_context_menu_deferred(idx),
         PendingPopupMenu::ActivateNotification { .. } => {}
     }
@@ -1902,6 +1913,565 @@ fn run_pending_popup_menu(menu: PendingPopupMenu) {
     });
 }
 
+/// Fast 60fps helper: returns friendly primary source app name, appending `+N` when a copy session
+/// merged multiple source apps into the same history entry.
+fn format_item_source_badge(item: &ClipboardItem) -> String {
+    if item.metadata_json.contains("\"sources\"") {
+        let sources = extract_merged_sources(&item.metadata_json, item.source_app.as_deref());
+        if let Some(first) = sources.first() {
+            let lead = friendly_app_name(Some(first.as_str()));
+            if sources.len() > 1 {
+                return format!("{lead} +{}", sources.len() - 1);
+            }
+            return lead;
+        }
+    }
+    if item
+        .source_app
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        friendly_app_name(item.source_app.as_deref())
+    } else {
+        "剪贴板".to_string()
+    }
+}
+
+/// Returns true when a `File` history item's referenced files have all been moved or deleted.
+#[inline]
+fn is_broken_file_item(item: &ClipboardItem) -> bool {
+    item.item_type == ItemType::File
+        && !item.files.is_empty()
+        && item.files.iter().all(|f| !f.exists)
+}
+
+/// Computes a clean screen anchor point beside the selected row/card for keyboard (`Ctrl+Enter`) Paste As menus.
+fn compute_item_menu_anchor(rt: &AppRuntime, idx: usize) -> Option<POINT> {
+    let sr = rt.last_panel_screen_rect;
+    if sr.right <= sr.left || sr.bottom <= sr.top {
+        return None;
+    }
+    let scale = dpi_scale(rt.hwnd).max(0.5);
+    let vis = idx.saturating_sub(rt.ui.scroll_offset);
+    let list_top_dip = IslandUiModel::HEADER_HEIGHT + IslandUiModel::FILTER_HEIGHT;
+    let (ax, ay) = if rt.ui.is_horizontal() {
+        let step = IslandUiModel::HORIZ_CARD_WIDTH + IslandUiModel::HORIZ_CARD_GAP;
+        let lx = IslandUiModel::HORIZ_CARD_PAD_X + vis as f32 * step + 64.0;
+        let ly = list_top_dip + 88.0;
+        (sr.left + (lx * scale).round() as i32, sr.top + (ly * scale).round() as i32)
+    } else {
+        let ly = list_top_dip + vis as f32 * IslandUiModel::ROW_HEIGHT + 36.0;
+        ((sr.left + sr.right) / 2, sr.top + (ly * scale).round() as i32)
+    };
+    Some(POINT {
+        x: ax.clamp(sr.left + 24, (sr.right - 24).max(sr.left + 24)),
+        y: ay.clamp(sr.top + 48, (sr.bottom - 24).max(sr.top + 48)),
+    })
+}
+
+/// Finalizes a Paste As clipboard write: marks the history item used, respects `auto_paste` / `preview_pinned`,
+/// collapses to pill when appropriate, and triggers feedback toast.
+fn finish_paste_as_copy(
+    rt: &mut AppRuntime,
+    item_id: &str,
+    ok: bool,
+    toast_copy: &str,
+    toast_paste: &str,
+) {
+    if !ok {
+        rt.engine.record_error("CLIPBOARD_WRITE_BUSY");
+        rt.ui.toast_message = Some("剪贴板正忙，请重试".into());
+        render_and_present(rt);
+        return;
+    }
+    let _ = rt.engine.mark_used(item_id);
+    let should_paste = !rt.ui.preview_pinned
+        && rt.engine.config().hotkey.auto_paste
+        && !rt.prev_foreground.0.is_null();
+    let msg = if should_paste { toast_paste } else { toast_copy };
+    if !rt.ui.preview_pinned {
+        collapse_to_pill(rt);
+        if should_paste {
+            unsafe {
+                let _ = SetTimer(rt.hwnd, TIMER_AUTO_PASTE, 40, None);
+            }
+        }
+        trigger_pill_toast(rt, msg);
+    } else {
+        rt.ui.toast_message = Some(msg.into());
+        render_and_present(rt);
+    }
+}
+
+/// Direct2D "智能复制为 (Paste As)" context menu for any clipboard item (Right-Click or `Ctrl+Enter`).
+/// Zero `RefCell` borrows are held while `show_popup_menu` runs its modal loop.
+fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
+    const CMD_COPY_PRIMARY: usize = 0x701;
+    const CMD_COPY_PLAIN: usize = 0x702;
+    const CMD_TEXT_CLEAN_WS: usize = 0x703;
+    const CMD_TEXT_HALFWIDTH: usize = 0x704;
+    const CMD_TEXT_MD_TABLE: usize = 0x705;
+    const CMD_JSON_PRETTY: usize = 0x706;
+    const CMD_JSON_MINIFY: usize = 0x707;
+    const CMD_COLOR_HEX: usize = 0x708;
+    const CMD_COLOR_RGB: usize = 0x709;
+    const CMD_COLOR_HSL: usize = 0x70A;
+    const CMD_LINK_MD: usize = 0x70B;
+    const CMD_LINK_OPEN: usize = 0x70C;
+    const CMD_PATH_POSIX: usize = 0x70D;
+    const CMD_PATH_WSL: usize = 0x70E;
+    const CMD_PATH_WIN: usize = 0x70F;
+    const CMD_FILE_REVEAL: usize = 0x710;
+    const CMD_STAGE_SHELF: usize = 0x711;
+    const CMD_IMG_WHITE_BG: usize = 0x712;
+    const CMD_IMG_JPEG_FILE: usize = 0x713;
+    const CMD_IMG_OCR_TEXT: usize = 0x714;
+    const CMD_IMG_EXPORT_PNG: usize = 0x715;
+    const CMD_TOGGLE_PIN: usize = 0x716;
+    const CMD_TOGGLE_FAV: usize = 0x717;
+    const CMD_COPY_DIAG: usize = 0x718;
+    const CMD_DELETE: usize = 0x719;
+
+    let snapshot = APP.with(|slot| {
+        let borrow = slot.borrow();
+        let rt = borrow.as_ref()?;
+        let item = rt.ui.items.get(idx)?.clone();
+        let locked = is_sensitive_locked(rt, &item);
+        let plain_opt = if !locked
+            && matches!(item.item_type, ItemType::Text | ItemType::Rich | ItemType::Link)
+        {
+            rt.engine.read_copy_text(&item.id).ok()
+        } else {
+            None
+        };
+        let html_opt = if !locked && item.item_type == ItemType::Rich {
+            rt.engine
+                .read_copy_rich(&item.id)
+                .ok()
+                .flatten()
+                .and_then(|(ext, body)| (ext == "html").then_some(body))
+        } else {
+            None
+        };
+        let auto_paste = !rt.ui.preview_pinned
+            && rt.engine.config().hotkey.auto_paste
+            && !rt.prev_foreground.0.is_null();
+        Some((
+            rt.hwnd,
+            rt.ui.dark_mode,
+            auto_paste,
+            locked,
+            item,
+            plain_opt,
+            html_opt,
+        ))
+    });
+
+    let Some((hwnd, dark_mode, auto_paste, locked, item, plain_opt, html_opt)) = snapshot else {
+        return;
+    };
+
+    let verb = if auto_paste { "粘贴" } else { "复制" };
+    let primary_lbl = match item.item_type {
+        ItemType::Rich => format!("{verb}原富文本"),
+        ItemType::Image => format!("{verb}原图"),
+        ItemType::File => format!("{verb}文件引用"),
+        ItemType::Link => format!("{verb}链接"),
+        ItemType::Text => format!("{verb}原文"),
+    };
+    let plain_str = plain_opt.as_deref().unwrap_or("");
+    let can_table = !locked
+        && matches!(item.item_type, ItemType::Text | ItemType::Rich)
+        && can_convert_to_markdown_table(plain_str, html_opt.as_deref());
+    let can_json = !locked
+        && matches!(item.item_type, ItemType::Text | ItemType::Rich)
+        && is_valid_json(plain_str);
+    let parsed_col = if !locked && item.item_type == ItemType::Text {
+        parse_color(plain_str)
+    } else {
+        None
+    };
+    let path_source: Option<String> = if item.item_type == ItemType::File && !item.files.is_empty() {
+        Some(
+            item.files
+                .iter()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    } else if !locked && item.item_type == ItemType::Text && looks_like_file_path(plain_str) {
+        Some(plain_str.to_string())
+    } else {
+        None
+    };
+    let broken_all = is_broken_file_item(&item);
+    let has_any_existing_file = item.files.iter().any(|f| f.exists);
+    let img_has_ocr = !locked && item.item_type == ItemType::Image && has_ocr_text(&item.metadata_json);
+
+    let hex_meta = parsed_col.map(|c| c.to_hex()).unwrap_or_default();
+    let rgb_meta = parsed_col.map(|c| c.to_rgb_string()).unwrap_or_default();
+    let hsl_meta = parsed_col.map(|c| c.to_hsl_string()).unwrap_or_default();
+    let fmt_summary = format_manifest_summary(&item.metadata_json)
+        .unwrap_or_else(|| format!("{:?}", item.item_type));
+    let merged_sources = extract_merged_sources(&item.metadata_json, item.source_app.as_deref());
+
+    let mut entries: Vec<MenuEntry<'_>> = Vec::with_capacity(18);
+    entries.push(
+        MenuEntry::action(CMD_COPY_PRIMARY, &primary_lbl)
+            .with_icon(KubaiIcon::Clipboard)
+            .with_meta("Enter")
+            .with_enabled(!(item.item_type == ItemType::File && broken_all)),
+    );
+
+    if matches!(item.item_type, ItemType::Rich | ItemType::File) {
+        let plain_lbl = if item.item_type == ItemType::File {
+            "复制为纯路径文本"
+        } else {
+            "复制为纯文本（去格式）"
+        };
+        entries.push(
+            MenuEntry::action(CMD_COPY_PLAIN, plain_lbl)
+                .with_icon(KubaiIcon::AlignLeft)
+                .with_meta("Shift+Enter"),
+        );
+    }
+
+    if item.item_type == ItemType::Link {
+        entries.push(
+            MenuEntry::action(CMD_LINK_MD, "复制为 Markdown 链接")
+                .with_icon(KubaiIcon::Code)
+                .with_meta("Shift+Enter"),
+        );
+        entries.push(
+            MenuEntry::action(CMD_LINK_OPEN, "在浏览器打开")
+                .with_icon(KubaiIcon::Link)
+                .with_meta("Ctrl+O"),
+        );
+    }
+
+    if !locked && matches!(item.item_type, ItemType::Text | ItemType::Rich) && !plain_str.is_empty() {
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::action(CMD_TEXT_CLEAN_WS, "去首尾空白与多余空行")
+                .with_icon(KubaiIcon::AlignLeft),
+        );
+        entries.push(
+            MenuEntry::action(CMD_TEXT_HALFWIDTH, "全角转半角 · 统一引号")
+                .with_icon(KubaiIcon::FileText),
+        );
+        if can_table {
+            entries.push(
+                MenuEntry::action(CMD_TEXT_MD_TABLE, "转为 Markdown 表格")
+                    .with_icon(KubaiIcon::Code),
+            );
+        }
+        if can_json {
+            entries.push(
+                MenuEntry::action(CMD_JSON_PRETTY, "格式化 JSON")
+                    .with_icon(KubaiIcon::Braces),
+            );
+            entries.push(
+                MenuEntry::action(CMD_JSON_MINIFY, "压缩单行 JSON")
+                    .with_icon(KubaiIcon::Braces),
+            );
+        }
+        if parsed_col.is_some() {
+            entries.push(MenuEntry::Separator);
+            entries.push(
+                MenuEntry::action(CMD_COLOR_HEX, "复制 HEX")
+                    .with_icon(KubaiIcon::Palette)
+                    .with_meta(&hex_meta),
+            );
+            entries.push(
+                MenuEntry::action(CMD_COLOR_RGB, "复制 RGB")
+                    .with_icon(KubaiIcon::Palette)
+                    .with_meta(&rgb_meta),
+            );
+            entries.push(
+                MenuEntry::action(CMD_COLOR_HSL, "复制 HSL")
+                    .with_icon(KubaiIcon::Palette)
+                    .with_meta(&hsl_meta),
+            );
+        }
+    }
+
+    if path_source.is_some() {
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::action(CMD_PATH_POSIX, "复制正斜杠路径 (C:/…)")
+                .with_icon(KubaiIcon::Code),
+        );
+        entries.push(
+            MenuEntry::action(CMD_PATH_WSL, "复制 WSL 路径 (/mnt/c/…)")
+                .with_icon(KubaiIcon::Code),
+        );
+        entries.push(
+            MenuEntry::action(CMD_PATH_WIN, "复制 Windows 路径 (C:\\…)")
+                .with_icon(KubaiIcon::Folder),
+        );
+        if item.item_type == ItemType::File {
+            entries.push(
+                MenuEntry::action(CMD_FILE_REVEAL, "在资源管理器定位")
+                    .with_icon(KubaiIcon::Folder)
+                    .with_enabled(has_any_existing_file),
+            );
+            entries.push(
+                MenuEntry::action(CMD_STAGE_SHELF, "放入顶部文件中转站")
+                    .with_icon(KubaiIcon::Inbox)
+                    .with_enabled(has_any_existing_file),
+            );
+        }
+    }
+
+    if !locked && item.item_type == ItemType::Image {
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::action(CMD_IMG_WHITE_BG, "复制白底图像（防黑边）")
+                .with_icon(KubaiIcon::Image),
+        );
+        entries.push(
+            MenuEntry::action(CMD_IMG_JPEG_FILE, "复制为压缩 JPG 文件")
+                .with_icon(KubaiIcon::Image)
+                .with_meta("86% · ≤2560px"),
+        );
+        if img_has_ocr {
+            entries.push(
+                MenuEntry::action(CMD_IMG_OCR_TEXT, "复制图中 OCR 文字")
+                    .with_icon(KubaiIcon::FileText),
+            );
+        }
+        entries.push(
+            MenuEntry::action(CMD_IMG_EXPORT_PNG, "导出原图 PNG")
+                .with_icon(KubaiIcon::HardDrive),
+        );
+        entries.push(
+            MenuEntry::action(CMD_STAGE_SHELF, "暂存到顶部文件中转站")
+                .with_icon(KubaiIcon::Inbox),
+        );
+    }
+
+    entries.push(MenuEntry::Separator);
+    entries.push(
+        MenuEntry::action(
+            CMD_TOGGLE_PIN,
+            if item.pinned { "取消置顶" } else { "置顶" },
+        )
+        .with_icon(KubaiIcon::Pin)
+        .with_meta("Ctrl+P"),
+    );
+    entries.push(
+        MenuEntry::action(
+            CMD_TOGGLE_FAV,
+            if item.favorite { "取消收藏" } else { "收藏" },
+        )
+        .with_icon(KubaiIcon::Star)
+        .with_meta("Ctrl+D"),
+    );
+    entries.push(
+        MenuEntry::action(CMD_COPY_DIAG, "格式与来源诊断")
+            .with_icon(KubaiIcon::Activity)
+            .with_meta(&fmt_summary),
+    );
+    entries.push(MenuEntry::Separator);
+    entries.push(
+        MenuEntry::action(CMD_DELETE, "删除")
+            .with_icon(KubaiIcon::Trash)
+            .with_meta("Del")
+            .danger(),
+    );
+
+    let selected_cmd = show_popup_menu(hwnd, anchor, dark_mode, false, &entries);
+    if selected_cmd == 0 {
+        return;
+    }
+
+    APP.with(|slot| {
+        let Some(ref mut rt) = *slot.borrow_mut() else {
+            return;
+        };
+        match selected_cmd {
+            CMD_COPY_PRIMARY => copy_item(rt, item, false),
+            CMD_COPY_PLAIN | CMD_LINK_MD => copy_item(rt, item, true),
+            CMD_LINK_OPEN => {
+                let url = item.link_url.unwrap_or(item.preview);
+                if open_url_in_browser(&url) {
+                    collapse_to_pill(rt);
+                    trigger_pill_toast(rt, "已打开链接");
+                }
+            }
+            CMD_TEXT_CLEAN_WS => {
+                let cleaned = clean_text_whitespace(plain_str);
+                let ok = write_plain_text(rt.hwnd, &rt.formats, &cleaned);
+                finish_paste_as_copy(rt, &item.id, ok, "已复制净空文本", "已粘贴净空文本");
+            }
+            CMD_TEXT_HALFWIDTH => {
+                let norm = normalize_fullwidth_and_quotes(plain_str);
+                let ok = write_plain_text(rt.hwnd, &rt.formats, &norm);
+                finish_paste_as_copy(rt, &item.id, ok, "已复制规范化文本", "已粘贴规范化文本");
+            }
+            CMD_TEXT_MD_TABLE => {
+                if let Some(md) = convert_to_markdown_table(plain_str, html_opt.as_deref()) {
+                    let ok = write_plain_text(rt.hwnd, &rt.formats, &md);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制 Markdown 表格", "已粘贴 Markdown 表格");
+                }
+            }
+            CMD_JSON_PRETTY => {
+                if let Some(pretty) = try_pretty_json(plain_str) {
+                    let ok = write_plain_text(rt.hwnd, &rt.formats, &pretty);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制格式化 JSON", "已粘贴格式化 JSON");
+                }
+            }
+            CMD_JSON_MINIFY => {
+                if let Some(mini) = try_minify_json(plain_str) {
+                    let ok = write_plain_text(rt.hwnd, &rt.formats, &mini);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制单行 JSON", "已粘贴单行 JSON");
+                }
+            }
+            CMD_COLOR_HEX => {
+                if let Some(c) = parsed_col {
+                    let s = c.to_hex();
+                    let ok = write_plain_text(rt.hwnd, &rt.formats, &s);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制 HEX", "已粘贴 HEX");
+                }
+            }
+            CMD_COLOR_RGB => {
+                if let Some(c) = parsed_col {
+                    let s = c.to_rgb_string();
+                    let ok = write_plain_text(rt.hwnd, &rt.formats, &s);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制 RGB", "已粘贴 RGB");
+                }
+            }
+            CMD_COLOR_HSL => {
+                if let Some(c) = parsed_col {
+                    let s = c.to_hsl_string();
+                    let ok = write_plain_text(rt.hwnd, &rt.formats, &s);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制 HSL", "已粘贴 HSL");
+                }
+            }
+            CMD_PATH_POSIX => {
+                if let Some(ref src) = path_source {
+                    let converted = convert_path_style(src, PathStyle::PosixSlash);
+                    let ok = write_plain_text(rt.hwnd, &rt.formats, &converted);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制正斜杠路径", "已粘贴正斜杠路径");
+                }
+            }
+            CMD_PATH_WSL => {
+                if let Some(ref src) = path_source {
+                    let converted = convert_path_style(src, PathStyle::WslMount);
+                    let ok = write_plain_text(rt.hwnd, &rt.formats, &converted);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制 WSL 路径", "已粘贴 WSL 路径");
+                }
+            }
+            CMD_PATH_WIN => {
+                if let Some(ref src) = path_source {
+                    let converted = convert_path_style(src, PathStyle::WindowsBackslash);
+                    let ok = write_plain_text(rt.hwnd, &rt.formats, &converted);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制 Windows 路径", "已粘贴 Windows 路径");
+                }
+            }
+            CMD_FILE_REVEAL => {
+                if let Some(f) = item.files.iter().find(|f| f.exists) {
+                    let _ = reveal_in_explorer(&PathBuf::from(&f.path));
+                }
+            }
+            CMD_STAGE_SHELF => {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let mut paths = Vec::new();
+                if item.item_type == ItemType::File {
+                    for f in &item.files {
+                        let p = PathBuf::from(&f.path);
+                        if p.exists() {
+                            paths.push(p);
+                        }
+                    }
+                } else if item.item_type == ItemType::Image {
+                    if let Ok(png) = rt.engine.read_copy_image_png(&item.id) {
+                        let dir = rt.engine.config().resolve_data_dir();
+                        if let Some(p) = materialize_drag_image(&dir, &item.id, &png) {
+                            paths.push(p);
+                        }
+                    }
+                }
+                let added = rt.shelf.add_paths(paths, now_ms);
+                if added > 0 {
+                    rt.ui.toast_message = Some(format!("已放入中转站 ({added})"));
+                    render_and_present(rt);
+                }
+            }
+            CMD_IMG_WHITE_BG => {
+                let ok = rt
+                    .engine
+                    .read_copy_image_png(&item.id)
+                    .and_then(|png| flatten_png_onto_white_png(&png, None))
+                    .map(|white_png| write_image_png(rt.hwnd, &rt.formats, &white_png))
+                    .unwrap_or(false);
+                finish_paste_as_copy(rt, &item.id, ok, "已复制白底图像", "已粘贴白底图像");
+            }
+            CMD_IMG_JPEG_FILE => {
+                if let Ok(jpg_path) = rt.engine.save_image_jpeg_to_exports(&item.id, 86, Some(2560))
+                {
+                    let path_str = jpg_path.to_string_lossy().to_string();
+                    let ok = write_file_drop(rt.hwnd, &rt.formats, &[path_str]);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制压缩 JPG", "已粘贴压缩 JPG");
+                } else {
+                    rt.ui.toast_message = Some("JPG 压缩失败".into());
+                    render_and_present(rt);
+                }
+            }
+            CMD_IMG_OCR_TEXT => {
+                if let Some(ocr) = extract_ocr_text(&item.metadata_json) {
+                    let ok = write_plain_text(rt.hwnd, &rt.formats, &ocr);
+                    finish_paste_as_copy(rt, &item.id, ok, "已复制 OCR 文字", "已粘贴 OCR 文字");
+                }
+            }
+            CMD_IMG_EXPORT_PNG => {
+                if let Ok(dest) = rt.engine.save_image_to_exports(&item.id) {
+                    let _ = reveal_in_explorer(&dest);
+                    rt.ui.toast_message = Some("已导出 PNG 原图".into());
+                    render_and_present(rt);
+                }
+            }
+            CMD_TOGGLE_PIN => {
+                let _ = rt.engine.set_pinned(&item.id, !item.pinned);
+                refresh_list(rt);
+                render_and_present(rt);
+            }
+            CMD_TOGGLE_FAV => {
+                let _ = rt.engine.set_favorite(&item.id, !item.favorite);
+                refresh_list(rt);
+                render_and_present(rt);
+            }
+            CMD_COPY_DIAG => {
+                let srcs = if merged_sources.is_empty() {
+                    "未知来源".to_string()
+                } else {
+                    merged_sources
+                        .iter()
+                        .map(|s| friendly_app_name(Some(s.as_str())))
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                };
+                let health = rt.engine.capture_reliability_summary().summary_line();
+                let report = format!(
+                    "类型: {:?} · 大小: {}\n来源会话: {}\n捕获格式清单: {}\n{}",
+                    item.item_type,
+                    format_bytes(item.size_bytes),
+                    srcs,
+                    fmt_summary,
+                    health
+                );
+                let _ = write_plain_text(rt.hwnd, &rt.formats, &report);
+                rt.ui.toast_message = Some(format!("已复制诊断 · {fmt_summary}"));
+                render_and_present(rt);
+            }
+            CMD_DELETE => {
+                delete_item_with_undo(rt, &item.id);
+            }
+            _ => {}
+        }
+    });
+}
+
 /// Shows a native Win32 popup menu for high-frequency clipboard quick-clearing.
 /// Safely splits data snapshot, modal `TrackPopupMenu` (zero borrows held), and action execution.
 fn run_clipboard_clear_menu_deferred() {
@@ -1912,6 +2482,8 @@ fn run_clipboard_clear_menu_deferred() {
     const CMD_CLEAR_IMAGES: usize = 0x605;
     const CMD_CLEAR_ALL_CONFIRM: usize = 0x606;
     const CMD_OPEN_PRECISION: usize = 0x607;
+    const CMD_CLEAR_BROKEN_FILES: usize = 0x608;
+    const CMD_SHOW_CAPTURE_HEALTH: usize = 0x609;
 
     let prepared = APP.with(|slot| {
         let borrow = slot.borrow();
@@ -1971,6 +2543,8 @@ fn run_clipboard_clear_menu_deferred() {
         let p_7d = rt.engine.preview_clear(&f_7d).unwrap_or_default();
         let p_img = rt.engine.preview_clear(&f_img).unwrap_or_default();
         let p_all = rt.engine.preview_clear(&f_all).unwrap_or_default();
+        let broken_files = rt.engine.count_broken_file_items();
+        let diag_summary = rt.engine.capture_reliability_summary();
         let ctx_name = if !kw.is_empty() {
             "搜索结果".to_string()
         } else {
@@ -1992,6 +2566,8 @@ fn run_clipboard_clear_menu_deferred() {
             p_7d,
             p_img,
             p_all,
+            broken_files,
+            diag_summary,
         ))
     });
 
@@ -2011,6 +2587,8 @@ fn run_clipboard_clear_menu_deferred() {
         p_7d,
         p_img,
         p_all,
+        broken_files,
+        diag_summary,
     )) = prepared
     else {
         return;
@@ -2043,6 +2621,11 @@ fn run_clipboard_clear_menu_deferred() {
     } else {
         "0".to_string()
     };
+    let m_broken = format!("{broken_files}");
+    let m_diag = format!(
+        "记录 {} · 合并 {} · 异常 {}",
+        diag_summary.recorded, diag_summary.dedup_merged, diag_summary.failures
+    );
     let m_all = if p_all.match_count > 0 {
         format!(
             "{} · {}",
@@ -2054,7 +2637,7 @@ fn run_clipboard_clear_menu_deferred() {
     };
     let confirm_all = format!("再次点击清空 ({m_all})");
 
-    let mut entries: Vec<MenuEntry<'_>> = Vec::with_capacity(10);
+    let mut entries: Vec<MenuEntry<'_>> = Vec::with_capacity(13);
     if let Some(ref pc) = p_cur {
         entries.push(
             MenuEntry::action(CMD_CLEAR_CURRENT, &cur_lbl)
@@ -2088,6 +2671,12 @@ fn run_clipboard_clear_menu_deferred() {
             .with_meta(&m_img)
             .with_enabled(p_img.match_count > 0),
     );
+    entries.push(
+        MenuEntry::action(CMD_CLEAR_BROKEN_FILES, "失效文件引用")
+            .with_icon(KubaiIcon::Folder)
+            .with_meta(&m_broken)
+            .with_enabled(broken_files > 0),
+    );
     entries.push(MenuEntry::Separator);
     entries.push(
         MenuEntry::action(CMD_CLEAR_ALL_CONFIRM, "清空全部（保留收藏）")
@@ -2098,6 +2687,11 @@ fn run_clipboard_clear_menu_deferred() {
             .with_confirm(&confirm_all),
     );
     entries.push(MenuEntry::Separator);
+    entries.push(
+        MenuEntry::action(CMD_SHOW_CAPTURE_HEALTH, "捕获健康度")
+            .with_icon(KubaiIcon::Activity)
+            .with_meta(&m_diag),
+    );
     entries.push(
         MenuEntry::action(CMD_OPEN_PRECISION, "精准清理…").with_icon(KubaiIcon::Settings),
     );
@@ -2127,6 +2721,19 @@ fn run_clipboard_clear_menu_deferred() {
                 }
                 CMD_CLEAR_IMAGES => {
                     let _ = execute_clipboard_clear(rt, f_img);
+                }
+                CMD_CLEAR_BROKEN_FILES => {
+                    if let Ok(rep) = rt.engine.clean_broken_file_items() {
+                        let n = rep.deleted_ids.len();
+                        refresh_list(rt);
+                        sync_settings_clear_snapshot(rt, None);
+                        rt.ui.toast_message = Some(format!("已清理 {n} 条失效文件引用"));
+                        render_and_present(rt);
+                    }
+                }
+                CMD_SHOW_CAPTURE_HEALTH => {
+                    rt.ui.toast_message = Some(diag_summary.summary_line());
+                    render_and_present(rt);
                 }
                 CMD_CLEAR_ALL_CONFIRM => {
                     let _ = execute_clipboard_clear(rt, f_all);
@@ -2750,7 +3357,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CAPTURE_READY => {
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
-                    if let Some(result) = rt.capture.receive(&rt.engine) {
+                    if let Some(result) = rt.capture.receive(&mut rt.engine) {
                         match result.and_then(|capture| match capture {
                             Some(prepared) => rt.engine.commit_capture(prepared),
                             None => Ok(None),
@@ -4153,15 +4760,30 @@ unsafe extern "system" fn wnd_proc(
             let mut pending_popup: Option<PendingPopupMenu> = None;
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
-                    if rt.ui.visibility == IslandVisibility::Expanded && rt.ui.is_shelf_view() {
+                    if rt.ui.visibility == IslandVisibility::Expanded {
                         let px = to_island_local_x(rt, x);
-                        if let HoverTarget::ShelfRow(idx) | HoverTarget::ShelfRemove(idx) =
-                            hit_test_hover(rt, px, y)
-                        {
-                            rt.ui.shelf_selected_index = idx;
-                            ensure_anim_timer(rt);
-                            render_and_present(rt);
-                            pending_popup = Some(PendingPopupMenu::ShelfContext(idx));
+                        if rt.ui.is_shelf_view() {
+                            if let HoverTarget::ShelfRow(idx) | HoverTarget::ShelfRemove(idx) =
+                                hit_test_hover(rt, px, y)
+                            {
+                                rt.ui.shelf_selected_index = idx;
+                                ensure_anim_timer(rt);
+                                render_and_present(rt);
+                                pending_popup = Some(PendingPopupMenu::ShelfContext(idx));
+                            }
+                        } else if rt.ui.active_view == IslandView::Clipboard {
+                            if let HoverTarget::Row(idx) | HoverTarget::RowAction(idx, _) =
+                                hit_test_hover(rt, px, y)
+                            {
+                                rt.ui.selected_index = idx;
+                                refresh_preview_data(rt);
+                                ensure_anim_timer(rt);
+                                render_and_present(rt);
+                                pending_popup = Some(PendingPopupMenu::ClipboardContext {
+                                    idx,
+                                    anchor: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -4313,9 +4935,24 @@ unsafe extern "system" fn wnd_proc(
                             open_settings_from_runtime(rt);
                             return;
                         }
-                        if vk == VK_A.0 && !rt.ui.search_query.is_empty() {
+                        if vk == VK_F.0 || (vk == VK_A.0 && !rt.ui.search_query.is_empty()) {
                             rt.ui.search_select_all();
                             rt.ui.caret_visible = true;
+                            render_and_present(rt);
+                            return;
+                        }
+                        if vk == VK_J.0 || vk == VK_N.0 || vk == VK_K.0 {
+                            let step = if vk == VK_K.0 { -1 } else { 1 };
+                            if rt.ui.is_shelf_view() {
+                                rt.ui.move_shelf_selection(step);
+                            } else if rt.ui.is_notifications_view() {
+                                rt.ui.move_notif_selection(step);
+                            } else {
+                                load_more(rt, step);
+                                rt.ui.move_selection(step);
+                                refresh_preview_data(rt);
+                            }
+                            ensure_anim_timer(rt);
                             render_and_present(rt);
                             return;
                         }
@@ -4330,6 +4967,13 @@ unsafe extern "system" fn wnd_proc(
                             return;
                         }
                         if rt.ui.active_view == IslandView::Clipboard {
+                            if vk == VK_RETURN.0 && !rt.ui.items.is_empty() {
+                                let idx = rt.ui.selected_index.min(rt.ui.items.len() - 1);
+                                let anchor = compute_item_menu_anchor(rt, idx);
+                                pending_popup =
+                                    Some(PendingPopupMenu::ClipboardContext { idx, anchor });
+                                return;
+                            }
                             if vk == VK_Z.0 && rt.engine.can_undo_delete() {
                                 trigger_undo_delete(rt);
                                 return;
@@ -7926,14 +8570,10 @@ fn render_and_present(app: &mut AppRuntime) {
                         );
                     }
 
-                    let app_name = if item.source_app.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                        friendly_app_name(item.source_app.as_deref())
-                    } else {
-                        "剪贴板".to_string()
-                    };
+                    let app_name = format_item_source_badge(item);
                     let rel_time = format_relative_time(item.created_at, now_ms);
                     let has_ocr = item.item_type == ItemType::Image
-                        && clipisland_core::smart::has_ocr_text(&item.metadata_json);
+                        && has_ocr_text(&item.metadata_json);
 
                     // Full-Bleed Horizontal Image Card via GPU ID2D1BitmapBrush (zero offscreen PushLayer!)
                     let mut rendered_full_bleed = false;
@@ -8151,10 +8791,17 @@ fn render_and_present(app: &mut AppRuntime) {
 
                         // Card Footer: size/badges on left + 4 crisp action buttons on hover/selection
                         let size_str = format_bytes(item.size_bytes);
+                        let broken_suffix = if is_broken_file_item(item) {
+                            " · 已失效"
+                        } else {
+                            ""
+                        };
                         let badge = if item.pinned {
-                            format!("{size_str} · 固定")
+                            format!("{size_str} · 固定{broken_suffix}")
                         } else if item.favorite {
-                            format!("{size_str} · 收藏")
+                            format!("{size_str} · 收藏{broken_suffix}")
+                        } else if !broken_suffix.is_empty() {
+                            format!("{size_str}{broken_suffix}")
                         } else {
                             size_str
                         };
@@ -8398,30 +9045,28 @@ fn render_and_present(app: &mut AppRuntime) {
                         &b_c_ink1,
                     );
 
-                    // Clean human-readable metadata: domain/app · relative_time · size · OCR/pin/fav
+                    // Clean human-readable metadata: domain/app · relative_time · size · OCR/broken/pin/fav
                     let rel_time = format_relative_time(item.created_at, now_ms);
                     let size_str = format_bytes(item.size_bytes);
-                    let app_name = if item.source_app.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                        friendly_app_name(item.source_app.as_deref())
-                    } else {
-                        "剪贴板".to_string()
-                    };
+                    let app_name = format_item_source_badge(item);
                     let lead = if item.item_type == ItemType::Link {
                         item.link_url
                             .as_deref()
                             .or(Some(item.preview.as_str()))
                             .and_then(extract_link_domain)
-                            .unwrap_or_else(|| app_name.to_string())
+                            .unwrap_or(app_name)
                     } else if let Some(col) = smart_col {
                         col.to_rgb_string()
                     } else {
-                        app_name.to_string()
+                        app_name
                     };
                     let has_ocr = item.item_type == ItemType::Image
-                        && clipisland_core::smart::has_ocr_text(&item.metadata_json);
+                        && has_ocr_text(&item.metadata_json);
+                    let broken_file = is_broken_file_item(item);
                     let meta = format!(
-                        "{lead}   {rel_time}   {size_str}{}{}{}",
+                        "{lead}   {rel_time}   {size_str}{}{}{}{}",
                         if has_ocr { "   OCR" } else { "" },
+                        if broken_file { "   已失效" } else { "" },
                         if item.pinned { "   已固定" } else { "" },
                         if item.favorite { "   收藏" } else { "" }
                     );

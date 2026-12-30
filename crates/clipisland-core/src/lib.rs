@@ -18,19 +18,24 @@ pub mod widgets; // desktop cards model
 use crate::config::{AppConfig, HistoryConfig};
 use crate::diagnostics::DiagnosticLogger;
 use crate::model::{
-    CaptureContext, ClipboardItem, ClipboardPayload, NormalizedItem, ItemType, ListQuery, Page, PerfSnapshot, PruneReport, Result,
-    RuntimeState,
+    CaptureContext, CaptureDiagEntry, CaptureDiagOutcome, CaptureReliabilitySummary,
+    ClipboardFormatEntry, ClipboardItem, ClipboardPayload, CoreError, ItemType, ListQuery,
+    NormalizedItem, Page, PerfSnapshot, PruneReport, Result, RuntimeState,
 };
-use crate::normalizer::{DefaultNormalizer, Normalizer};
+use crate::normalizer::DefaultNormalizer;
 use crate::preview::{
     build_file_preview, build_link_preview, build_text_preview, FilePreview, ImagePreview,
     LinkPreview, TextPreview,
 };
 use crate::privacy::{KeyProtector, PrivacyService};
+use crate::smart::{encode_white_bg_jpeg, extract_format_manifest};
 use crate::storage::{SqliteStorage, StorageLayout};
 use chrono::Utc;
 use image::GenericImageView;
+use std::collections::VecDeque;
 use std::path::PathBuf;
+
+pub const CAPTURE_DIAG_RING_CAP: usize = 100;
 
 /// A single authorized capture. The worker needs neither a database connection nor the master key.
 pub struct CapturePlan {
@@ -46,15 +51,33 @@ pub struct PreparedCapture {
 }
 
 impl CapturePlan {
-    pub fn prepare(self, mut payload: ClipboardPayload) -> Result<Option<PreparedCapture>> {
+    pub fn source_app(&self) -> Option<&str> {
+        self.context.source_app.as_deref()
+    }
+
+    pub fn prepare(self, payload: ClipboardPayload) -> Result<Option<PreparedCapture>> {
+        self.prepare_with_manifest(payload, Vec::new())
+    }
+
+    pub fn prepare_with_manifest(
+        self,
+        mut payload: ClipboardPayload,
+        format_manifest: Vec<ClipboardFormatEntry>,
+    ) -> Result<Option<PreparedCapture>> {
         payload.context = self.context;
         if payload.captured_at_ms == 0 {
             payload.captured_at_ms = Utc::now().timestamp_millis();
         }
-        let sensitive = payload.plain_text.as_deref()
+        let sensitive = payload
+            .plain_text
+            .as_deref()
             .is_some_and(|text| self.privacy.detect_sensitive_text(text));
-        Ok(DefaultNormalizer::new(self.history).to_item(payload, sensitive)?
-            .map(|item| PreparedCapture { item, generation: self.generation }))
+        Ok(DefaultNormalizer::new(self.history)
+            .to_item_with_manifest(payload, sensitive, format_manifest)?
+            .map(|item| PreparedCapture {
+                item,
+                generation: self.generation,
+            }))
     }
 }
 
@@ -77,6 +100,7 @@ pub struct ClipIslandEngine {
     logger: DiagnosticLogger,
     state: RuntimeState,
     last_deleted: Option<DeletedSnapshot>,
+    capture_diag_ring: VecDeque<CaptureDiagEntry>,
     last_search_ms: u64,
     last_trigger_ms: u64,
 }
@@ -129,6 +153,7 @@ impl ClipIslandEngine {
             logger,
             state,
             last_deleted: None,
+            capture_diag_ring: VecDeque::with_capacity(CAPTURE_DIAG_RING_CAP),
             last_search_ms: 0,
             last_trigger_ms: 0,
         })
@@ -200,21 +225,93 @@ impl ClipIslandEngine {
         self.logger.warn("runtime_error", Some(code));
     }
 
+    fn push_capture_diag(&mut self, entry: CaptureDiagEntry) {
+        if self.capture_diag_ring.len() >= CAPTURE_DIAG_RING_CAP {
+            self.capture_diag_ring.pop_front();
+        }
+        self.capture_diag_ring.push_back(entry);
+    }
+
+    pub fn record_capture_diag(
+        &mut self,
+        outcome: CaptureDiagOutcome,
+        source_app: Option<String>,
+        format_count: usize,
+    ) {
+        self.push_capture_diag(CaptureDiagEntry {
+            ts_ms: Utc::now().timestamp_millis(),
+            outcome,
+            item_type: None,
+            source_app,
+            format_count,
+            bytes: 0,
+        });
+    }
+
+    pub fn capture_diagnostics(&self) -> &VecDeque<CaptureDiagEntry> {
+        &self.capture_diag_ring
+    }
+
+    pub fn capture_reliability_summary(&self) -> CaptureReliabilitySummary {
+        let mut s = CaptureReliabilitySummary {
+            total_events: self.capture_diag_ring.len(),
+            ..Default::default()
+        };
+        for ev in &self.capture_diag_ring {
+            match ev.outcome {
+                CaptureDiagOutcome::Recorded => s.recorded += 1,
+                CaptureDiagOutcome::DedupMerged => s.dedup_merged += 1,
+                CaptureDiagOutcome::SkippedPrivacyExcluded => s.privacy_excluded += 1,
+                CaptureDiagOutcome::ClipboardBusy | CaptureDiagOutcome::DecodeFailed => {
+                    s.failures += 1;
+                }
+                _ => s.skipped_other += 1,
+            }
+        }
+        s
+    }
+
     /// Processes an incoming OS clipboard capture through privacy filter -> normalizer ->
-    /// 30s dedup -> SQLite+Blob upsert -> category/global pruning -> thumb cache LRU limit.
+    /// 30s/cross-app dedup -> SQLite+Blob upsert -> category/global pruning -> thumb cache LRU limit.
     pub fn ingest(&mut self, payload: ClipboardPayload) -> Result<Option<ClipboardItem>> {
-        let Some(plan) = self.plan_capture(payload.context.clone()) else { return Ok(None) };
-        let Some(capture) = plan.prepare(payload)? else { return Ok(None) };
-        self.commit_capture(capture)
+        let src = payload.context.source_app.clone();
+        let Some(plan) = self.plan_capture(payload.context.clone()) else {
+            return Ok(None);
+        };
+        match plan.prepare(payload) {
+            Ok(Some(capture)) => self.commit_capture(capture),
+            Ok(None) => {
+                self.record_capture_diag(CaptureDiagOutcome::SkippedEmpty, src, 0);
+                Ok(None)
+            }
+            Err(err) => {
+                let outcome = match err {
+                    CoreError::InvalidArgument(_) => CaptureDiagOutcome::SkippedOversize,
+                    _ => CaptureDiagOutcome::DecodeFailed,
+                };
+                self.record_capture_diag(outcome, src, 0);
+                Err(err)
+            }
+        }
     }
 
     pub fn plan_capture(&mut self, context: CaptureContext) -> Option<CapturePlan> {
         if self.state.paused {
+            self.record_capture_diag(
+                CaptureDiagOutcome::SkippedPaused,
+                context.source_app.clone(),
+                0,
+            );
             return None;
         }
         self.state.recording_excluded = !self.privacy.should_record(&context);
         if self.state.recording_excluded {
             self.logger.info("capture_excluded_by_privacy", None);
+            self.record_capture_diag(
+                CaptureDiagOutcome::SkippedPrivacyExcluded,
+                context.source_app.clone(),
+                0,
+            );
             return None;
         }
         Some(CapturePlan {
@@ -235,18 +332,50 @@ impl ClipIslandEngine {
         }
         let norm = capture.item;
         let has_thumb = norm.image_thumb_png.is_some();
-        let (item, _deduped) = self
+        let format_count = extract_format_manifest(&norm.metadata_json).len().max(1);
+        let ts_ms = norm.created_at;
+        let item_type = norm.item_type;
+        let bytes = norm.size_bytes;
+        let src_app = norm.source_app.clone();
+        let (item, deduped) = self
             .storage
             .upsert(norm, &self.config.history, &self.privacy)?;
+
+        self.push_capture_diag(CaptureDiagEntry {
+            ts_ms,
+            outcome: if deduped {
+                CaptureDiagOutcome::DedupMerged
+            } else {
+                CaptureDiagOutcome::Recorded
+            },
+            item_type: Some(item_type),
+            source_app: src_app,
+            format_count,
+            bytes,
+        });
 
         let _ = self
             .storage
             .prune(&self.config.history, self.config.privacy.secure_delete_temp)?;
         if has_thumb {
-            let _ = self.storage.enforce_thumb_cache_limit(self.config.performance.thumb_cache_max_bytes);
+            let _ = self
+                .storage
+                .enforce_thumb_cache_limit(self.config.performance.thumb_cache_max_bytes);
         }
         self.refresh_counts();
         Ok(Some(self.privacy.mask_item(item)))
+    }
+
+    pub fn count_broken_file_items(&self) -> usize {
+        self.storage.count_broken_file_items().unwrap_or(0)
+    }
+
+    pub fn clean_broken_file_items(&mut self) -> Result<PruneReport> {
+        let report = self
+            .storage
+            .delete_broken_file_items(self.config.privacy.secure_delete_temp)?;
+        self.refresh_counts();
+        Ok(report)
     }
 
     pub fn list(&mut self, query: &ListQuery) -> Result<Page<ClipboardItem>> {
@@ -489,6 +618,25 @@ impl ClipIslandEngine {
             .exports_dir
             .join(format!("clipisland-img-{ts}-{short_id}.png"));
         std::fs::write(&dest, png)?;
+        Ok(dest)
+    }
+
+    pub fn save_image_jpeg_to_exports(
+        &self,
+        id: &str,
+        quality: u8,
+        max_edge: Option<u32>,
+    ) -> Result<PathBuf> {
+        let png = self.read_copy_image_png(id)?;
+        let jpg = encode_white_bg_jpeg(&png, quality, max_edge)?;
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let short_id = &id[..8.min(id.len())];
+        let dest = self
+            .storage
+            .layout()
+            .exports_dir
+            .join(format!("clipisland-img-{ts}-{short_id}.jpg"));
+        std::fs::write(&dest, jpg)?;
         Ok(dest)
     }
 
@@ -1135,5 +1283,106 @@ mod tests {
         let r_unknown = engine.clear_by_filter(&unknown_filter).unwrap();
         assert_eq!(r_unknown.report.deleted_ids.len(), 1);
         assert_eq!(engine.list(&ListQuery::default()).unwrap().total, 1); // only pinned_link left
+    }
+
+    #[test]
+    fn phase1_format_manifest_cross_app_merge_diagnostics_and_broken_files() {
+        use crate::smart::{extract_format_manifest, extract_merged_sources};
+
+        let dir = tempdir().unwrap();
+        let mut engine = test_engine(dir.path());
+        let base_ts = 1_760_000_000_000i64;
+
+        // 1. Copy HTML+Text in Chrome -> format_manifest & initial source recorded
+        let item1 = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("hello phase1".into()),
+                html: Some("<b>hello phase1</b>".into()),
+                context: CaptureContext {
+                    source_app: Some("chrome.exe".into()),
+                    ..Default::default()
+                },
+                captured_at_ms: base_ts,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        let fmts = extract_format_manifest(&item1.metadata_json);
+        assert!(fmts.iter().any(|f| f.name == "HTML Format"));
+        assert!(fmts.iter().any(|f| f.name == "CF_UNICODETEXT"));
+
+        // 2. Copy identical text 2 minutes later from Code.exe -> cross-app session merges sources!
+        let item2 = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("hello phase1".into()),
+                context: CaptureContext {
+                    source_app: Some("Code.exe".into()),
+                    ..Default::default()
+                },
+                captured_at_ms: base_ts + 120_000,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(item2.id, item1.id);
+        let merged_sources =
+            extract_merged_sources(&item2.metadata_json, item2.source_app.as_deref());
+        assert_eq!(merged_sources, vec!["chrome.exe", "Code.exe"]);
+
+        // 3. Excluded password manager increments privacy_excluded in capture_reliability_summary
+        let excluded = engine
+            .ingest(ClipboardPayload {
+                plain_text: Some("top-secret".into()),
+                context: CaptureContext {
+                    source_app: Some("1Password.exe".into()),
+                    ..Default::default()
+                },
+                captured_at_ms: base_ts + 121_000,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(excluded.is_none());
+        let summary = engine.capture_reliability_summary();
+        assert_eq!(summary.total_events, 3);
+        assert_eq!(summary.recorded, 1);
+        assert_eq!(summary.dedup_merged, 1);
+        assert_eq!(summary.privacy_excluded, 1);
+
+        // 4. Live file liveness & broken file cleanup (preserving pinned items)
+        let f_temp = dir.path().join("ephemeral.txt");
+        let f_pinned = dir.path().join("pinned_gone.txt");
+        std::fs::write(&f_temp, b"abc").unwrap();
+        std::fs::write(&f_pinned, b"xyz").unwrap();
+
+        let fi_temp = engine
+            .ingest(ClipboardPayload {
+                files: Some(vec![f_temp.to_string_lossy().to_string()]),
+                captured_at_ms: base_ts + 130_000,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        let fi_pin = engine
+            .ingest(ClipboardPayload {
+                files: Some(vec![f_pinned.to_string_lossy().to_string()]),
+                captured_at_ms: base_ts + 131_000,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        engine.set_pinned(&fi_pin.id, true).unwrap();
+        assert_eq!(engine.count_broken_file_items(), 0);
+
+        // Delete both files on disk -> live list immediately marks exists = false, and cleanup
+        // removes only the unpinned broken file item!
+        std::fs::remove_file(&f_temp).unwrap();
+        std::fs::remove_file(&f_pinned).unwrap();
+        let reloaded = engine.get_raw_item(&fi_temp.id).unwrap();
+        assert!(!reloaded.files[0].exists);
+        assert_eq!(engine.count_broken_file_items(), 1);
+
+        let cleaned = engine.clean_broken_file_items().unwrap();
+        assert_eq!(cleaned.deleted_ids, vec![fi_temp.id]);
+        assert!(engine.get_raw_item(&fi_pin.id).is_ok());
     }
 }

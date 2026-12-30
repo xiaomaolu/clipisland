@@ -391,3 +391,83 @@ pub struct PerfSnapshot {
     pub last_search_ms: u64,
     pub last_trigger_ms: u64,
 }
+
+/// Single OS clipboard format observed during a capture event (`format_manifest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFormatEntry {
+    pub name: String,
+    pub bytes: usize,
+    pub replayable: bool,
+}
+
+/// Zero-plaintext outcome classification for the last 100 clipboard capture events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureDiagOutcome {
+    Recorded,
+    DedupMerged,
+    SkippedPaused,
+    SkippedPrivacyExcluded,
+    SkippedEmpty,
+    SkippedOversize,
+    ClipboardBusy,
+    DecodeFailed,
+}
+
+impl CaptureDiagOutcome {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Recorded => "已入库",
+            Self::DedupMerged => "会话合并",
+            Self::SkippedPaused => "暂停跳过",
+            Self::SkippedPrivacyExcluded => "隐私排除",
+            Self::SkippedEmpty => "空内容跳过",
+            Self::SkippedOversize => "超限跳过",
+            Self::ClipboardBusy => "剪贴板占用",
+            Self::DecodeFailed => "解码失败",
+        }
+    }
+
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Self::ClipboardBusy | Self::DecodeFailed)
+    }
+}
+
+/// Single ring-buffer entry for capture reliability diagnostics (never stores clipboard plaintext).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureDiagEntry {
+    pub ts_ms: i64,
+    pub outcome: CaptureDiagOutcome,
+    pub item_type: Option<ItemType>,
+    pub source_app: Option<String>,
+    pub format_count: usize,
+    pub bytes: usize,
+}
+
+/// Aggregated statistics over the in-memory 100-event capture diagnostic ring.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureReliabilitySummary {
+    pub total_events: usize,
+    pub recorded: usize,
+    pub dedup_merged: usize,
+    pub privacy_excluded: usize,
+    pub skipped_other: usize,
+    pub failures: usize,
+}
+
+impl CaptureReliabilitySummary {
+    pub fn summary_line(&self) -> String {
+        if self.total_events == 0 {
+            return "监听就绪 · 暂无捕获记录".to_string();
+        }
+        format!(
+            "近 {} 次 · 入库 {} · 合并 {} · 隐私拦截 {} · 失败 {}",
+            self.total_events,
+            self.recorded,
+            self.dedup_merged,
+            self.privacy_excluded,
+            self.failures
+        )
+    }
+}
+
