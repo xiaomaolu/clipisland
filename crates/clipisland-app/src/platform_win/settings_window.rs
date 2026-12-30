@@ -386,7 +386,13 @@ struct QuickAddSpec {
     icon: KubaiIcon,
 }
 
-const QUICK_ADD_SPECS: [QuickAddSpec; 4] = [
+const QUICK_ADD_SPECS: [QuickAddSpec; 5] = [
+    QuickAddSpec {
+        kind: WidgetKind::Calendar,
+        title: "日历卡",
+        subtitle: "本地时间轴与日标记",
+        icon: KubaiIcon::Calendar,
+    },
     QuickAddSpec {
         kind: WidgetKind::SystemMonitor,
         title: "监测卡",
@@ -413,14 +419,14 @@ const QUICK_ADD_SPECS: [QuickAddSpec; 4] = [
     },
 ];
 
-fn quick_add_card_rects(cx: f32, cr: f32) -> [(WidgetKind, D2D_RECT_F); 4] {
-    let gap = 8.0;
+fn quick_add_card_rects(cx: f32, cr: f32) -> [(WidgetKind, D2D_RECT_F); 5] {
+    let gap = 7.0;
     let total_w = (cr - cx).max(240.0);
-    let btn_w = (total_w - gap * 3.0) / 4.0;
+    let btn_w = (total_w - gap * 4.0) / 5.0;
     let mut out = [(
         WidgetKind::Text,
         D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
-    ); 4];
+    ); 5];
     for (i, spec) in QUICK_ADD_SPECS.iter().enumerate() {
         let l = cx + i as f32 * (btn_w + gap);
         out[i] = (
@@ -6768,6 +6774,9 @@ fn widget_list_meta(w: &DesktopWidgetConfig) -> String {
             if w.show_sys_chart { parts.push("实时曲线"); }
             let summary = if parts.is_empty() { "系统监测".to_string() } else { parts.join(" + ") };
             format!("{summary} · {layer}{through}")
+        }
+        WidgetKind::Calendar => {
+            format!("本地时间轴日历 · 日标记 · {layer}{through}")
         }
     }
 }

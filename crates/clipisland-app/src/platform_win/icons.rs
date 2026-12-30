@@ -438,6 +438,17 @@ pub unsafe fn draw_folder(
     draw_kubai_icon(rt, KubaiIcon::Folder, x, y, 16.0, brush, stroke, false);
 }
 
+pub unsafe fn draw_calendar(
+    rt: &ID2D1RenderTarget,
+    x: f32,
+    y: f32,
+    active: bool,
+    brush: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    draw_kubai_icon(rt, KubaiIcon::Calendar, x, y, 16.0, brush, stroke, active);
+}
+
 /// Draws clean bare 16x16 Kubai Icons item type marks (ZERO background box, round caps/joins).
 pub unsafe fn draw_item_bare_icon(
     rt: &ID2D1RenderTarget,

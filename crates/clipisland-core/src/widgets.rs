@@ -57,6 +57,8 @@ pub enum WidgetKind {
     StickyNote,
     /// Live CPU, memory, disk, and uptime monitor card.
     SystemMonitor,
+    /// Local clipboard timeline calendar card with day activity & context tags.
+    Calendar,
 }
 
 impl WidgetKind {
@@ -67,6 +69,7 @@ impl WidgetKind {
             WidgetKind::Weather => "天气卡",
             WidgetKind::StickyNote => "便签卡",
             WidgetKind::SystemMonitor => "监测卡",
+            WidgetKind::Calendar => "日历卡",
         }
     }
 
@@ -77,6 +80,7 @@ impl WidgetKind {
             WidgetKind::Weather => "天气",
             WidgetKind::StickyNote => "便签",
             WidgetKind::SystemMonitor => "监测",
+            WidgetKind::Calendar => "日历",
         }
     }
 
@@ -87,6 +91,7 @@ impl WidgetKind {
             WidgetKind::Weather => "实时天气",
             WidgetKind::StickyNote => "桌面便签",
             WidgetKind::SystemMonitor => "系统监测",
+            WidgetKind::Calendar => "剪贴板日历",
         }
     }
 
@@ -104,6 +109,10 @@ impl WidgetKind {
 
     pub fn is_system_monitor(&self) -> bool {
         matches!(self, WidgetKind::SystemMonitor)
+    }
+
+    pub fn is_calendar(&self) -> bool {
+        matches!(self, WidgetKind::Calendar)
     }
 }
 
@@ -470,6 +479,17 @@ impl DesktopWidgetConfig {
                 cfg.text_color = "#F4F5F7".into();
                 cfg.accent_color = "#5B9BF8".into();
                 cfg.body_size = 24.0;
+            }
+            WidgetKind::Calendar => {
+                cfg.width = 304;
+                cfg.height = 384;
+                cfg.corner_radius = 18;
+                cfg.bg_color = "#FFFFFF".into();
+                cfg.title_color = "#6B7280".into();
+                cfg.text_color = "#1C2029".into();
+                cfg.accent_color = "#2563EB".into();
+                cfg.opacity = 1.0;
+                cfg.body_size = 13.0;
             }
             WidgetKind::Text => {}
         }
@@ -1271,6 +1291,7 @@ mod tests {
             WidgetKind::Weather,
             WidgetKind::StickyNote,
             WidgetKind::SystemMonitor,
+            WidgetKind::Calendar,
         ] {
             assert_eq!(DesktopWidgetConfig::for_kind(kind, 0).opacity, 1.0);
         }

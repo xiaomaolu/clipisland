@@ -22,8 +22,11 @@ use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
 use crate::platform_win::sticky_editor;
 use crate::platform_win::typography::TypographyContext;
 use crate::platform_win::widget_card_view::{
-    draw_alignment_guides, draw_card_content, live_data_for, sticky_action_hit,
-    sticky_note_checkbox_hit, StickyCardAction,
+    calendar_card_hit, draw_alignment_guides, draw_card_content, live_data_for, sticky_action_hit,
+    sticky_note_checkbox_hit, CalendarCardHit, CardLiveData, StickyCardAction,
+};
+use clipisland_core::calendar::{
+    format_day_key, shift_month, today_local_ymd, PRESET_DAY_TAGS,
 };
 use clipisland_core::config::AppConfig;
 use clipisland_core::widgets::element_hit_index;
@@ -78,6 +81,7 @@ const MENU_ADD_MONITOR: usize = 0x10A;
 const MENU_REFRESH_WEATHER: usize = 0x10B;
 const MENU_EDIT_CONTENT: usize = 0x10C;
 const MENU_ADD_TODO: usize = 0x10D;
+const MENU_ADD_CALENDAR: usize = 0x10E;
 
 struct WidgetSurface {
     _factory: ID2D1Factory,
@@ -116,6 +120,11 @@ struct WidgetCtx {
     guide_x: Option<f32>,
     /// Card-local DIP y of the active horizontal alignment guide.
     guide_y: Option<f32>,
+    cal_view_year: i32,
+    cal_view_month: u32,
+    cal_sel_y: i32,
+    cal_sel_m: u32,
+    cal_sel_d: u32,
 }
 
 struct WidgetEntry {
@@ -228,6 +237,24 @@ pub fn refresh_weather_cards() {
             unsafe {
                 if let Some(ctx) = ctx_mut(entry.hwnd) {
                     if ctx.shown && ctx.cfg.kind.is_weather() {
+                        ctx.render();
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Re-renders visible desktop calendar cards after clipboard captures or day-tag updates.
+pub fn refresh_calendar_cards() {
+    let _ = MANAGER.try_with(|cell| {
+        let Ok(mgr) = cell.try_borrow() else {
+            return;
+        };
+        for entry in &mgr.windows {
+            unsafe {
+                if let Some(ctx) = ctx_mut(entry.hwnd) {
+                    if ctx.shown && ctx.cfg.kind.is_calendar() {
                         ctx.render();
                     }
                 }
@@ -448,7 +475,18 @@ impl WidgetCtx {
             (self.cfg.x - off_x, self.cfg.y - off_y)
         };
 
-        let live = live_data_for(&self.cfg);
+        let live = if self.cfg.kind.is_calendar() {
+            CardLiveData {
+                calendar: island_window::calendar_card_live_snapshot(
+                    self.cal_view_year,
+                    self.cal_view_month,
+                    (self.cal_sel_y, self.cal_sel_m, self.cal_sel_d),
+                ),
+                ..Default::default()
+            }
+        } else {
+            live_data_for(&self.cfg)
+        };
         unsafe {
             rt.BeginDraw();
             draw_card_content(&rt, &widget_surface.typo, &self.cfg, &live, SHADOW_PAD_X, SHADOW_PAD_TOP);
@@ -534,6 +572,7 @@ unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool, visible: boo
     .ok()?;
 
     let dpi = scale_of(hwnd);
+    let (ty, tm, td) = today_local_ymd();
     let ctx = Box::new(WidgetCtx {
         id: cfg.id.clone(),
         hwnd,
@@ -547,6 +586,11 @@ unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool, visible: boo
         zorder_applied: false,
         guide_x: None,
         guide_y: None,
+        cal_view_year: ty,
+        cal_view_month: tm,
+        cal_sel_y: ty,
+        cal_sel_m: tm,
+        cal_sel_d: td,
     });
     let raw = Box::into_raw(ctx);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
@@ -981,6 +1025,11 @@ fn show_context_menu(hwnd: HWND) {
 
     let new_card_chips = [
         MenuChip {
+            id: MENU_ADD_CALENDAR,
+            label: "日历",
+            active: false,
+        },
+        MenuChip {
             id: MENU_ADD_MONITOR,
             label: "监测",
             active: false,
@@ -1067,6 +1116,49 @@ fn show_context_menu(hwnd: HWND) {
     }
 }
 
+fn show_calendar_tag_menu(hwnd: HWND, y: i32, m: u32, d: u32) {
+    const CMD_TAG_BASE: usize = 0x300;
+    const CMD_OPEN_TIMELINE: usize = 0x320;
+    const CMD_TODAY: usize = 0x321;
+
+    let day_key = format_day_key(y, m, d);
+    let existing = island_window::calendar_day_tags_snapshot(&day_key);
+    let open_lbl = format!("在灵动岛查看 {m}月{d}日 时间轴");
+
+    let mut entries: Vec<MenuEntry<'_>> = Vec::with_capacity(PRESET_DAY_TAGS.len() + 4);
+    for (i, tag) in PRESET_DAY_TAGS.iter().enumerate() {
+        let active = existing.iter().any(|t| t == tag);
+        entries.push(
+            MenuEntry::action(CMD_TAG_BASE + i, tag)
+                .with_checked(active)
+                .with_meta(if active { "已标记" } else { "" }),
+        );
+    }
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::action(CMD_OPEN_TIMELINE, &open_lbl).with_icon(KubaiIcon::Calendar));
+    entries.push(MenuEntry::action(CMD_TODAY, "回到今天").with_icon(KubaiIcon::RotateCw));
+
+    let cmd =
+        d2d_menu::show_popup_menu(hwnd, None, island_window::current_ui_dark_mode(), false, &entries);
+    if cmd == CMD_OPEN_TIMELINE {
+        island_window::open_calendar_day_from_external(y, m, d);
+    } else if cmd == CMD_TODAY {
+        let (ty, tm, td) = today_local_ymd();
+        if let Some(ctx) = unsafe { ctx_mut(hwnd) } {
+            ctx.cal_view_year = ty;
+            ctx.cal_view_month = tm;
+            ctx.cal_sel_y = ty;
+            ctx.cal_sel_m = tm;
+            ctx.cal_sel_d = td;
+            ctx.render();
+        }
+    } else if cmd >= CMD_TAG_BASE && cmd < CMD_TAG_BASE + PRESET_DAY_TAGS.len() {
+        let tag = PRESET_DAY_TAGS[cmd - CMD_TAG_BASE];
+        island_window::toggle_calendar_day_tag_from_external(&day_key, tag);
+        refresh_calendar_cards();
+    }
+}
+
 fn handle_inline_menu_command(card_hwnd: HWND, cmd: usize) {
     let Some(ctx) = (unsafe { ctx_mut(card_hwnd) }) else {
         return;
@@ -1128,6 +1220,9 @@ fn handle_menu_command(id: &str, weather_city: &str, cmd: usize) {
         MENU_ADD_MONITOR => {
             island_window::open_new_widget_detail_by_kind(WidgetKind::SystemMonitor);
         }
+        MENU_ADD_CALENDAR => {
+            island_window::open_new_widget_detail_by_kind(WidgetKind::Calendar);
+        }
         MENU_REMOVE => {
             let _ = island_window::remove_desktop_widget(id);
         }
@@ -1170,7 +1265,46 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_LBUTTONDOWN => {
             if let Some(ctx) = ctx_mut(hwnd) {
                 let mut was_editing = false;
-                if ctx.cfg.kind.is_sticky_note() {
+                if ctx.cfg.kind.is_calendar() {
+                    let (lx, ly) = card_local_dip(ctx, lparam);
+                    if let Some(hit) = calendar_card_hit(&ctx.cfg, ctx.cal_view_year, ctx.cal_view_month, lx, ly) {
+                        match hit {
+                            CalendarCardHit::PrevMonth => {
+                                let (ny, nm) = shift_month(ctx.cal_view_year, ctx.cal_view_month, -1);
+                                ctx.cal_view_year = ny;
+                                ctx.cal_view_month = nm;
+                                ctx.render();
+                                return LRESULT(0);
+                            }
+                            CalendarCardHit::NextMonth => {
+                                let (ny, nm) = shift_month(ctx.cal_view_year, ctx.cal_view_month, 1);
+                                ctx.cal_view_year = ny;
+                                ctx.cal_view_month = nm;
+                                ctx.render();
+                                return LRESULT(0);
+                            }
+                            CalendarCardHit::AddTag => {
+                                let (sy, sm, sd) = (ctx.cal_sel_y, ctx.cal_sel_m, ctx.cal_sel_d);
+                                show_calendar_tag_menu(hwnd, sy, sm, sd);
+                                return LRESULT(0);
+                            }
+                            CalendarCardHit::DayCell(y, m, d) => {
+                                ctx.cal_sel_y = y;
+                                ctx.cal_sel_m = m;
+                                ctx.cal_sel_d = d;
+                                ctx.cal_view_year = y;
+                                ctx.cal_view_month = m;
+                                ctx.render();
+                                return LRESULT(0);
+                            }
+                            CalendarCardHit::OpenTimeline => {
+                                let (sy, sm, sd) = (ctx.cal_sel_y, ctx.cal_sel_m, ctx.cal_sel_d);
+                                island_window::open_calendar_day_from_external(sy, sm, sd);
+                                return LRESULT(0);
+                            }
+                        }
+                    }
+                } else if ctx.cfg.kind.is_sticky_note() {
                     if sticky_editor::is_editing_for(hwnd) {
                         was_editing = true;
                         sticky_editor::finish_for_card(hwnd);
@@ -1220,7 +1354,21 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_LBUTTONDBLCLK => {
             if let Some(ctx) = ctx_mut(hwnd) {
-                if ctx.cfg.kind.is_sticky_note() {
+                if ctx.cfg.kind.is_calendar() {
+                    let (lx, ly) = card_local_dip(ctx, lparam);
+                    if let Some(CalendarCardHit::DayCell(y, m, d)) =
+                        calendar_card_hit(&ctx.cfg, ctx.cal_view_year, ctx.cal_view_month, lx, ly)
+                    {
+                        ctx.cal_sel_y = y;
+                        ctx.cal_sel_m = m;
+                        ctx.cal_sel_d = d;
+                        ctx.render();
+                        island_window::open_calendar_day_from_external(y, m, d);
+                    } else {
+                        let (sy, sm, sd) = (ctx.cal_sel_y, ctx.cal_sel_m, ctx.cal_sel_d);
+                        island_window::open_calendar_day_from_external(sy, sm, sd);
+                    }
+                } else if ctx.cfg.kind.is_sticky_note() {
                     let cfg_snapshot = ctx.cfg.clone();
                     sticky_editor::open_for_card(hwnd, &cfg_snapshot);
                 } else if ctx.cfg.kind == WidgetKind::Text {

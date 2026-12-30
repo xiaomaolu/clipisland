@@ -1,11 +1,15 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use clipisland_core::calendar::{
+    format_day_key, local_day_bounds_ms, local_day_part_bounds_ms, local_hour_bounds_ms,
+    shift_day, shift_month, today_local_ymd, CalendarDaySummary, DayContextDigest, DayPart,
+};
 use clipisland_core::config::LayoutMode;
 use clipisland_core::model::{ClipboardItem, ItemType, ListQuery, SortOrder};
 use clipisland_core::notifications::SystemNotification;
 use clipisland_core::shelf::ShelfItem;
 use clipisland_core::trigger::IslandVisibility;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Unified concentric corner-radius design tokens (logical DIPs) shared across
 /// the Dynamic Island panel, preview popover, settings window, and trigger HUD.
@@ -38,6 +42,7 @@ impl UiRadius {
 pub enum IslandView {
     #[default]
     Clipboard,
+    Calendar,
     Notifications,
     Shelf,
 }
@@ -94,6 +99,7 @@ pub enum HoverTarget {
     #[default]
     None,
     HeaderClipboard,
+    HeaderCalendar,
     HeaderShelf,
     HeaderNotifications,
     HeaderPause,
@@ -104,6 +110,17 @@ pub enum HoverTarget {
     SearchClear,
     FilterTab(usize),
     SortBtn,
+    CalPrevDay,
+    CalNextDay,
+    CalToday,
+    CalToggleGrid,
+    CalTagAdd,
+    CalNightlyDigest,
+    CalDayPart(usize),
+    CalHourBar(u8),
+    CalGridPrevMonth,
+    CalGridNextMonth,
+    CalGridCell(usize),
     NotifFilter(usize),
     NotifMarkAllRead,
     NotifClearAll,
@@ -801,6 +818,16 @@ pub struct IslandUiModel {
     pub shelf_selected_index: usize,
     pub shelf_scroll_offset: usize,
     pub drop_hover_active: bool,
+    pub cal_year: i32,
+    pub cal_month: u32,
+    pub cal_day: u32,
+    pub cal_grid_year: i32,
+    pub cal_grid_month: u32,
+    pub cal_day_part: DayPart,
+    pub cal_selected_hour: Option<u8>,
+    pub cal_show_month_grid: bool,
+    pub cal_month_summaries: HashMap<String, CalendarDaySummary>,
+    pub cal_day_digest: Option<DayContextDigest>,
     pub preview_open: bool,
     pub preview_left: bool,
     pub preview_pinned: bool,
@@ -834,6 +861,7 @@ pub struct IslandUiModel {
 
 impl Default for IslandUiModel {
     fn default() -> Self {
+        let (ty, tm, td) = today_local_ymd();
         Self {
             visibility: IslandVisibility::Pill,
             active_view: IslandView::Clipboard,
@@ -862,6 +890,16 @@ impl Default for IslandUiModel {
             shelf_selected_index: 0,
             shelf_scroll_offset: 0,
             drop_hover_active: false,
+            cal_year: ty,
+            cal_month: tm,
+            cal_day: td,
+            cal_grid_year: ty,
+            cal_grid_month: tm,
+            cal_day_part: DayPart::All,
+            cal_selected_hour: None,
+            cal_show_month_grid: false,
+            cal_month_summaries: HashMap::new(),
+            cal_day_digest: None,
             preview_open: false,
             preview_left: false,
             preview_pinned: false,
@@ -930,9 +968,21 @@ impl IslandUiModel {
     pub const FOOTER_HEIGHT: f32 = 36.0;
     pub const ROW_HEIGHT: f32 = 62.0;
 
+    /// Calendar timeline sub-strip heights & horizontal sidebar width.
+    pub const CAL_DATE_BAR_H: f32 = 36.0;
+    pub const CAL_HOUR_BAR_H: f32 = 46.0;
+    pub const CAL_MONTH_GRID_H: f32 = 192.0;
+    pub const CAL_HORIZ_SIDEBAR_W: f32 = 248.0;
+    pub const CAL_HORIZ_ROW_H: f32 = 52.0;
+
     #[inline]
     pub fn is_horizontal(&self) -> bool {
         self.layout_mode == LayoutMode::Horizontal
+    }
+
+    #[inline]
+    pub fn is_calendar_view(&self) -> bool {
+        self.active_view == IslandView::Calendar
     }
 
     #[inline]
@@ -943,6 +993,31 @@ impl IslandUiModel {
     #[inline]
     pub fn is_shelf_view(&self) -> bool {
         self.active_view == IslandView::Shelf
+    }
+
+    pub fn cal_day_key(&self) -> String {
+        format_day_key(self.cal_year, self.cal_month, self.cal_day)
+    }
+
+    pub fn set_calendar_date(&mut self, year: i32, month: u32, day: u32) {
+        self.cal_year = year;
+        self.cal_month = month;
+        self.cal_day = day;
+        self.cal_grid_year = year;
+        self.cal_grid_month = month;
+        self.cal_selected_hour = None;
+        self.cal_day_part = DayPart::All;
+    }
+
+    pub fn shift_calendar_day(&mut self, delta_days: i64) {
+        let (y, m, d) = shift_day(self.cal_year, self.cal_month, self.cal_day, delta_days);
+        self.set_calendar_date(y, m, d);
+    }
+
+    pub fn shift_calendar_grid_month(&mut self, delta_months: i32) {
+        let (y, m) = shift_month(self.cal_grid_year, self.cal_grid_month, delta_months);
+        self.cal_grid_year = y;
+        self.cal_grid_month = m;
     }
 
     #[inline]
@@ -1242,9 +1317,30 @@ impl IslandUiModel {
         }
     }
 
+    #[inline]
+    pub fn active_row_height(&self) -> f32 {
+        if self.is_horizontal() && self.is_calendar_view() {
+            Self::CAL_HORIZ_ROW_H
+        } else {
+            Self::ROW_HEIGHT
+        }
+    }
+
     pub fn list_top_y(&self, paused: bool, fullscreen: bool) -> f32 {
         let base = self.toolbar_top_y(paused, fullscreen);
-        if self.is_horizontal() {
+        if self.is_calendar_view() {
+            if self.is_horizontal() {
+                // Horizontal Calendar: 36px date/tag strip + 26px right-pane 24h mini bar
+                base + Self::CAL_DATE_BAR_H + 26.0
+            } else {
+                let grid_h = if self.cal_show_month_grid {
+                    Self::CAL_MONTH_GRID_H
+                } else {
+                    0.0
+                };
+                base + Self::CAL_DATE_BAR_H + Self::CAL_HOUR_BAR_H + grid_h
+            }
+        } else if self.is_horizontal() {
             base + Self::FILTER_HEIGHT
         } else if self.is_shelf_view() {
             // Shelf view shows its status + Drag-All / Clear toolbar and needs no filter strip.
@@ -1255,14 +1351,13 @@ impl IslandUiModel {
     }
 
     pub fn visible_rows_with_state(&self, paused: bool, fullscreen: bool) -> usize {
-        if self.is_horizontal() {
+        if self.is_horizontal() && !self.is_calendar_view() {
             return Self::HORIZ_VISIBLE_CARDS;
         }
-        let list_h = (Self::EXPANDED_HEIGHT as f32
-            - self.list_top_y(paused, fullscreen)
-            - Self::FOOTER_HEIGHT)
-            .max(Self::ROW_HEIGHT);
-        (list_h / Self::ROW_HEIGHT).floor() as usize
+        let rh = self.active_row_height();
+        let panel_h = self.expanded_size().1;
+        let list_h = (panel_h - self.list_top_y(paused, fullscreen) - Self::FOOTER_HEIGHT).max(rh);
+        (list_h / rh).floor().max(1.0) as usize
     }
 
     pub fn visible_rows(&self) -> usize {
@@ -1270,7 +1365,7 @@ impl IslandUiModel {
     }
 
     pub fn selected_row_target_y(&self, paused: bool, fullscreen: bool) -> Option<f32> {
-        if self.is_horizontal() {
+        if self.is_horizontal() && !self.is_calendar_view() {
             return None;
         }
         let (len, sel, off) = match self.active_view {
@@ -1284,7 +1379,9 @@ impl IslandUiModel {
                 self.shelf_selected_index,
                 self.shelf_scroll_offset,
             ),
-            IslandView::Clipboard => (self.items.len(), self.selected_index, self.scroll_offset),
+            IslandView::Clipboard | IslandView::Calendar => {
+                (self.items.len(), self.selected_index, self.scroll_offset)
+            }
         };
         if len == 0 || sel < off {
             return None;
@@ -1293,18 +1390,18 @@ impl IslandUiModel {
         if rel >= self.visible_rows_with_state(paused, fullscreen) {
             return None;
         }
-        Some(self.list_top_y(paused, fullscreen) + rel as f32 * Self::ROW_HEIGHT)
+        Some(self.list_top_y(paused, fullscreen) + rel as f32 * self.active_row_height())
     }
 
     /// Target horizontal card X offset (relative to `ox`) for smooth horizontal selection frame glide.
     pub fn selected_card_target_x(&self) -> Option<f32> {
-        if !self.is_horizontal() {
+        if !self.is_horizontal() || self.is_calendar_view() {
             return None;
         }
         let (len, sel) = match self.active_view {
             IslandView::Notifications => (self.notifications.len(), self.notif_selected_index),
             IslandView::Shelf => (self.shelf_items.len(), self.shelf_selected_index),
-            IslandView::Clipboard => (self.items.len(), self.selected_index),
+            IslandView::Clipboard | IslandView::Calendar => (self.items.len(), self.selected_index),
         };
         if len == 0 || sel >= len {
             return None;
@@ -1521,6 +1618,28 @@ impl IslandUiModel {
     }
 
     pub fn to_list_query(&self) -> ListQuery {
+        if self.is_calendar_view() {
+            let (from_ms, end_ms) = if let Some(hour) = self.cal_selected_hour {
+                local_hour_bounds_ms(self.cal_year, self.cal_month, self.cal_day, hour)
+            } else if self.cal_day_part != DayPart::All {
+                local_day_part_bounds_ms(self.cal_year, self.cal_month, self.cal_day, self.cal_day_part)
+            } else {
+                local_day_bounds_ms(self.cal_year, self.cal_month, self.cal_day)
+            };
+            return ListQuery {
+                keyword: if self.search_query.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.search_query.clone())
+                },
+                from_ts_ms: Some(from_ms),
+                to_ts_ms: Some(end_ms.saturating_sub(1)),
+                sort: SortOrder::Newest,
+                offset: 0,
+                limit: Self::PAGE_SIZE.max(self.items.len()),
+                ..Default::default()
+            };
+        }
         let item_type = match self.active_filter {
             FilterTab::Text => Some(ItemType::Text),
             FilterTab::Image => Some(ItemType::Image),
@@ -1608,7 +1727,7 @@ impl IslandUiModel {
         let len = self.items.len() as isize;
         self.selected_index = ((self.selected_index as isize + delta).rem_euclid(len)) as usize;
         let vis = self.visible_rows().max(1);
-        let pad = if vis > 2 && !self.is_horizontal() { 1 } else { 0 };
+        let pad = if vis > 2 && (!self.is_horizontal() || self.is_calendar_view()) { 1 } else { 0 };
 
         if self.selected_index < self.scroll_offset + pad {
             self.scroll_offset = self.selected_index.saturating_sub(pad);
@@ -1650,7 +1769,7 @@ impl IslandUiModel {
                 }
             }
         }
-        if self.active_view == IslandView::Clipboard {
+        if matches!(self.active_view, IslandView::Clipboard | IslandView::Calendar) {
             self.sync_scroll_visual_bounds();
         }
     }
@@ -1783,7 +1902,7 @@ impl IslandUiModel {
     /// Returns the active view's integer target scroll offset for smooth visual scroll interpolation.
     pub fn active_scroll_offset(&self) -> usize {
         match self.active_view {
-            IslandView::Clipboard => self.scroll_offset,
+            IslandView::Clipboard | IslandView::Calendar => self.scroll_offset,
             IslandView::Notifications => self.notif_scroll_offset,
             IslandView::Shelf => self.shelf_scroll_offset,
         }
@@ -1792,7 +1911,7 @@ impl IslandUiModel {
     /// Returns the maximum valid scroll offset for the currently active view.
     pub fn active_max_scroll_offset(&self) -> usize {
         let len = match self.active_view {
-            IslandView::Clipboard => self.items.len(),
+            IslandView::Clipboard | IslandView::Calendar => self.items.len(),
             IslandView::Notifications => self.notifications.len(),
             IslandView::Shelf => self.shelf_items.len(),
         };
@@ -1804,7 +1923,7 @@ impl IslandUiModel {
     /// freeze past the end of the list or leave an empty trailing slot.
     pub fn sync_scroll_visual_bounds(&mut self) {
         let len = match self.active_view {
-            IslandView::Clipboard => self.items.len(),
+            IslandView::Clipboard | IslandView::Calendar => self.items.len(),
             IslandView::Notifications => self.notifications.len(),
             IslandView::Shelf => self.shelf_items.len(),
         };
@@ -2087,6 +2206,7 @@ impl IslandUiModel {
     pub fn header_tooltip_text(target: HoverTarget, paused: bool) -> Option<&'static str> {
         match target {
             HoverTarget::HeaderClipboard => Some("剪贴板历史"),
+            HoverTarget::HeaderCalendar => Some("本地时间轴日历 · 按天/小时回溯"),
             HoverTarget::HeaderShelf => Some("临时文件中转站 · 拖入文件暂存"),
             HoverTarget::HeaderNotifications => Some("系统消息通知中心"),
             HoverTarget::HeaderPause => Some(if paused {
@@ -2669,5 +2789,40 @@ mod tests {
         assert_eq!(ui.preview_zoom, 1.0);
         assert_eq!(ui.preview_pan_x, 0.0);
         assert!(ui.needs_visual_settle());
+    }
+
+    #[test]
+    fn calendar_view_scopes_query_by_day_part_and_hour() {
+        let mut ui = IslandUiModel::default();
+        ui.active_view = IslandView::Calendar;
+        ui.set_calendar_date(2026, 12, 30);
+
+        let q_day = ui.to_list_query();
+        let (day_s, day_e) = local_day_bounds_ms(2026, 12, 30);
+        assert_eq!(q_day.from_ts_ms, Some(day_s));
+        assert_eq!(q_day.to_ts_ms, Some(day_e - 1));
+
+        ui.cal_day_part = DayPart::Afternoon;
+        let q_pm = ui.to_list_query();
+        let (pm_s, pm_e) = local_day_part_bounds_ms(2026, 12, 30, DayPart::Afternoon);
+        assert_eq!(q_pm.from_ts_ms, Some(pm_s));
+        assert_eq!(q_pm.to_ts_ms, Some(pm_e - 1));
+
+        ui.cal_selected_hour = Some(15);
+        let q_h = ui.to_list_query();
+        let (h_s, h_e) = local_hour_bounds_ms(2026, 12, 30, 15);
+        assert_eq!(q_h.from_ts_ms, Some(h_s));
+        assert_eq!(q_h.to_ts_ms, Some(h_e - 1));
+
+        // Shifting day resets hour/day-part back to full day cleanly
+        ui.shift_calendar_day(-1);
+        assert_eq!(ui.cal_day_key(), "2026-12-29");
+        assert_eq!(ui.cal_selected_hour, None);
+        assert_eq!(ui.cal_day_part, DayPart::All);
+
+        // Horizontal Calendar uses vertical timeline rows on the right of the month sidebar
+        ui.layout_mode = LayoutMode::Horizontal;
+        assert!(ui.selected_card_target_x().is_none());
+        assert!(ui.visible_rows() >= 3);
     }
 }
