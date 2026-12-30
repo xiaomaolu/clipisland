@@ -35,19 +35,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW,
-    MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN,
-    GWLP_WNDPROC, HMENU, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    MoveWindow, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_NOHIDESEL, ES_WANTRETURN, GWLP_WNDPROC, HMENU, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFONT,
+    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 const HOST_CLASS: PCWSTR = w!("ClipIslandStickyPopupEditorHost");
 const EDIT_ID: i32 = 1;
 const EN_CHANGE_CODE: usize = 0x0300;
 const HTCAPTION_HIT: usize = 2;
+const WM_APP_COMMIT_CLOSE: u32 = WM_APP + 0x41;
 
 const HEADER_H_DIP: f32 = 42.0;
 const FOOTER_H_DIP: f32 = 34.0;
@@ -131,6 +133,14 @@ fn count_visible_chars(s: &str) -> usize {
     s.chars().filter(|c| !c.is_control()).count()
 }
 
+/// Clamps a popup coordinate inside `[work_start + margin, work_end - size - margin]` without
+/// ever panicking when a small or high-DPI monitor has `work_end - size - margin < work_start + margin`.
+fn clamp_popup_pos(raw: i32, work_start: i32, work_end: i32, size: i32, margin: i32) -> i32 {
+    let lo = work_start.saturating_add(margin);
+    let hi = work_end.saturating_sub(size).saturating_sub(margin).max(lo);
+    raw.clamp(lo, hi)
+}
+
 /// Computes spacious standalone popup bounds `(dpi, x, y, w, h)` placed neatly beside `card`
 /// (preferring right side, falling back to left side, and clamping inside the monitor work area).
 unsafe fn compute_popup_bounds(card: HWND, cfg: &DesktopWidgetConfig) -> (f32, i32, i32, i32, i32) {
@@ -164,10 +174,8 @@ unsafe fn compute_popup_bounds(card: HWND, cfg: &DesktopWidgetConfig) -> (f32, i
         } else {
             cfg.x
         };
-        let x = raw_x.clamp(work.left + margin, (work.right - final_w - margin).max(work.left));
-        let y = cfg
-            .y
-            .clamp(work.top + margin, (work.bottom - final_h - margin).max(work.top));
+        let x = clamp_popup_pos(raw_x, work.left, work.right, final_w, margin);
+        let y = clamp_popup_pos(cfg.y, work.top, work.bottom, final_h, margin);
         (dpi, x, y, final_w, final_h)
     } else {
         (dpi, cfg.x + card_w + gap, cfg.y.max(24), w, h)
@@ -259,8 +267,8 @@ unsafe fn compute_note_popup_bounds(owner: HWND) -> (f32, i32, i32, i32, i32) {
         } else {
             (work.top + work.bottom - final_h) / 2
         };
-        let x = raw_x.clamp(work.left + margin, (work.right - final_w - margin).max(work.left));
-        let y = raw_y.clamp(work.top + margin, (work.bottom - final_h - margin).max(work.top));
+        let x = clamp_popup_pos(raw_x, work.left, work.right, final_w, margin);
+        let y = clamp_popup_pos(raw_y, work.top, work.bottom, final_h, margin);
         (dpi, x, y, final_w, final_h)
     } else {
         (dpi, (cx - w / 2).max(24), (cy - h / 2).max(24), w, h)
@@ -270,9 +278,12 @@ unsafe fn compute_note_popup_bounds(owner: HWND) -> (f32, i32, i32, i32, i32) {
 /// Whether a popup editor is currently open for `card`.
 pub fn is_editing_for(card: HWND) -> bool {
     EDITOR.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|s| matches!(s.target, EditorTarget::Card { hwnd, .. } if hwnd == card))
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|s| matches!(s.target, EditorTarget::Card { hwnd, .. } if hwnd == card))
+            })
             .unwrap_or(false)
     })
 }
@@ -282,9 +293,11 @@ pub fn is_editing_for(card: HWND) -> bool {
 /// `desktop_widgets::sync` with the freshly saved body.
 pub fn sync_before_widgets(widgets: &DesktopWidgetsConfig) -> bool {
     let active = EDITOR.with(|cell| {
-        cell.borrow().as_ref().and_then(|s| match &s.target {
-            EditorTarget::Card { hwnd, card_id, .. } => Some((*hwnd, card_id.clone())),
-            EditorTarget::Note { .. } => None,
+        cell.try_borrow().ok().and_then(|g| {
+            g.as_ref().and_then(|s| match &s.target {
+                EditorTarget::Card { hwnd, card_id, .. } => Some((*hwnd, card_id.clone())),
+                EditorTarget::Note { .. } => None,
+            })
         })
     });
     let Some((card, card_id)) = active else {
@@ -307,7 +320,7 @@ pub fn sync_before_widgets(widgets: &DesktopWidgetsConfig) -> bool {
 
 /// Commits any open popup editor and closes its window. Safe to call at any time.
 pub fn finish_all() {
-    let state = EDITOR.with(|cell| cell.borrow_mut().take());
+    let state = EDITOR.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.take()));
     if let Some(state) = state {
         let _ = commit_state(state);
     }
@@ -332,10 +345,18 @@ pub fn finish_for_owner(owner: HWND) {
     }
 }
 
+unsafe fn restore_edit_wndproc(edit: HWND, old_edit_proc: isize) {
+    if old_edit_proc != 0 && !edit.0.is_null() && IsWindow(edit).as_bool() {
+        let _ = SetWindowLongPtrW(edit, GWLP_WNDPROC, old_edit_proc);
+    }
+}
+
 fn discard_state(state: EditorState) {
     unsafe {
-        let _ = SetWindowLongPtrW(state.edit, GWLP_WNDPROC, state.old_edit_proc);
-        let _ = DestroyWindow(state.host);
+        restore_edit_wndproc(state.edit, state.old_edit_proc);
+        if !state.host.0.is_null() && IsWindow(state.host).as_bool() {
+            let _ = DestroyWindow(state.host);
+        }
         delete_gdi_resources(
             state.font,
             state.header_font,
@@ -374,7 +395,9 @@ pub fn discard_for_note(note_id: &str) {
 
 fn take_matching(predicate: impl Fn(&EditorState) -> bool) -> Option<EditorState> {
     EDITOR.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return None;
+        };
         if borrow.as_ref().map(&predicate).unwrap_or(false) {
             borrow.take()
         } else {
@@ -384,13 +407,19 @@ fn take_matching(predicate: impl Fn(&EditorState) -> bool) -> Option<EditorState
 }
 
 fn commit_state(state: EditorState) -> bool {
-    unsafe {
-        let _ = SetWindowLongPtrW(state.edit, GWLP_WNDPROC, state.old_edit_proc);
-    }
-    let text = unsafe { edit_text(state.edit) };
+    let text = unsafe {
+        restore_edit_wndproc(state.edit, state.old_edit_proc);
+        if !state.edit.0.is_null() && IsWindow(state.edit).as_bool() {
+            edit_text(state.edit)
+        } else {
+            String::new()
+        }
+    };
     let cleaned = DesktopWidgetConfig::clean_edited_body(&text);
     unsafe {
-        let _ = DestroyWindow(state.host);
+        if !state.host.0.is_null() && IsWindow(state.host).as_bool() {
+            let _ = DestroyWindow(state.host);
+        }
         delete_gdi_resources(
             state.font,
             state.header_font,
@@ -474,15 +503,21 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
     }
     unsafe {
         let existing = EDITOR.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .filter(|s| matches!(s.target, EditorTarget::Card { hwnd, .. } if hwnd == card))
-                .map(|s| (s.host, s.edit))
+            cell.try_borrow().ok().and_then(|g| {
+                g.as_ref()
+                    .filter(|s| matches!(s.target, EditorTarget::Card { hwnd, .. } if hwnd == card))
+                    .map(|s| (s.host, s.edit))
+            })
         });
         if let Some((host, edit)) = existing {
-            let _ = SetForegroundWindow(host);
-            let _ = SetFocus(edit);
-            return true;
+            if IsWindow(host).as_bool() {
+                let _ = SetForegroundWindow(host);
+                if IsWindow(edit).as_bool() {
+                    let _ = SetFocus(edit);
+                }
+                return true;
+            }
+            discard_for_card(card);
         }
         finish_all();
         if !IsWindow(card).as_bool() {
@@ -515,17 +550,23 @@ pub fn open_for_note(owner: HWND, note_id: &str, title: &str, body: &str, dark: 
     }
     unsafe {
         let existing = EDITOR.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .filter(|s| {
-                    matches!(&s.target, EditorTarget::Note { note_id: id, .. } if id == note_id)
-                })
-                .map(|s| (s.host, s.edit))
+            cell.try_borrow().ok().and_then(|g| {
+                g.as_ref()
+                    .filter(|s| {
+                        matches!(&s.target, EditorTarget::Note { note_id: id, .. } if id == note_id)
+                    })
+                    .map(|s| (s.host, s.edit))
+            })
         });
         if let Some((host, edit)) = existing {
-            let _ = SetForegroundWindow(host);
-            let _ = SetFocus(edit);
-            return true;
+            if IsWindow(host).as_bool() {
+                let _ = SetForegroundWindow(host);
+                if IsWindow(edit).as_bool() {
+                    let _ = SetFocus(edit);
+                }
+                return true;
+            }
+            discard_for_note(note_id);
         }
         finish_all();
         let owner_valid = !owner.0.is_null() && IsWindow(owner).as_bool();
@@ -804,8 +845,11 @@ unsafe fn open_internal(
         title.trim().to_string()
     };
 
-    EDITOR.with(|cell| {
-        *cell.borrow_mut() = Some(EditorState {
+    let inserted = EDITOR.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return false;
+        };
+        *guard = Some(EditorState {
             host,
             edit,
             target,
@@ -827,7 +871,22 @@ unsafe fn open_internal(
             hover: HeaderHover::None,
             opening: true,
         });
+        true
     });
+    if !inserted {
+        let _ = DestroyWindow(host);
+        delete_gdi_resources(
+            font,
+            header_font,
+            hint_font,
+            brush,
+            btn_hover_brush,
+            accent_brush,
+            accent_pen,
+            divider_brush,
+        );
+        return false;
+    }
 
     let subclass_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
         edit_subclass_proc;
@@ -847,14 +906,18 @@ unsafe fn open_internal(
     );
     let _ = SetForegroundWindow(host);
     let _ = BringWindowToTop(host);
-    let _ = SetFocus(edit);
-    let len = wide.len().saturating_sub(1);
-    let _ = SendMessageW(edit, EM_SETSEL, WPARAM(len), LPARAM(len as isize));
-    let _ = InvalidateRect(edit, None, true);
-    let _ = UpdateWindow(edit);
+    if IsWindow(edit).as_bool() {
+        let _ = SetFocus(edit);
+        let len = wide.len().saturating_sub(1);
+        let _ = SendMessageW(edit, EM_SETSEL, WPARAM(len), LPARAM(len as isize));
+        let _ = InvalidateRect(edit, None, true);
+        let _ = UpdateWindow(edit);
+    }
     EDITOR.with(|cell| {
-        if let Some(s) = cell.borrow_mut().as_mut() {
-            s.opening = false;
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(s) = guard.as_mut().filter(|s| s.host == host) {
+                s.opening = false;
+            }
         }
     });
     true
@@ -879,6 +942,12 @@ unsafe fn insert_todo_at_end(edit: HWND) {
     let _ = SetFocus(edit);
 }
 
+unsafe fn post_commit_close(host: HWND) {
+    if !host.0.is_null() && IsWindow(host).as_bool() {
+        let _ = PostMessageW(host, WM_APP_COMMIT_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
 unsafe extern "system" fn host_proc(
     hwnd: HWND,
     msg: u32,
@@ -893,19 +962,20 @@ unsafe extern "system" fn host_proc(
             LRESULT(0)
         }
         WM_CTLCOLOREDIT => {
-            let brush = EDITOR.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .filter(|s| s.host == hwnd)
-                    .map(|s| {
-                        let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-                        let _ = SetBkColor(hdc, s.bg);
-                        let _ = SetTextColor(hdc, s.fg);
-                        s.brush.0 as isize
-                    })
+            let colors = EDITOR.with(|cell| {
+                cell.try_borrow().ok().and_then(|g| {
+                    g.as_ref()
+                        .filter(|s| s.host == hwnd)
+                        .map(|s| (s.bg, s.fg, s.brush.0 as isize))
+                })
             });
-            match brush {
-                Some(b) => LRESULT(b),
+            match colors {
+                Some((bg, fg, brush)) => {
+                    let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                    let _ = SetBkColor(hdc, bg);
+                    let _ = SetTextColor(hdc, fg);
+                    LRESULT(brush)
+                }
                 None => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
         }
@@ -914,18 +984,21 @@ unsafe extern "system" fn host_proc(
             let code = (wparam.0 >> 16) & 0xFFFF;
             if id == EDIT_ID && code == EN_CHANGE_CODE {
                 let edit_hwnd = EDITOR.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .filter(|s| s.host == hwnd)
-                        .map(|s| s.edit)
+                    cell.try_borrow().ok().and_then(|g| {
+                        g.as_ref()
+                            .filter(|s| s.host == hwnd)
+                            .map(|s| s.edit)
+                    })
                 });
                 if let Some(ed) = edit_hwnd {
                     let count = count_visible_chars(&edit_text(ed));
                     let changed = EDITOR.with(|cell| {
-                        if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.host == hwnd) {
-                            if s.char_count != count {
-                                s.char_count = count;
-                                return true;
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(s) = guard.as_mut().filter(|s| s.host == hwnd) {
+                                if s.char_count != count {
+                                    s.char_count = count;
+                                    return true;
+                                }
                             }
                         }
                         false
@@ -954,10 +1027,12 @@ unsafe extern "system" fn host_proc(
             let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let next_hov = hit_test_header(dpi, rc.right - rc.left, x, y);
             let changed = EDITOR.with(|cell| {
-                if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.host == hwnd) {
-                    if s.hover != next_hov {
-                        s.hover = next_hov;
-                        return true;
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(s) = guard.as_mut().filter(|s| s.host == hwnd) {
+                        if s.hover != next_hov {
+                            s.hover = next_hov;
+                            return true;
+                        }
                     }
                 }
                 false
@@ -982,15 +1057,16 @@ unsafe extern "system" fn host_proc(
             let hdr_h = (HEADER_H_DIP * dpi).round() as i32;
             match hit_test_header(dpi, rc.right - rc.left, x, y) {
                 HeaderHover::Close => {
-                    finish_host(hwnd);
+                    post_commit_close(hwnd);
                     return LRESULT(0);
                 }
                 HeaderHover::AddTodo => {
                     let edit_hwnd = EDITOR.with(|cell| {
-                        cell.borrow()
-                            .as_ref()
-                            .filter(|s| s.host == hwnd)
-                            .map(|s| s.edit)
+                        cell.try_borrow().ok().and_then(|g| {
+                            g.as_ref()
+                                .filter(|s| s.host == hwnd)
+                                .map(|s| s.edit)
+                        })
                     });
                     if let Some(ed) = edit_hwnd {
                         insert_todo_at_end(ed);
@@ -1009,11 +1085,20 @@ unsafe extern "system" fn host_proc(
                 }
                 _ => {}
             }
-            EDITOR.with(|cell| {
-                if let Some(s) = cell.borrow().as_ref().filter(|s| s.host == hwnd) {
-                    let _ = SetFocus(s.edit);
-                }
+            // Extract `edit` before releasing the `EDITOR` borrow — calling `SetFocus` synchronously
+            // dispatches Win32 messages that may re-enter `host_proc` / `edit_subclass_proc`.
+            let edit_hwnd = EDITOR.with(|cell| {
+                cell.try_borrow().ok().and_then(|g| {
+                    g.as_ref()
+                        .filter(|s| s.host == hwnd)
+                        .map(|s| s.edit)
+                })
             });
+            if let Some(ed) = edit_hwnd {
+                if IsWindow(ed).as_bool() {
+                    let _ = SetFocus(ed);
+                }
+            }
             LRESULT(0)
         }
         WM_ACTIVATE => {
@@ -1030,18 +1115,24 @@ unsafe extern "system" fn host_proc(
                         .unwrap_or(false)
                 });
                 if ready {
-                    finish_host(hwnd);
+                    // Defer commit + DestroyWindow out of the synchronous activation transition.
+                    post_commit_close(hwnd);
                 }
             }
             LRESULT(0)
         }
         WM_CLOSE => {
+            post_commit_close(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_COMMIT_CLOSE => {
             finish_host(hwnd);
             LRESULT(0)
         }
         WM_NCDESTROY => {
             let state = take_matching(|s| s.host == hwnd);
             if let Some(state) = state {
+                restore_edit_wndproc(state.edit, state.old_edit_proc);
                 delete_gdi_resources(
                     state.font,
                     state.header_font,
@@ -1070,27 +1161,28 @@ unsafe fn paint_host(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let info = EDITOR.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .filter(|s| s.host == hwnd)
-            .map(|s| {
-                (
-                    s.brush,
-                    s.btn_hover_brush,
-                    s.accent_brush,
-                    s.accent_pen,
-                    s.divider_brush,
-                    s.fg,
-                    s.hint,
-                    s.accent_col,
-                    s.header_font,
-                    s.hint_font,
-                    s.title.clone(),
-                    s.char_count,
-                    s.hover,
-                    s.edit,
-                )
-            })
+        cell.try_borrow().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|s| s.host == hwnd)
+                .map(|s| {
+                    (
+                        s.brush,
+                        s.btn_hover_brush,
+                        s.accent_brush,
+                        s.accent_pen,
+                        s.divider_brush,
+                        s.fg,
+                        s.hint,
+                        s.accent_col,
+                        s.header_font,
+                        s.hint_font,
+                        s.title.clone(),
+                        s.char_count,
+                        s.hover,
+                        s.edit,
+                    )
+                })
+        })
     });
     if let Some((
         brush,
@@ -1111,6 +1203,8 @@ unsafe fn paint_host(hwnd: HWND) {
     {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
+        let rc_r = rc.right.max(rc.left);
+        let rc_b = rc.bottom.max(rc.top);
         let mut hr = RECT::default();
         let mut er = RECT::default();
         let _ = GetWindowRect(hwnd, &mut hr);
@@ -1130,26 +1224,26 @@ unsafe fn paint_host(hwnd: HWND) {
             RECT {
                 left: rc.left,
                 top: rc.top,
-                right: rc.right,
-                bottom: edit_rc.top.clamp(rc.top, rc.bottom),
+                right: rc_r,
+                bottom: edit_rc.top.clamp(rc.top, rc_b),
             },
             RECT {
                 left: rc.left,
                 top: edit_rc.top,
-                right: edit_rc.left.clamp(rc.left, rc.right),
-                bottom: edit_rc.bottom.clamp(rc.top, rc.bottom),
+                right: edit_rc.left.clamp(rc.left, rc_r),
+                bottom: edit_rc.bottom.clamp(rc.top, rc_b),
             },
             RECT {
-                left: edit_rc.right.clamp(rc.left, rc.right),
+                left: edit_rc.right.clamp(rc.left, rc_r),
                 top: edit_rc.top,
-                right: rc.right,
-                bottom: edit_rc.bottom.clamp(rc.top, rc.bottom),
+                right: rc_r,
+                bottom: edit_rc.bottom.clamp(rc.top, rc_b),
             },
             RECT {
                 left: rc.left,
-                top: edit_rc.bottom.clamp(rc.top, rc.bottom),
-                right: rc.right,
-                bottom: rc.bottom,
+                top: edit_rc.bottom.clamp(rc.top, rc_b),
+                right: rc_r,
+                bottom: rc_b,
             },
         ];
         for strip in strips {
@@ -1159,7 +1253,7 @@ unsafe fn paint_host(hwnd: HWND) {
         }
 
         let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let host_w = rc.right - rc.left;
+        let host_w = rc_r - rc.left;
         let (todo_rc, close_rc, hdr_h) = header_button_rects(dpi, host_w);
 
         // 1. Header Bar: colored status dot + title + [+ 待办] + [×]
@@ -1237,14 +1331,14 @@ unsafe fn paint_host(hwnd: HWND) {
 
         // 2. Footer Status Bar: crisp 1px divider + "{N} 字 · 自动保存" left + shortcut hint right
         let foot_h = (FOOTER_H_DIP * dpi).round() as i32;
-        let foot_top = (rc.bottom - foot_h).max(rc.top);
+        let foot_top = (rc_b - foot_h).max(rc.top);
         let inset = (SIDE_PAD_DIP * dpi).round() as i32;
         if !divider_brush.0.is_null() && foot_top > edit_rc.bottom - 2 {
             let sep = RECT {
-                left: (rc.left + inset).min(rc.right),
+                left: (rc.left + inset).min(rc_r),
                 top: foot_top,
-                right: (rc.right - inset).max(rc.left),
-                bottom: (foot_top + 1).min(rc.bottom),
+                right: (rc_r - inset).max(rc.left),
+                bottom: (foot_top + 1).min(rc_b),
             };
             if sep.right > sep.left {
                 let _ = FillRect(hdc, &sep, divider_brush);
@@ -1257,7 +1351,7 @@ unsafe fn paint_host(hwnd: HWND) {
             left: rc.left + inset,
             top: foot_top + 1,
             right: rc.left + host_w / 2,
-            bottom: rc.bottom - 2,
+            bottom: rc_b - 2,
         };
         let mut count_wide: Vec<u16> = format!("{char_count} 字 · 自动保存")
             .encode_utf16()
@@ -1272,8 +1366,8 @@ unsafe fn paint_host(hwnd: HWND) {
         let mut right_rc = RECT {
             left: rc.left + host_w / 2,
             top: foot_top + 1,
-            right: rc.right - inset,
-            bottom: rc.bottom - 2,
+            right: rc_r - inset,
+            bottom: rc_b - 2,
         };
         let mut right_wide: Vec<u16> = "Esc 完成 · Enter 续写待办".encode_utf16().collect();
         let _ = DrawTextW(
@@ -1299,22 +1393,23 @@ unsafe extern "system" fn edit_subclass_proc(
         if vk == VK_RETURN.0 as u32 {
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             if ctrl {
-                finish_for_edit(hwnd);
+                post_commit_close_for_edit(hwnd);
                 return LRESULT(0);
             }
             if !ime_composing(hwnd) && try_continue_todo(hwnd) {
                 return LRESULT(0);
             }
         } else if vk == VK_ESCAPE.0 as u32 {
-            finish_for_edit(hwnd);
+            post_commit_close_for_edit(hwnd);
             return LRESULT(0);
         }
     }
     let old = EDITOR.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .filter(|s| s.edit == hwnd)
-            .map(|s| s.old_edit_proc)
+        cell.try_borrow().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|s| s.edit == hwnd)
+                .map(|s| s.old_edit_proc)
+        })
     });
     match old {
         Some(old) if old != 0 => {
@@ -1330,10 +1425,14 @@ unsafe extern "system" fn edit_subclass_proc(
 
 type WindowsWndProc = Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>;
 
-fn finish_for_edit(edit: HWND) {
-    let state = take_matching(|s| s.edit == edit);
-    if let Some(state) = state {
-        let _ = commit_state(state);
+unsafe fn post_commit_close_for_edit(edit: HWND) {
+    let host = EDITOR.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|s| s.edit == edit).map(|s| s.host))
+    });
+    if let Some(host) = host {
+        post_commit_close(host);
     }
 }
 
@@ -1395,5 +1494,28 @@ unsafe fn try_continue_todo(edit: HWND) -> bool {
             true
         }
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_popup_pos_handles_normal_small_and_negative_monitors_without_panic() {
+        // Normal 1920px wide monitor
+        assert_eq!(clamp_popup_pos(500, 0, 1920, 420, 16), 500);
+        assert_eq!(clamp_popup_pos(-100, 0, 1920, 420, 16), 16);
+        assert_eq!(clamp_popup_pos(1800, 0, 1920, 420, 16), 1484);
+
+        // Small / high-DPI monitor where work_end - size - margin < work_start + margin
+        // Previously panicked with `min > max` inside `clamp`.
+        assert_eq!(clamp_popup_pos(100, 0, 400, 420, 18), 18);
+        assert_eq!(clamp_popup_pos(-50, 0, 300, 480, 24), 24);
+
+        // Negative secondary monitor on the left
+        assert_eq!(clamp_popup_pos(-2000, -1920, 0, 420, 16), -1904);
+        assert_eq!(clamp_popup_pos(50, -1920, 0, 420, 16), -436);
+        assert_eq!(clamp_popup_pos(-100, -400, 0, 480, 20), -380);
     }
 }

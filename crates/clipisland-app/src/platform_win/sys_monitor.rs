@@ -109,10 +109,10 @@ fn worker_loop() {
 
     loop {
         let (active, hwnd_raw, interval_ms) = {
-            let mut st = svc.ctrl.lock().unwrap();
+            let mut st = svc.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             while !st.active {
                 prev_cpu = None;
-                st = svc.cv.wait(st).unwrap();
+                st = svc.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             (st.active, st.notify_hwnd, st.interval_ms.clamp(500, 10_000))
         };
@@ -251,7 +251,7 @@ fn worker_loop() {
             }
         }
 
-        let st = svc.ctrl.lock().unwrap();
+        let st = svc.ctrl.lock().unwrap_or_else(|e| e.into_inner());
         if !st.active {
             continue;
         }

@@ -3273,15 +3273,17 @@ pub(super) fn open_desktop_settings_from_anywhere() {
 
 fn launch_desktop_settings(launch: WidgetLaunch) {
     let args = APP.with(|slot| {
-        slot.borrow().as_ref().map(|rt| {
-            let perf = fast_perf_snapshot_and_schedule(rt);
-            (
-                rt.hwnd,
-                rt.engine.config().clone(),
-                perf,
-                rt.hotkey_status,
-                rt.update_state.clone(),
-            )
+        slot.try_borrow().ok().and_then(|b| {
+            b.as_ref().map(|rt| {
+                let perf = fast_perf_snapshot_and_schedule(rt);
+                (
+                    rt.hwnd,
+                    rt.engine.config().clone(),
+                    perf,
+                    rt.hotkey_status,
+                    rt.update_state.clone(),
+                )
+            })
         })
     });
     if let Some((hwnd, config, perf, hotkey_status, update_state)) = args {
@@ -3296,9 +3298,16 @@ pub(super) fn open_widget_detail_by_id(id: &str) {
         return;
     }
     let idx = APP.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .and_then(|rt| rt.engine.config().desktop_widgets.widgets.iter().position(|w| w.id == id))
+        slot.try_borrow().ok().and_then(|b| {
+            b.as_ref().and_then(|rt| {
+                rt.engine
+                    .config()
+                    .desktop_widgets
+                    .widgets
+                    .iter()
+                    .position(|w| w.id == id)
+            })
+        })
     });
     if let Some(i) = idx {
         launch_desktop_settings(WidgetLaunch::EditCard(i));
@@ -3441,15 +3450,17 @@ pub(super) fn save_note_body_from_editor(note_id: &str, body: String) -> bool {
 
 pub(super) fn open_notes_settings_from_anywhere() {
     let args = APP.with(|slot| {
-        slot.borrow().as_ref().map(|rt| {
-            let perf = fast_perf_snapshot_and_schedule(rt);
-            (
-                rt.hwnd,
-                rt.engine.config().clone(),
-                perf,
-                rt.hotkey_status,
-                rt.update_state.clone(),
-            )
+        slot.try_borrow().ok().and_then(|b| {
+            b.as_ref().map(|rt| {
+                let perf = fast_perf_snapshot_and_schedule(rt);
+                (
+                    rt.hwnd,
+                    rt.engine.config().clone(),
+                    perf,
+                    rt.hotkey_status,
+                    rt.update_state.clone(),
+                )
+            })
         })
     });
     if let Some((hwnd, config, perf, hotkey_status, update_state)) = args {
@@ -4039,8 +4050,10 @@ fn apply_app_config_change(change: impl FnOnce(&mut AppConfig)) -> bool {
         desktop_widgets::sync(&cfg);
         desktop_zones::sync(&cfg);
         APP.with(|slot| {
-            if let Some(ref rt) = *slot.borrow() {
-                configure_net_monitor(rt);
+            if let Ok(borrow) = slot.try_borrow() {
+                if let Some(ref rt) = *borrow {
+                    configure_net_monitor(rt);
+                }
             }
         });
         true
@@ -4258,11 +4271,23 @@ fn open_desktop_zones_settings_from_runtime(rt: &AppRuntime) {
 }
 
 pub(super) fn open_desktop_zones_settings() {
-    APP.with(|slot| {
-        if let Some(ref rt) = *slot.borrow() {
-            open_desktop_zones_settings_from_runtime(rt);
-        }
+    let args = APP.with(|slot| {
+        slot.try_borrow().ok().and_then(|b| {
+            b.as_ref().map(|rt| {
+                let perf = fast_perf_snapshot_and_schedule(rt);
+                (
+                    rt.hwnd,
+                    rt.engine.config().clone(),
+                    perf,
+                    rt.hotkey_status,
+                    rt.update_state.clone(),
+                )
+            })
+        })
     });
+    if let Some((hwnd, config, perf, hotkey_status, update_state)) = args {
+        open_zones_settings_win(hwnd, config, perf, hotkey_status, update_state);
+    }
 }
 
 /// Live zero-polling snapshot for Desktop Calendar Cards (`WidgetKind::Calendar`).
@@ -11494,7 +11519,9 @@ fn render_and_present(app: &mut AppRuntime) {
                         );
                         let tip_w = (text_w + 18.0).clamp(52.0, 240.0);
                         let tip_h = 24.0;
-                        let tip_l = (icon_cx - tip_w * 0.5).clamp(ox + 8.0, ox + ew - tip_w - 8.0);
+                        let tip_min = ox + 8.0;
+                        let tip_max = (ox + ew - tip_w - 8.0).max(tip_min);
+                        let tip_l = (icon_cx - tip_w * 0.5).clamp(tip_min, tip_max);
                         let tip_rect = D2D_RECT_F {
                             left: tip_l,
                             top: tip_t,

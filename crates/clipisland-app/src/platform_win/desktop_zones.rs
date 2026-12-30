@@ -3126,6 +3126,8 @@ unsafe extern "system" fn zone_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDBLCLK => {
+            let mut open_path: Option<std::path::PathBuf> = None;
+            let mut update_cfg = None;
             if let Some(ctx) = ctx_mut(hwnd) {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -3134,21 +3136,28 @@ unsafe extern "system" fn zone_wnd_proc(
                 match hit {
                     ZoneHover::Item(idx) => {
                         if let Some(entry) = ctx.entries.get(idx) {
-                            let _ = drag_drop::open_shell_path(&entry.path);
+                            open_path = Some(entry.path.clone());
                         }
                     }
                     _ if ly >= 0.0 && ly <= ZONE_HEADER_HEIGHT => {
                         ctx.cfg.rolled_up = !ctx.cfg.rolled_up;
                         ctx.peek_open = false;
                         ctx.set_rollup_target(ctx.want_expanded());
-                        island_window::update_desktop_zone_config(ctx.cfg.clone());
+                        update_cfg = Some(ctx.cfg.clone());
                     }
                     _ => {}
                 }
             }
+            if let Some(path) = open_path {
+                let _ = drag_drop::open_shell_path(&path);
+            }
+            if let Some(cfg) = update_cfg {
+                island_window::update_desktop_zone_config(cfg);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let mut update_cfg = None;
             if let Some(ctx) = ctx_mut(hwnd) {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -3164,7 +3173,7 @@ unsafe extern "system" fn zone_wnd_proc(
                         ctx.cfg.rolled_up = !ctx.cfg.rolled_up;
                         ctx.peek_open = false;
                         ctx.set_rollup_target(ctx.want_expanded());
-                        island_window::update_desktop_zone_config(ctx.cfg.clone());
+                        update_cfg = Some(ctx.cfg.clone());
                     }
                     ZoneHover::ResizeGrip => {
                         ctx.drag = Some(ZoneDragState {
@@ -3225,6 +3234,9 @@ unsafe extern "system" fn zone_wnd_proc(
                         }
                     }
                 }
+            }
+            if let Some(cfg) = update_cfg {
+                island_window::update_desktop_zone_config(cfg);
             }
             LRESULT(0)
         }
@@ -3371,20 +3383,25 @@ unsafe extern "system" fn zone_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            if let Some(ctx) = ctx_mut(hwnd) {
-                if let Some(drag) = ctx.drag.take() {
-                    let _ = ReleaseCapture();
-                    ctx.snap_guides = (false, false, false, false);
-                    match drag.kind {
-                        ZoneDragKind::Move | ZoneDragKind::Resize => {
-                            island_window::update_desktop_zone_config(ctx.cfg.clone());
-                            ctx.render();
-                        }
-                        ZoneDragKind::Marquee { .. } => {
-                            ctx.render();
-                        }
-                        ZoneDragKind::ItemDrag { .. } => {}
+            let ended = ctx_mut(hwnd).and_then(|ctx| {
+                let drag = ctx.drag.take()?;
+                ctx.snap_guides = (false, false, false, false);
+                match drag.kind {
+                    ZoneDragKind::Move | ZoneDragKind::Resize => {
+                        ctx.render();
+                        Some(Some(ctx.cfg.clone()))
                     }
+                    ZoneDragKind::Marquee { .. } => {
+                        ctx.render();
+                        Some(None)
+                    }
+                    ZoneDragKind::ItemDrag { .. } => Some(None),
+                }
+            });
+            if let Some(maybe_cfg) = ended {
+                let _ = ReleaseCapture();
+                if let Some(cfg) = maybe_cfg {
+                    island_window::update_desktop_zone_config(cfg);
                 }
             }
             LRESULT(0)
