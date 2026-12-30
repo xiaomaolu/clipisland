@@ -7527,7 +7527,7 @@ mod tests {
         assert_eq!(narrow.top_bar_h, NARROW_TOP_BAR_H);
         assert!(narrow.cr > narrow.cx + 300.0);
         let tabs = narrow_top_bar_items(380.0);
-        assert_eq!(tabs.len(), 10);
+        assert_eq!(tabs.len(), ALL_TABS_ORDERED.len());
         for pair in tabs.windows(2) {
             assert!(pair[0].1.right <= pair[1].1.left + 0.01);
         }
