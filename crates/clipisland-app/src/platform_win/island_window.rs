@@ -33,7 +33,9 @@ use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
 use crate::platform_win::messages::WM_PERF_STATS_READY;
 use crate::platform_win::net_monitor::{self, NetMonitor, WM_WIDGET_NET_SAMPLE};
 use crate::platform_win::notifications::{
-    NotificationWatcher, NotificationWorkerEvent, WM_NOTIFICATIONS_UPDATED,
+    activate_notification_window, inspect_window_origin, install_shell_hook, uninstall_shell_hook,
+    NotificationWatcher, NotificationWorkerEvent, HSHELL_FLASH, HSHELL_RUDEAPPACTIVATED,
+    HSHELL_WINDOWACTIVATED, WM_NOTIFICATIONS_UPDATED,
 };
 use crate::platform_win::ocr::{OcrWorker, WM_OCR_READY};
 use crate::platform_win::paste::send_direct_paste;
@@ -82,7 +84,8 @@ use clipisland_core::model::{
     ClearFilter, ClearTimePreset, ClearTypeFilter, ClipboardItem, ItemType,
 };
 use clipisland_core::notifications::{
-    NotificationFeed, NotificationListenerStatus, NotificationRowRole, SystemNotification,
+    resolve_app_display_name, NotificationFeed, NotificationListenerStatus, NotificationRowRole,
+    SystemNotification,
 };
 use clipisland_core::shelf::FileShelf;
 use clipisland_core::smart::{
@@ -119,6 +122,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
@@ -131,20 +135,21 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LBUTTON, VK_LEFT, VK_MENU, VK_O, VK_OEM_COMMA, VK_P, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP, VK_V, VK_Z,
+    GetKeyState, ReleaseCapture, SetCapture, VK_A, VK_BACK, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MENU, VK_O, VK_OEM_COMMA, VK_P, VK_R,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_Z,
 };
 use crate::platform_win::d2d_menu::{show_popup_menu, MenuEntry};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, IDC_ARROW, MSG, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, IDC_ARROW,
+    IDC_SIZEALL, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE,
+    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_TRIGGER_TICK: usize = 1;
@@ -157,11 +162,15 @@ const TIMER_NOTIF_BANNER_HIDE: usize = 11;
 const TIMER_TOOLTIP: usize = 12;
 const TIMER_STARTUP_SHORTCUT_PROMPT: usize = 13;
 
-/// Deferred Win32 modal popup menus executed AFTER dropping the `APP` `RefCell` borrow
-/// so nested messages dispatched inside `TrackPopupMenu` can never cause a `BorrowMutError`.
+/// Deferred Win32 modal popup menus and cross-window focus transfers executed AFTER dropping the
+/// `APP` `RefCell` borrow so nested messages can never cause a `BorrowMutError`.
 enum PendingPopupMenu {
     ClipboardClear,
     ShelfContext(usize),
+    ActivateNotification {
+        notif: SystemNotification,
+        from_banner: bool,
+    },
 }
 
 fn async_disk_stats_slot() -> &'static Mutex<Option<(u64, u64)>> {
@@ -302,6 +311,7 @@ struct AppRuntime {
     notif_watcher: Option<NotificationWatcher>,
     notif_feed: NotificationFeed,
     notif_status: NotificationListenerStatus,
+    shell_hook_msg: Option<u32>,
     shelf: FileShelf,
     shelf_icons: HashMap<PathBuf, ID2D1Bitmap>,
     hotkey_status: HotkeyRegistrationStatus,
@@ -328,6 +338,7 @@ struct AppRuntime {
     ole_drag_active: bool,
     popup_menu_active: bool,
     drag_candidate: Option<DragCandidate>,
+    preview_pan_drag: Option<(f32, f32)>,
     last_panel_ox: f32,
     last_panel_screen_rect: RECT,
     cached_blob_bytes: u64,
@@ -347,7 +358,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         let app_icon = LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default();
 
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance.into(),
             hIcon: app_icon,
@@ -420,8 +431,17 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         engine.set_fullscreen_detected(init_fs);
         let now = Instant::now();
 
+        let shell_hook_msg = if config.notifications.enabled {
+            install_shell_hook(hwnd)
+        } else {
+            None
+        };
         let notif_watcher = if config.notifications.enabled {
-            Some(NotificationWatcher::start(hwnd, config.notifications.max_items))
+            Some(NotificationWatcher::start(
+                hwnd,
+                config.notifications.max_items,
+                shell_hook_msg.is_some(),
+            ))
         } else {
             None
         };
@@ -447,6 +467,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             notif_watcher,
             notif_feed,
             notif_status,
+            shell_hook_msg,
             shelf: FileShelf::new(),
             shelf_icons: HashMap::new(),
             hotkey_status: hk,
@@ -473,6 +494,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             ole_drag_active: false,
             popup_menu_active: false,
             drag_candidate: None,
+            preview_pan_drag: None,
             last_panel_ox: IslandUiModel::SHADOW_PAD_X as f32,
             last_panel_screen_rect: RECT::default(),
             cached_blob_bytes: 0,
@@ -898,20 +920,34 @@ fn sync_notification_watcher(rt: &mut AppRuntime) {
     let ncfg = rt.engine.config().notifications.clone();
     rt.notif_feed.set_max_items(ncfg.max_items);
     if ncfg.enabled {
+        if rt.shell_hook_msg.is_none() {
+            rt.shell_hook_msg = install_shell_hook(rt.hwnd);
+        }
         if rt.notif_watcher.is_none() {
-            let watcher = NotificationWatcher::start(rt.hwnd, ncfg.max_items);
+            let watcher = NotificationWatcher::start(
+                rt.hwnd,
+                ncfg.max_items,
+                rt.shell_hook_msg.is_some(),
+            );
             rt.notif_status = watcher.current_status();
             rt.notif_watcher = Some(watcher);
             update_notification_status(rt.notif_status.clone());
         }
-    } else if rt.notif_watcher.take().is_some() {
-        rt.notif_status = NotificationListenerStatus {
-            watching: false,
-            db_found: rt.notif_status.db_found,
-            total_synced: rt.notif_feed.items().len(),
-            last_error: None,
-        };
-        update_notification_status(rt.notif_status.clone());
+    } else {
+        if rt.shell_hook_msg.take().is_some() {
+            uninstall_shell_hook(rt.hwnd);
+        }
+        if rt.notif_watcher.take().is_some() {
+            rt.notif_status = NotificationListenerStatus {
+                watching: false,
+                db_found: rt.notif_status.db_found,
+                shell_hook_active: false,
+                live_uia_active: false,
+                total_synced: rt.notif_feed.items().len(),
+                last_error: None,
+            };
+            update_notification_status(rt.notif_status.clone());
+        }
     }
 }
 
@@ -950,6 +986,13 @@ fn dismiss_notif_banner(rt: &mut AppRuntime) {
 
 fn copy_notification_item(rt: &mut AppRuntime, notif: &SystemNotification, prefer_otp: bool) {
     rt.notif_feed.mark_read_ids(&notif.effective_ids());
+    if notif.source_hwnd != 0 || notif.source_pid != 0 {
+        rt.notif_feed.mark_shell_attention_read_for_window(
+            notif.source_hwnd,
+            notif.source_pid,
+            Some(&notif.app_name),
+        );
+    }
     refresh_notifications_view(rt);
     let (payload, toast) = if prefer_otp {
         if let Some(ref otp) = notif.otp_code {
@@ -965,6 +1008,143 @@ fn copy_notification_item(rt: &mut AppRuntime, notif: &SystemNotification, prefe
         collapse_to_pill(rt);
     }
     trigger_pill_toast(rt, &toast);
+}
+
+fn trigger_notification_primary_action(
+    rt: &mut AppRuntime,
+    notif: &SystemNotification,
+    force_copy_only: bool,
+    from_banner: bool,
+) -> Option<PendingPopupMenu> {
+    rt.notif_feed.mark_read_ids(&notif.effective_ids());
+    if notif.source_hwnd != 0 || notif.source_pid != 0 || notif.is_wechat_family() {
+        rt.notif_feed.mark_shell_attention_read_for_window(
+            notif.source_hwnd,
+            notif.source_pid,
+            Some(&notif.app_name),
+        );
+    }
+
+    if !force_copy_only && notif.otp_code.is_none() && notif.can_activate_source() {
+        refresh_notifications_view(rt);
+        if from_banner {
+            dismiss_notif_banner(rt);
+            render_and_present(rt);
+        } else if rt.ui.visibility == IslandVisibility::Expanded {
+            collapse_to_pill(rt);
+        }
+        return Some(PendingPopupMenu::ActivateNotification {
+            notif: notif.clone(),
+            from_banner,
+        });
+    }
+
+    if from_banner {
+        dismiss_notif_banner(rt);
+        refresh_notifications_view(rt);
+        if let Some(ref otp) = notif.otp_code {
+            let _ = write_plain_text(rt.hwnd, &rt.formats, otp);
+            trigger_pill_toast(rt, &format!("已复制验证码 {otp}"));
+        } else {
+            rt.ui.active_view = IslandView::Notifications;
+            expand_island(rt, true);
+        }
+        None
+    } else {
+        copy_notification_item(rt, notif, !force_copy_only);
+        None
+    }
+}
+
+fn run_activate_notification_deferred(notif: &SystemNotification, from_banner: bool) {
+    let activated = activate_notification_window(notif);
+    if !activated {
+        APP.with(|slot| {
+            let Ok(mut guard) = slot.try_borrow_mut() else {
+                return;
+            };
+            let Some(ref mut rt) = *guard else {
+                return;
+            };
+            if from_banner {
+                rt.ui.active_view = IslandView::Notifications;
+                expand_island(rt, true);
+            } else {
+                let _ = write_plain_text(rt.hwnd, &rt.formats, &notif.copyable_text());
+                trigger_pill_toast(rt, "已复制通知内容");
+            }
+        });
+    }
+}
+
+fn handle_shell_hook_event(wparam: WPARAM, lparam: LPARAM) {
+    let code = (wparam.0 & 0xFFFF) as u32;
+    let target_hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
+    if code == HSHELL_FLASH {
+        let Some(origin) = inspect_window_origin(target_hwnd) else {
+            return;
+        };
+        if origin.is_foreground || origin.exe_path.is_empty() {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        APP.with(|slot| {
+            let Ok(mut guard) = slot.try_borrow_mut() else {
+                return;
+            };
+            let Some(ref mut rt) = *guard else {
+                return;
+            };
+            if !rt.engine.config().notifications.enabled {
+                return;
+            }
+            if let Some(item) = rt.notif_feed.ingest_shell_flash(
+                &origin.exe_path,
+                &origin.window_title,
+                now_ms,
+                origin.hwnd_raw,
+                origin.pid,
+            ) {
+                rt.notif_status.total_synced = rt.notif_feed.items().len();
+                update_notification_status(rt.notif_status.clone());
+                refresh_notifications_view(rt);
+                trigger_notif_banner(rt, item);
+            }
+        });
+    } else if code == HSHELL_WINDOWACTIVATED || code == HSHELL_RUDEAPPACTIVATED {
+        let Some(origin) = inspect_window_origin(target_hwnd) else {
+            return;
+        };
+        let app_hint = (!origin.exe_path.is_empty())
+            .then(|| resolve_app_display_name(&origin.exe_path, None));
+        APP.with(|slot| {
+            let Ok(mut guard) = slot.try_borrow_mut() else {
+                return;
+            };
+            let Some(ref mut rt) = *guard else {
+                return;
+            };
+            if rt.notif_feed.mark_shell_attention_read_for_window(
+                origin.hwnd_raw,
+                origin.pid,
+                app_hint.as_deref(),
+            ) {
+                refresh_notifications_view(rt);
+                if rt.ui.has_active_notif_banner()
+                    && rt.ui.active_banner.as_ref().is_some_and(|b| {
+                        (origin.hwnd_raw != 0 && b.source_hwnd == origin.hwnd_raw)
+                            || (origin.pid != 0 && b.source_pid == origin.pid)
+                            || app_hint
+                                .as_deref()
+                                .is_some_and(|h| b.app_name.eq_ignore_ascii_case(h))
+                    })
+                {
+                    dismiss_notif_banner(rt);
+                }
+                render_and_present(rt);
+            }
+        });
+    }
 }
 
 fn send_test_notification_from_runtime(rt: &mut AppRuntime) {
@@ -1390,6 +1570,8 @@ fn set_preview_open(rt: &mut AppRuntime, open: bool) {
         rt.ui.anim.reset_preview_motion();
     }
     if !open {
+        rt.preview_pan_drag = None;
+        rt.ui.reset_zoom_and_pan();
         rt.ui.preview_pinned = false;
         rt.ui.preview_img_dims = None;
         rt.ui.revealed_sensitive.clear();
@@ -1402,17 +1584,51 @@ fn set_preview_open(rt: &mut AppRuntime, open: bool) {
 }
 
 /// Click-to-Preview adaptive image lightbox:
-/// Clicking an Image card opens (or switches to) the adaptive lightbox; clicking the already
-/// open image toggles it closed cleanly.
+/// Single-clicking an Image card opens (or switches to) the adaptive lightbox; single-clicking the
+/// already open image toggles it closed cleanly (while double-clicking copies/pastes it).
 fn open_or_toggle_image_preview(rt: &mut AppRuntime, idx: usize) {
     if rt.ui.preview_open && rt.ui.selected_index == idx && rt.ui.preview_override_idx.is_none() {
         set_preview_open(rt, false);
     } else {
         rt.ui.selected_index = idx;
-        rt.ui.preview_zoom = 1.0;
-        rt.ui.preview_rotation = 0;
+        rt.ui.reset_preview_transform();
         set_preview_open(rt, true);
     }
+}
+
+/// Returns the current image preview viewport `(img_l, img_t, img_w, img_h)` in island-local
+/// logical DIPs alongside the effective rotated bitmap dimensions `(eff_w, eff_h)`.
+fn preview_image_viewport_and_eff_dims(
+    rt: &mut AppRuntime,
+) -> Option<((f32, f32, f32, f32), (f32, f32))> {
+    let (item_id, meta_json) = {
+        let item = rt.ui.preview_item()?;
+        if item.item_type != ItemType::Image || is_sensitive_locked(rt, item) {
+            return None;
+        }
+        (item.id.clone(), item.metadata_json.clone())
+    };
+    let (rx, ry, pw, ph) = rt.ui.visual_preview_rect_logical();
+    let pad = IslandUiModel::PREVIEW_IMG_PAD;
+    let foot_h = IslandUiModel::PREVIEW_IMG_FOOTER_H;
+    let img_l = rx + pad;
+    let img_t = ry + pad;
+    let img_w = (pw - pad * 2.0).max(24.0);
+    let img_h = (ph - foot_h - pad * 1.5).max(24.0);
+    let (bw, bh) = rt
+        .ui
+        .preview_img_dims
+        .or_else(|| {
+            rt.preview_bitmaps
+                .get_cached(&item_id)
+                .map(|(_, w, h)| (w, h))
+        })
+        .or_else(|| IslandUiModel::extract_image_dims(&meta_json))
+        .unwrap_or((480, 320));
+    let swapped = rt.ui.preview_rotation % 180 != 0;
+    let eff_w = if swapped { bh } else { bw }.max(1) as f32;
+    let eff_h = if swapped { bw } else { bh }.max(1) as f32;
+    Some(((img_l, img_t, img_w, img_h), (eff_w, eff_h)))
 }
 
 fn sync_monitor_work_area(rt: &mut AppRuntime) {
@@ -1658,8 +1874,12 @@ fn execute_clipboard_clear(rt: &mut AppRuntime, filter: ClearFilter) -> Option<S
     Some(msg)
 }
 
-/// Executes a deferred Win32 modal popup menu AFTER releasing the `APP` `RefCell` borrow.
+/// Executes a deferred Win32 modal popup menu or cross-window focus transfer AFTER releasing the `APP` `RefCell` borrow.
 fn run_pending_popup_menu(menu: PendingPopupMenu) {
+    if let PendingPopupMenu::ActivateNotification { notif, from_banner } = menu {
+        run_activate_notification_deferred(&notif, from_banner);
+        return;
+    }
     APP.with(|slot| {
         if let Some(ref mut rt) = *slot.borrow_mut() {
             rt.popup_menu_active = true;
@@ -1669,6 +1889,7 @@ fn run_pending_popup_menu(menu: PendingPopupMenu) {
     match menu {
         PendingPopupMenu::ClipboardClear => run_clipboard_clear_menu_deferred(),
         PendingPopupMenu::ShelfContext(idx) => run_shelf_context_menu_deferred(idx),
+        PendingPopupMenu::ActivateNotification { .. } => {}
     }
     APP.with(|slot| {
         if let Some(ref mut rt) = *slot.borrow_mut() {
@@ -2894,17 +3115,48 @@ unsafe extern "system" fn wnd_proc(
                     for ev in events {
                         match ev {
                             NotificationWorkerEvent::Snapshot { items, status } => {
-                                rt.notif_status = status.clone();
-                                update_notification_status(status);
                                 let newly = rt.notif_feed.ingest_wpn_snapshot(items);
+                                let mut next_status = status;
+                                next_status.total_synced = rt.notif_feed.items().len();
+                                rt.notif_status = next_status.clone();
+                                update_notification_status(next_status);
                                 if let Some(latest) = newly.into_iter().last() {
                                     newest_arrived = Some(latest);
                                 }
                                 list_changed = true;
                             }
+                            NotificationWorkerEvent::LiveToast {
+                                app_id,
+                                app_name,
+                                title,
+                                body,
+                                arrived_at_ms,
+                                source_hwnd,
+                                source_pid,
+                                source_exe,
+                            } => {
+                                if let Some(latest) = rt.notif_feed.ingest_live_toast(
+                                    app_id,
+                                    app_name,
+                                    title,
+                                    body,
+                                    None,
+                                    arrived_at_ms,
+                                    source_hwnd,
+                                    source_pid,
+                                    source_exe,
+                                ) {
+                                    newest_arrived = Some(latest);
+                                }
+                                rt.notif_status.total_synced = rt.notif_feed.items().len();
+                                update_notification_status(rt.notif_status.clone());
+                                list_changed = true;
+                            }
                             NotificationWorkerEvent::Status(status) => {
-                                rt.notif_status = status.clone();
-                                update_notification_status(status);
+                                let mut next_status = status;
+                                next_status.total_synced = rt.notif_feed.items().len();
+                                rt.notif_status = next_status.clone();
+                                update_notification_status(next_status);
                             }
                         }
                     }
@@ -3550,18 +3802,57 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let show_pan_cursor = APP.with(|slot| {
+                slot.try_borrow().ok().is_some_and(|b| {
+                    b.as_ref().is_some_and(|rt| {
+                        rt.ui.preview_open
+                            && (rt.ui.preview_panning
+                                || (rt.ui.hover == HoverTarget::PreviewBody
+                                    && rt.ui.preview_zoom > 1.02
+                                    && rt
+                                        .ui
+                                        .preview_item()
+                                        .is_some_and(|i| i.item_type == ItemType::Image)))
+                    })
+                })
+            });
+            if show_pan_cursor {
+                SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default());
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = to_panel_coords(hwnd, lparam);
             let mut pending_popup: Option<PendingPopupMenu> = None;
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     let px = to_island_local_x(rt, x);
+                    let hit = hit_test_hover(rt, px, y);
+                    let (_, prev_y, _, prev_h) = rt.ui.visual_preview_rect_logical();
+                    // Grab-and-pan inside the Image Preview canvas (never resets zoom on click!)
+                    if rt.ui.visibility == IslandVisibility::Expanded
+                        && rt.ui.preview_open
+                        && hit == HoverTarget::PreviewBody
+                        && y < prev_y + prev_h - IslandUiModel::PREVIEW_IMG_FOOTER_H
+                        && rt
+                            .ui
+                            .preview_item()
+                            .is_some_and(|it| it.item_type == ItemType::Image && !is_sensitive_locked(rt, it))
+                    {
+                        rt.drag_candidate = None;
+                        rt.preview_pan_drag = Some((px, y));
+                        rt.ui.preview_panning = true;
+                        SetCapture(hwnd);
+                        return;
+                    }
                     // Allow drag-out from item body or Shelf items / "全部拖出" button
                     if rt.ui.visibility == IslandVisibility::Expanded
                         && !rt.ui.batch_mode
                         && !is_key_down(VK_CONTROL.0)
                     {
-                        match hit_test_hover(rt, px, y) {
+                        match hit {
                             HoverTarget::Row(idx) if idx < rt.ui.items.len() => {
                                 let was_previewed = rt.ui.preview_open
                                     && rt
@@ -3606,9 +3897,69 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = to_panel_coords(hwnd, lparam);
+            APP.with(|slot| {
+                if let Some(ref mut rt) = *slot.borrow_mut() {
+                    let px = to_island_local_x(rt, x);
+                    rt.drag_candidate = None;
+                    if rt.preview_pan_drag.take().is_some() {
+                        rt.ui.preview_panning = false;
+                        let _ = ReleaseCapture();
+                    }
+                    if rt.ui.visibility != IslandVisibility::Expanded {
+                        return;
+                    }
+                    match hit_test_hover(rt, px, y) {
+                        HoverTarget::Row(idx)
+                            if idx < rt.ui.items.len()
+                                && !rt.ui.batch_mode
+                                && !is_key_down(VK_CONTROL.0) =>
+                        {
+                            // Double-click on an Image (or any clipboard row) copies/pastes directly!
+                            rt.ui.selected_index = idx;
+                            copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                        }
+                        HoverTarget::PreviewBody
+                            if rt
+                                .ui
+                                .preview_item()
+                                .is_some_and(|i| i.item_type == ItemType::Image && !is_sensitive_locked(rt, i)) =>
+                        {
+                            // Double-click on zoomed/panned image resets smoothly to 100%;
+                            // double-click at 100% zooms into 200% anchored at the cursor!
+                            if (rt.ui.preview_zoom - 1.0).abs() > 0.02
+                                || rt.ui.preview_pan_x.abs() > 0.5
+                                || rt.ui.preview_pan_y.abs() > 0.5
+                            {
+                                rt.ui.reset_zoom_and_pan();
+                            } else if let Some(((img_l, img_t, img_w, img_h), (eff_w, eff_h))) =
+                                preview_image_viewport_and_eff_dims(rt)
+                            {
+                                let rel_x =
+                                    (px - (img_l + img_w * 0.5)).clamp(-img_w * 0.5, img_w * 0.5);
+                                let rel_y =
+                                    (y - (img_t + img_h * 0.5)).clamp(-img_h * 0.5, img_h * 0.5);
+                                rt.ui
+                                    .zoom_preview_around(rel_x, rel_y, 2.0, img_w, img_h, eff_w, eff_h);
+                            }
+                            ensure_anim_timer(rt);
+                            render_and_present(rt);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
+                    if rt.preview_pan_drag.take().is_some() {
+                        rt.ui.preview_panning = false;
+                        let _ = ReleaseCapture();
+                        return;
+                    }
                     if let Some(cand) = rt.drag_candidate.take() {
                         let shift = is_key_down(VK_SHIFT.0);
                         match cand {
@@ -3620,8 +3971,7 @@ unsafe extern "system" fn wnd_proc(
                                             set_preview_open(rt, false);
                                         } else {
                                             rt.ui.selected_index = idx;
-                                            rt.ui.preview_zoom = 1.0;
-                                            rt.ui.preview_rotation = 0;
+                                            rt.ui.reset_preview_transform();
                                             set_preview_open(rt, true);
                                         }
                                     } else {
@@ -3664,6 +4014,30 @@ unsafe extern "system" fn wnd_proc(
                 };
                 if let Some(ref mut rt) = *borrow {
                     let px = to_island_local_x(rt, x);
+                    if let Some((last_px, last_py)) = rt.preview_pan_drag {
+                        if (wparam.0 & MK_LBUTTON.0 as usize) != 0 {
+                            let dx = px - last_px;
+                            let dy = y - last_py;
+                            rt.preview_pan_drag = Some((px, y));
+                            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                rt.ui.preview_pan_x += dx;
+                                rt.ui.preview_pan_y += dy;
+                                if let Some(((_, _, img_w, img_h), (eff_w, eff_h))) =
+                                    preview_image_viewport_and_eff_dims(rt)
+                                {
+                                    rt.ui.clamp_preview_pan(img_w, img_h, eff_w, eff_h);
+                                }
+                                rt.ui.anim.preview_pan_x_vis = rt.ui.preview_pan_x;
+                                rt.ui.anim.preview_pan_y_vis = rt.ui.preview_pan_y;
+                                render_and_present(rt);
+                            }
+                            return;
+                        } else {
+                            rt.preview_pan_drag = None;
+                            rt.ui.preview_panning = false;
+                            let _ = ReleaseCapture();
+                        }
+                    }
                     if (wparam.0 & MK_LBUTTON.0 as usize) != 0 {
                         if let Some(cand) = rt.drag_candidate {
                             let (sx, sy) = match cand {
@@ -3799,6 +4173,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            let mut wheel_pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut wheel_pt);
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     if rt.ui.visibility == IslandVisibility::Expanded {
@@ -3807,11 +4186,35 @@ unsafe extern "system" fn wnd_proc(
                             && rt
                                 .ui
                                 .preview_item()
-                                .map(|i| i.item_type == ItemType::Image)
+                                .map(|i| i.item_type == ItemType::Image && !is_sensitive_locked(rt, i))
                                 .unwrap_or(false);
                         if zooming_preview {
-                            let step = (delta as f32 / 120.0) * 0.15;
-                            rt.ui.preview_zoom = (rt.ui.preview_zoom + step).clamp(0.5, 3.0);
+                            let scale = dpi_scale(hwnd).max(0.5);
+                            let lx = wheel_pt.x as f32 / scale - IslandUiModel::SHADOW_PAD_X as f32;
+                            let ly =
+                                wheel_pt.y as f32 / scale - IslandUiModel::SHADOW_PAD_TOP as f32;
+                            let px = to_island_local_x(rt, lx);
+                            let factor = (1.18_f32).powf(delta as f32 / 120.0);
+                            let mut next_z = (rt.ui.preview_zoom * factor).clamp(
+                                IslandUiModel::PREVIEW_ZOOM_MIN,
+                                IslandUiModel::PREVIEW_ZOOM_MAX,
+                            );
+                            if (next_z - 1.0).abs() < 0.03 {
+                                next_z = 1.0;
+                            }
+                            if let Some(((img_l, img_t, img_w, img_h), (eff_w, eff_h))) =
+                                preview_image_viewport_and_eff_dims(rt)
+                            {
+                                let rel_x =
+                                    (px - (img_l + img_w * 0.5)).clamp(-img_w * 0.5, img_w * 0.5);
+                                let rel_y =
+                                    (ly - (img_t + img_h * 0.5)).clamp(-img_h * 0.5, img_h * 0.5);
+                                rt.ui.zoom_preview_around(
+                                    rel_x, rel_y, next_z, img_w, img_h, eff_w, eff_h,
+                                );
+                            } else {
+                                rt.ui.preview_zoom = next_z;
+                            }
                             ensure_anim_timer(rt);
                             render_and_present(rt);
                         } else {
@@ -3844,6 +4247,7 @@ unsafe extern "system" fn wnd_proc(
         WM_SYSKEYDOWN => {
             let vk = wparam.0 as u16;
             let mut handled = false;
+            let mut pending_popup: Option<PendingPopupMenu> = None;
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     if rt.ui.visibility == IslandVisibility::Expanded
@@ -3855,7 +4259,16 @@ unsafe extern "system" fn wnd_proc(
                             let target = rt.ui.notif_scroll_offset + offset;
                             if let Some(notif) = rt.ui.notifications.get(target).cloned() {
                                 rt.ui.notif_selected_index = target;
-                                copy_notification_item(rt, &notif, true);
+                                if notif.is_group_header() {
+                                    toggle_notif_group_at(rt, target, &notif);
+                                } else {
+                                    pending_popup = trigger_notification_primary_action(
+                                        rt,
+                                        &notif,
+                                        is_key_down(VK_SHIFT.0),
+                                        false,
+                                    );
+                                }
                                 handled = true;
                             }
                         } else if rt.ui.is_shelf_view() {
@@ -3876,6 +4289,9 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             });
+            if let Some(action) = pending_popup {
+                run_pending_popup_menu(action);
+            }
             if handled {
                 LRESULT(0)
             } else {
@@ -3884,6 +4300,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
+            let mut pending_popup: Option<PendingPopupMenu> = None;
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     if rt.ui.visibility != IslandVisibility::Expanded {
@@ -4079,7 +4496,9 @@ unsafe extern "system" fn wnd_proc(
                                     let idx = rt.ui.notif_selected_index;
                                     toggle_notif_group_at(rt, idx, &notif);
                                 } else {
-                                    copy_notification_item(rt, &notif, !shift);
+                                    pending_popup = trigger_notification_primary_action(
+                                        rt, &notif, shift, false,
+                                    );
                                 }
                             }
                         } else if vk == VK_DELETE.0 && rt.ui.search_query.is_empty() {
@@ -4151,11 +4570,16 @@ unsafe extern "system" fn wnd_proc(
                             .unwrap_or(false)
                     {
                         rt.ui.preview_rotation = (rt.ui.preview_rotation + 90) % 360;
+                        rt.ui.preview_pan_x = 0.0;
+                        rt.ui.preview_pan_y = 0.0;
                         ensure_anim_timer(rt);
                         render_and_present(rt);
                     }
                 }
             });
+            if let Some(action) = pending_popup {
+                run_pending_popup_menu(action);
+            }
             LRESULT(0)
         }
         WM_IME_STARTCOMPOSITION => {
@@ -4226,10 +4650,22 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            uninstall_shell_hook(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let shell_msg = APP.with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|rt| rt.shell_hook_msg))
+            });
+            if shell_msg == Some(msg) {
+                handle_shell_hook_event(wparam, lparam);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -4606,17 +5042,12 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         if x >= 0.0 && x <= pw && y >= 0.0 && y <= ph {
             if rt.ui.has_active_notif_banner() {
                 if let Some(notif) = rt.ui.active_banner.clone() {
-                    dismiss_notif_banner(rt);
-                    rt.notif_feed.mark_read(notif.id);
-                    refresh_notifications_view(rt);
-                    if let Some(ref otp) = notif.otp_code {
-                        let _ = write_plain_text(rt.hwnd, &rt.formats, otp);
-                        trigger_pill_toast(rt, &format!("已复制验证码 {otp}"));
-                    } else {
-                        rt.ui.active_view = IslandView::Notifications;
-                        expand_island(rt, true);
-                    }
-                    return None;
+                    return trigger_notification_primary_action(
+                        rt,
+                        &notif,
+                        is_key_down(VK_SHIFT.0),
+                        true,
+                    );
                 }
             }
             expand_island(rt, true);
@@ -4862,7 +5293,12 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                         if notif.is_group_header() {
                             toggle_notif_group_at(rt, idx, &notif);
                         } else {
-                            copy_notification_item(rt, &notif, true);
+                            return trigger_notification_primary_action(
+                                rt,
+                                &notif,
+                                is_key_down(VK_SHIFT.0),
+                                false,
+                            );
                         }
                     }
                 }
@@ -4890,7 +5326,12 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                     toggle_notif_group_at(rt, idx, &notif);
                 } else {
                     rt.ui.notif_selected_index = idx;
-                    copy_notification_item(rt, &notif, true);
+                    return trigger_notification_primary_action(
+                        rt,
+                        &notif,
+                        is_key_down(VK_SHIFT.0),
+                        false,
+                    );
                 }
             }
         }
@@ -5028,10 +5469,13 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                 },
                 HoverTarget::PreviewBody
                     if item.item_type == ItemType::Image
-                        && (rt.ui.preview_zoom - 1.0).abs() > 0.02 =>
+                        && y >= py + ph - IslandUiModel::PREVIEW_IMG_FOOTER_H
+                        && ((rt.ui.preview_zoom - 1.0).abs() > 0.02
+                            || rt.ui.preview_pan_x.abs() > 0.5
+                            || rt.ui.preview_pan_y.abs() > 0.5) =>
                 {
-                    // Single click on zoomed image resets smoothly back to 100% fit
-                    rt.ui.preview_zoom = 1.0;
+                    // Clicking the bottom-left zoom percentage pill resets smoothly back to 100%
+                    rt.ui.reset_zoom_and_pan();
                     ensure_anim_timer(rt);
                     render_and_present(rt);
                 }
@@ -6943,6 +7387,9 @@ fn render_and_present(app: &mut AppRuntime) {
                             match notif.stack_role {
                                 NotificationRowRole::CollapsedGroup => "点击展开查看全部聚合消息",
                                 NotificationRowRole::ExpandedGroupHeader => "已展开全部聚合消息，点击收起",
+                                _ if notif.can_activate_source() && notif.otp_code.is_none() => {
+                                    "点击直接唤起应用窗口"
+                                }
                                 _ => "点击复制通知内容",
                             }
                         } else {
@@ -6992,6 +7439,13 @@ fn render_and_present(app: &mut AppRuntime) {
                                 }
                                 NotificationRowRole::ExpandedGroupHeader => {
                                     "已展开 · 点击收起".to_string()
+                                }
+                                _ if notif.can_activate_source() => {
+                                    if notif.read {
+                                        format!("点击打开 {}", notif.app_name)
+                                    } else {
+                                        format!("未读 · 点击打开 {}", notif.app_name)
+                                    }
                                 }
                                 _ => {
                                     if notif.read {
@@ -7262,6 +7716,11 @@ fn render_and_present(app: &mut AppRuntime) {
 
                         // Row 2: Body preview / expand hint + relative time
                         let rel_time = format_relative_time(notif.arrived_at_ms, now_ms);
+                        let act_hint = if notif.can_activate_source() && !has_otp {
+                            "点击打开"
+                        } else {
+                            "点击复制"
+                        };
                         let sub_line = match notif.stack_role {
                             NotificationRowRole::CollapsedGroup => {
                                 if notif.body.is_empty() {
@@ -7278,14 +7737,14 @@ fn render_and_present(app: &mut AppRuntime) {
                             }
                             NotificationRowRole::ExpandedGroupChild => {
                                 if !notif.title.is_empty() && !notif.body.is_empty() {
-                                    format!("{}   ·   {rel_time}   点击复制", notif.title)
+                                    format!("{}   ·   {rel_time}   {act_hint}", notif.title)
                                 } else {
-                                    format!("{rel_time}   ·   点击复制")
+                                    format!("{rel_time}   ·   {act_hint}")
                                 }
                             }
                             NotificationRowRole::Single => {
                                 if notif.body.is_empty() {
-                                    format!("{rel_time}   点击复制")
+                                    format!("{rel_time}   {act_hint}")
                                 } else {
                                     format!("{}   ·   {rel_time}", notif.body)
                                 }
@@ -8048,13 +8507,12 @@ fn render_and_present(app: &mut AppRuntime) {
                 let count = format!("{} / 64", app.shelf.len());
                 (hint, count)
             } else if app.ui.is_notifications_view() {
-                let hint = if app
-                    .ui
-                    .selected_notification()
-                    .and_then(|n| n.otp_code.as_ref())
-                    .is_some()
-                {
+                let sel_notif = app.ui.selected_notification();
+                let hint = if sel_notif.and_then(|n| n.otp_code.as_ref()).is_some() {
                     "Enter 复制验证码 · Tab 未读 · Del 清除".to_string()
+                } else if sel_notif.is_some_and(|n| !n.is_group_header() && n.can_activate_source())
+                {
+                    "Enter 打开应用 · Shift+Enter 复制 · Tab 未读 · Del 清除".to_string()
                 } else {
                     "Enter 复制 · Tab 未读 · Del 清除".to_string()
                 };
@@ -8072,7 +8530,7 @@ fn render_and_present(app: &mut AppRuntime) {
                 };
                 let hint = match app.ui.selected_item() {
                     Some(item) if item.item_type == ItemType::Image => {
-                        format!("点击大图 · 滚轮缩放 · R 旋转 · Enter {act_verb}")
+                        format!("单击预览 · 双击{act_verb} · 滚轮缩放/拖拽 · R 旋转")
                     }
                     Some(item) if item.item_type == ItemType::Link => {
                         format!("Enter {act_verb} · Ctrl+O 打开 · Shift+Enter MD")
@@ -8330,12 +8788,15 @@ fn render_and_present(app: &mut AppRuntime) {
                             let swapped = app.ui.preview_rotation % 180 != 0;
                             let eff_w = if swapped { bh } else { bw }.max(1) as f32;
                             let eff_h = if swapped { bw } else { bh }.max(1) as f32;
-                            let vis_zoom = app.ui.anim.preview_zoom_vis.clamp(0.5, 3.0);
+                            let vis_zoom = app.ui.anim.preview_zoom_vis.clamp(
+                                IslandUiModel::PREVIEW_ZOOM_MIN,
+                                IslandUiModel::PREVIEW_ZOOM_MAX,
+                            );
                             let fit = (img_w / eff_w).min(img_h / eff_h).min(1.0) * vis_zoom;
                             let dw = bw as f32 * fit;
                             let dh = bh as f32 * fit;
-                            let cx = img_l + img_w * 0.5;
-                            let cy = img_t + img_h * 0.5;
+                            let tcx = img_l + img_w * 0.5 + app.ui.anim.preview_pan_x_vis;
+                            let tcy = img_t + img_h * 0.5 + app.ui.anim.preview_pan_y_vis;
 
                             let img_clip_rr = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
@@ -8370,15 +8831,15 @@ fn render_and_present(app: &mut AppRuntime) {
                                 M12: sin_a,
                                 M21: -sin_a,
                                 M22: cos_a,
-                                M31: cx - cx * cos_a + cy * sin_a,
-                                M32: cy - cx * sin_a - cy * cos_a,
+                                M31: tcx - tcx * cos_a + tcy * sin_a,
+                                M32: tcy - tcx * sin_a - tcy * cos_a,
                             };
                             rt.SetTransform(&rot);
                             let dest = D2D_RECT_F {
-                                left: cx - dw * 0.5,
-                                top: cy - dh * 0.5,
-                                right: cx + dw * 0.5,
-                                bottom: cy + dh * 0.5,
+                                left: tcx - dw * 0.5,
+                                top: tcy - dh * 0.5,
+                                right: tcx + dw * 0.5,
+                                bottom: tcy + dh * 0.5,
                             };
                             rt.DrawBitmap(
                                 &bmp,
@@ -8428,7 +8889,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         let mut meta = format!("{} · {}", dims_label, format_bytes(item.size_bytes));
                         let zoom_pct = (app.ui.preview_zoom * 100.0).round() as i32;
                         if zoom_pct != 100 {
-                            meta.push_str(&format!(" · {zoom_pct}%"));
+                            meta.push_str(&format!(" · {zoom_pct}% 复原"));
                         }
                         if app.ui.preview_rotation != 0 {
                             meta.push_str(&format!(" · {}°", app.ui.preview_rotation));
