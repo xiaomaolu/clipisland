@@ -16,6 +16,8 @@ pub use crate::platform_win::messages::{
 use crate::platform_win::popup_blocker::PopupBlockerWorker;
 use crate::platform_win::shell_icons::{self, WM_SHELL_ICON_READY};
 use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
+use crate::platform_win::notes_view;
+use crate::platform_win::sticky_editor;
 use crate::platform_win::widget_detail_view::{self, WM_WIDGET_DETAIL_ACTION};
 use crate::platform_win::zone_editor_view::{self, WM_ZONE_EDITOR_ACTION};
 use crate::ui_model::{format_bytes, friendly_app_name, ThemePalette, UiRadius};
@@ -142,6 +144,7 @@ enum SettingsTab {
     Appearance,
     DesktopZones,
     DesktopWidgets,
+    Notes,
     Notifications,
     PopupBlocker,
     Storage,
@@ -150,11 +153,12 @@ enum SettingsTab {
     About,
 }
 
-const ALL_TABS_ORDERED: [SettingsTab; 11] = [
+const ALL_TABS_ORDERED: [SettingsTab; 12] = [
     SettingsTab::Appearance,
     SettingsTab::Trigger,
     SettingsTab::Shortcuts,
     SettingsTab::DesktopWidgets,
+    SettingsTab::Notes,
     SettingsTab::DesktopZones,
     SettingsTab::Notifications,
     SettingsTab::PopupBlocker,
@@ -173,6 +177,7 @@ const SIDEBAR_GROUPS: [(&str, &[SettingsTab]); 3] = [
         ZH.grp_desktop,
         &[
             SettingsTab::DesktopWidgets,
+            SettingsTab::Notes,
             SettingsTab::DesktopZones,
             SettingsTab::Notifications,
             SettingsTab::PopupBlocker,
@@ -194,6 +199,7 @@ fn tab_content_height(tab: SettingsTab) -> f32 {
         SettingsTab::Shortcuts => 380.0,
         SettingsTab::Appearance => 380.0,
         SettingsTab::DesktopWidgets => 560.0,
+        SettingsTab::Notes => 520.0,
         SettingsTab::DesktopZones => 530.0,
         SettingsTab::Notifications => 490.0,
         SettingsTab::PopupBlocker => 580.0,
@@ -350,6 +356,7 @@ impl SettingsTab {
             SettingsTab::Appearance => ZH.tab_appearance,
             SettingsTab::DesktopZones => ZH.tab_zones,
             SettingsTab::DesktopWidgets => ZH.tab_widgets,
+            SettingsTab::Notes => "便签",
             SettingsTab::Notifications => ZH.tab_notifications,
             SettingsTab::PopupBlocker => "弹窗拦截",
             SettingsTab::Storage => ZH.tab_storage,
@@ -366,6 +373,7 @@ impl SettingsTab {
             SettingsTab::Appearance => KubaiIcon::Palette,
             SettingsTab::DesktopZones => KubaiIcon::Folder,
             SettingsTab::DesktopWidgets => KubaiIcon::ListChecks,
+            SettingsTab::Notes => KubaiIcon::FileText,
             SettingsTab::Notifications => KubaiIcon::Bell,
             SettingsTab::PopupBlocker => KubaiIcon::ShieldCheck,
             SettingsTab::Storage => KubaiIcon::HardDrive,
@@ -1723,6 +1731,48 @@ pub fn open_storage_settings(
     );
 }
 
+/// Opens settings directly on the "便签" tab.
+pub fn open_notes_settings(
+    owner_hwnd: HWND,
+    config: AppConfig,
+    perf: PerfSnapshot,
+    hotkey_status: HotkeyRegistrationStatus,
+    update_state: UpdateState,
+) {
+    open_settings_internal(
+        owner_hwnd,
+        config,
+        perf,
+        hotkey_status,
+        update_state,
+        SettingsTab::Notes,
+        WidgetLaunch::KeepTab,
+    );
+}
+
+fn sync_notes_view_for_current_tab(hwnd: HWND) {
+    let info = SETTINGS_WIN.with(|slot| {
+        slot.borrow().as_ref().map(|st| {
+            let client_w = st
+                .d2d
+                .as_ref()
+                .map(|d| unsafe { d.rt.GetSize().width })
+                .unwrap_or(CLIENT_W_DIP as f32);
+            (st.owner_hwnd, st.tab, resolve_dark(&st.config), client_w)
+        })
+    });
+    let Some((owner_hwnd, tab, dark, client_w)) = info else {
+        notes_view::close(hwnd);
+        return;
+    };
+    if tab == SettingsTab::Notes {
+        let layout = compute_settings_layout(client_w);
+        notes_view::open(hwnd, owner_hwnd, dark, layout.nav_w, layout.top_bar_h);
+    } else {
+        notes_view::close(hwnd);
+    }
+}
+
 fn open_settings_internal(
     owner_hwnd: HWND,
     config: AppConfig,
@@ -1735,6 +1785,7 @@ fn open_settings_internal(
     let existing = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
     if let Some(hwnd) = existing {
         widget_detail_view::close(hwnd);
+        zone_editor_view::close(hwnd);
         SETTINGS_WIN.with(|slot| {
             if let Some(ref mut st) = *slot.borrow_mut() {
                 st.tab = initial_tab;
@@ -1761,6 +1812,7 @@ fn open_settings_internal(
             let _ = InvalidateRect(hwnd, None, false);
         }
         apply_widget_launch(hwnd, launch);
+        sync_notes_view_for_current_tab(hwnd);
         return;
     }
 
@@ -1881,12 +1933,14 @@ fn open_settings_internal(
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
         apply_widget_launch(hwnd, launch);
+        sync_notes_view_for_current_tab(hwnd);
     }
 }
 
 /// Refreshes the settings window's copy of the config after an external change (e.g. a widget
 /// dragged/resized directly on the desktop) so later clicks never push stale values.
 pub fn refresh_settings_config(config: &AppConfig) {
+    let dark = resolve_dark(config);
     SETTINGS_WIN.with(|slot| {
         if let Some(st) = slot.borrow_mut().as_mut() {
             st.config = config.clone();
@@ -1896,6 +1950,7 @@ pub fn refresh_settings_config(config: &AppConfig) {
             }
         }
     });
+    notes_view::set_dark(dark);
 }
 
 /// Switches the "桌面卡" page between its list view and embedded detail editor.
@@ -1903,6 +1958,7 @@ pub fn apply_widget_launch(settings_hwnd: HWND, launch: WidgetLaunch) {
     if launch == WidgetLaunch::KeepTab {
         return;
     }
+    notes_view::close(settings_hwnd);
     widget_detail_view::close(settings_hwnd);
     let target: Option<(widget_detail_view::DetailTarget, DesktopWidgetConfig, bool)> = SETTINGS_WIN.with(|slot| {
         let mut slot_ref = slot.borrow_mut();
@@ -1961,6 +2017,8 @@ pub fn current_settings_hwnd() -> Option<HWND> {
 pub fn close_settings_window() {
     let existing = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
     if let Some(hwnd) = existing {
+        sticky_editor::finish_for_owner(hwnd);
+        notes_view::close(hwnd);
         widget_detail_view::close(hwnd);
         zone_editor_view::close(hwnd);
         unsafe {
@@ -2147,7 +2205,10 @@ unsafe extern "system" fn settings_wnd_proc(
                                 }
                             }
                         }
-                    } else if !widget_detail_view::is_open() && !zone_editor_view::is_open() {
+                    } else if !widget_detail_view::is_open()
+                        && !zone_editor_view::is_open()
+                        && !notes_view::is_open()
+                    {
                         let (client_w, win_h) = st
                             .d2d
                             .as_ref()
@@ -2176,6 +2237,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             if w > 0 && h > 0 {
+                let mut client_w = CLIENT_W_DIP as f32;
                 SETTINGS_WIN.with(|slot| {
                     if let Ok(mut guard) = slot.try_borrow_mut() {
                         if let Some(ref mut st) = *guard {
@@ -2189,6 +2251,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             if let Some(ref d2d) = st.d2d {
                                 let _ = d2d.rt.Resize(&D2D_SIZE_U { width: w, height: h });
                                 let sz = d2d.rt.GetSize();
+                                client_w = sz.width;
                                 let layout = compute_settings_layout(sz.width);
                                 let max_s = max_scroll_for_tab_cfg(
                                     st.tab,
@@ -2201,9 +2264,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                 });
+                let layout = compute_settings_layout(client_w);
                 let _ = InvalidateRect(hwnd, None, false);
                 widget_detail_view::sync_bounds(hwnd);
                 zone_editor_view::sync_bounds(hwnd);
+                notes_view::sync_bounds(hwnd, layout.nav_w, layout.top_bar_h);
             }
             LRESULT(0)
         }
@@ -2222,6 +2287,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            let mut client_w = CLIENT_W_DIP as f32;
             SETTINGS_WIN.with(|slot| {
                 if let Some(ref st) = *slot.borrow() {
                     if let Some(ref d2d) = st.d2d {
@@ -2234,11 +2300,14 @@ unsafe extern "system" fn settings_wnd_proc(
                             width: (rc.right - rc.left).max(1) as u32,
                             height: (rc.bottom - rc.top).max(1) as u32,
                         });
+                        client_w = d2d.rt.GetSize().width;
                     }
                 }
             });
+            let layout = compute_settings_layout(client_w);
             widget_detail_view::sync_bounds(hwnd);
             zone_editor_view::sync_bounds(hwnd);
+            notes_view::sync_bounds(hwnd, layout.nav_w, layout.top_bar_h);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -2476,6 +2545,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut pending_launch: Option<WidgetLaunch> = None;
             let mut pending_close_detail = false;
             let mut pending_close_zone_editor = false;
+            let mut pending_sync_notes = false;
             let mut pending_zone_editor: Option<(DesktopZonesConfig, bool)> = None;
             let mut pending_edge_bar_color_pick: Option<String> = None;
 
@@ -2575,6 +2645,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.tab = SettingsTab::About;
                             st.scroll_y = 0.0;
                             st.hover_widget = None;
+                            pending_sync_notes = true;
                             let _ = InvalidateRect(hwnd, None, false);
                             return;
                         }
@@ -2588,6 +2659,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.tab = next_tab;
                             st.scroll_y = 0.0;
                             st.hover_widget = None;
+                            pending_sync_notes = true;
                             if next_tab == SettingsTab::Storage {
                                 st.clear_snap.feedback = None;
                                 request_clear_preview(st);
@@ -2994,6 +3066,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 }
                             }
                         }
+                        SettingsTab::Notes => {}
                         SettingsTab::PopupBlocker => {
                             if y >= 62.0 && y < 286.0 {
                                 match row {
@@ -3278,6 +3351,9 @@ unsafe extern "system" fn settings_wnd_proc(
             if pending_close_zone_editor {
                 zone_editor_view::close(hwnd);
             }
+            if pending_sync_notes {
+                sync_notes_view_for_current_tab(hwnd);
+            }
             if let Some((cfg, dark)) = pending_zone_editor {
                 let win_w = SETTINGS_WIN
                     .with(|slot| slot.borrow().as_ref().and_then(|st| st.d2d.as_ref().map(|d| d.rt.GetSize().width)))
@@ -3380,12 +3456,16 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            sticky_editor::finish_for_owner(hwnd);
+            notes_view::close(hwnd);
             widget_detail_view::close(hwnd);
             zone_editor_view::close(hwnd);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
+            sticky_editor::finish_for_owner(hwnd);
+            notes_view::close(hwnd);
             widget_detail_view::close(hwnd);
             zone_editor_view::close(hwnd);
             SETTINGS_WIN.with(|slot| {
@@ -4903,6 +4983,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                     );
                 }
             }
+            SettingsTab::Notes => {}
             SettingsTab::PopupBlocker => {
                 let pb = &st.config.popup_blocker;
                 let total_desc = format!(
@@ -5509,7 +5590,11 @@ fn paint_settings(st: &SettingsState) -> bool {
         rt.PopAxisAlignedClip();
 
         let max_scroll = max_scroll_for_tab_cfg(st.tab, &st.config, win_h, layout.top_bar_h);
-        if max_scroll > 0.5 && !widget_detail_view::is_open() && !zone_editor_view::is_open() {
+        if max_scroll > 0.5
+            && !widget_detail_view::is_open()
+            && !zone_editor_view::is_open()
+            && !notes_view::is_open()
+        {
             let track_h = (win_h - layout.top_bar_h - 12.0).max(40.0);
             let total_h = tab_content_height_for(st.tab, &st.config);
             let thumb_h = ((track_h / total_h) * track_h).clamp(28.0, track_h * 0.75);

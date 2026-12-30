@@ -4,6 +4,7 @@ pub mod desktop_zones;
 pub mod diagnostics;
 pub mod model;
 pub mod normalizer;
+pub mod notes;
 pub mod notifications;
 pub mod popup_blocker;
 pub mod preview;
@@ -130,6 +131,7 @@ impl ClipIslandEngine {
             storage.migrate_encryption(&reader, &privacy)?;
             std::fs::remove_file(pending)?;
         }
+        Self::migrate_sticky_notes(&storage, &privacy, &logger, &mut config, &config_path);
         let (count, db_size) = storage.database_stats()?;
 
         let state = RuntimeState {
@@ -171,6 +173,15 @@ impl ClipIslandEngine {
         protector: &dyn KeyProtector,
     ) -> Result<()> {
         next.normalize();
+        if let Err(err) = notes::sync_sticky_widgets(
+            &self.storage,
+            &self.privacy,
+            &mut next.desktop_widgets,
+            Some(&self.config.desktop_widgets),
+            chrono::Utc::now().timestamp_millis(),
+        ) {
+            self.logger.warn("notes_sync_failed", Some(&err.to_string()));
+        }
         let encryption_changed = self.config.privacy.encrypt_db != next.privacy.encrypt_db;
         if encryption_changed {
             let mut next_privacy = PrivacyService::new(next.privacy.clone());
@@ -698,6 +709,125 @@ impl ClipIslandEngine {
     ) -> Result<crate::calendar::NightlyDigestNotification> {
         let digest = self.calendar_day_digest(year, month, day)?;
         Ok(crate::calendar::build_nightly_digest_notification(&digest))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 便签 (notes)
+    // ---------------------------------------------------------------------------------------
+
+    /// One-time (idempotent) startup migration: every Sticky Note card without `note_id` gets a
+    /// note in SQLite. The pre-migration config is copied to `config.pre-notes.json` first so
+    /// the user can roll back. Also purges recycle-bin notes older than 30 days.
+    fn migrate_sticky_notes(
+        storage: &SqliteStorage,
+        privacy: &PrivacyService,
+        logger: &DiagnosticLogger,
+        config: &mut AppConfig,
+        config_path: &std::path::Path,
+    ) {
+        let now = Utc::now().timestamp_millis();
+        let needs_migration = config
+            .desktop_widgets
+            .widgets
+            .iter()
+            .any(|w| w.kind.is_sticky_note() && w.note_id.is_empty());
+        if needs_migration && config_path.is_file() {
+            let backup = config_path.with_file_name("config.pre-notes.json");
+            if !backup.exists() {
+                if let Err(err) = std::fs::copy(config_path, &backup) {
+                    logger.warn("notes_config_backup_failed", Some(&err.to_string()));
+                    return;
+                }
+            }
+        }
+        match notes::sync_sticky_widgets(storage, privacy, &mut config.desktop_widgets, None, now) {
+            Ok(true) => {
+                if let Err(err) = config.save(config_path) {
+                    logger.warn("notes_migration_save_failed", Some(&err.to_string()));
+                }
+            }
+            Ok(false) => {}
+            Err(err) => logger.warn("notes_migration_failed", Some(&err.to_string())),
+        }
+        if let Err(err) = storage.purge_note_trash(now) {
+            logger.warn("notes_purge_failed", Some(&err.to_string()));
+        }
+    }
+
+    /// Lists notes for the Notes page (`Trash` lists the recycle bin) filtered by `query`.
+    pub fn list_notes(&self, filter: notes::NoteFilter, query: &str) -> Result<Vec<notes::Note>> {
+        let raw = self
+            .storage
+            .list_notes_raw(filter == notes::NoteFilter::Trash, &self.privacy)?;
+        Ok(notes::filter_notes(raw, filter, query))
+    }
+
+    pub fn note_counts(&self) -> Result<notes::NoteCounts> {
+        let active = self.storage.list_notes_raw(false, &self.privacy)?;
+        let trash = self.storage.list_notes_raw(true, &self.privacy)?.len();
+        Ok(notes::NoteCounts {
+            all: active.len(),
+            open_todos: active.iter().filter(|n| n.has_open_todo()).count(),
+            trash,
+        })
+    }
+
+    pub fn get_note(&self, id: &str) -> Result<Option<notes::Note>> {
+        self.storage.get_note(id, &self.privacy)
+    }
+
+    pub fn create_note(
+        &mut self,
+        title: &str,
+        body: &str,
+        source_clipboard_id: Option<&str>,
+    ) -> Result<notes::Note> {
+        let note = notes::Note::new(title, body, source_clipboard_id, Utc::now().timestamp_millis());
+        self.storage.insert_note(&note, &self.privacy)?;
+        Ok(note)
+    }
+
+    /// Saves note content (title `None` keeps the current title). Linked desktop cards are
+    /// refreshed by the caller through a config update.
+    pub fn save_note_content(&mut self, id: &str, title: Option<&str>, body: &str) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        if !self.storage.update_note_content(id, title, body, &self.privacy, now)? {
+            return Err(CoreError::NotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Appends text on a new line to an existing note and returns the updated note.
+    pub fn append_to_note(&mut self, id: &str, text: &str) -> Result<notes::Note> {
+        let note = self.get_note(id)?.ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+        let body = notes::append_text(&note.body, text);
+        self.save_note_content(id, None, &body)?;
+        self.get_note(id)?.ok_or_else(|| CoreError::NotFound(id.to_string()))
+    }
+
+    pub fn latest_note_id(&self) -> Result<Option<String>> {
+        self.storage.latest_note_id()
+    }
+
+    /// Moves a note into the recycle bin (kept 30 days).
+    pub fn trash_note(&mut self, id: &str) -> Result<bool> {
+        self.storage.set_note_deleted(id, Some(Utc::now().timestamp_millis()))
+    }
+
+    pub fn restore_note(&mut self, id: &str) -> Result<bool> {
+        self.storage.set_note_deleted(id, None)
+    }
+
+    pub fn delete_note_forever(&mut self, id: &str) -> Result<bool> {
+        self.storage.delete_note_forever(id)
+    }
+
+    pub fn empty_note_trash(&mut self) -> Result<usize> {
+        self.storage.empty_note_trash()
+    }
+
+    pub fn purge_note_trash(&mut self) -> Result<usize> {
+        self.storage.purge_note_trash(Utc::now().timestamp_millis())
     }
 
     pub fn create_backup(&self) -> Result<PathBuf> {
@@ -1502,5 +1632,49 @@ mod tests {
         // Toggle off a tag
         assert!(!engine.toggle_day_tag(&key, "项目A").unwrap());
         assert_eq!(engine.list_day_tags(&key).unwrap(), vec!["客户X"]);
+    }
+
+    #[test]
+    fn sticky_cards_migrate_into_notes_with_config_backup() {
+        use crate::notes::NoteFilter;
+        use crate::widgets::{DesktopWidgetConfig, WidgetKind};
+        let dir = tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.data_dir = Some(dir.path().to_path_buf());
+        let mut card = DesktopWidgetConfig::for_kind(WidgetKind::StickyNote, 0);
+        card.body = "- [ ] 旧便签".into();
+        cfg.desktop_widgets.widgets.push(card);
+        let config_path = dir.path().join("config.json");
+        cfg.save(&config_path).unwrap();
+
+        let mut engine = ClipIslandEngine::open(cfg.clone(), &PlainKeyProtector).unwrap();
+        assert!(dir.path().join("config.pre-notes.json").is_file());
+        let note_id = engine.config().desktop_widgets.widgets[0].note_id.clone();
+        assert!(!note_id.is_empty());
+        let saved = AppConfig::load_or_default(&config_path);
+        assert_eq!(saved.desktop_widgets.widgets[0].note_id, note_id);
+        assert_eq!(engine.list_notes(NoteFilter::OpenTodos, "旧").unwrap().len(), 1);
+
+        // Desktop edit (config update) flows into the note.
+        let mut next = engine.config().clone();
+        next.desktop_widgets.widgets[0].body = "- [x] 旧便签".into();
+        engine.update_config(next, &PlainKeyProtector).unwrap();
+        assert_eq!(engine.get_note(&note_id).unwrap().unwrap().body, "- [x] 旧便签");
+        assert!(engine.list_notes(NoteFilter::OpenTodos, "").unwrap().is_empty());
+
+        // Notes created from clipboard + append + trash/restore.
+        let n = engine.create_note("", "第一行", Some("clip-x")).unwrap();
+        assert_eq!(engine.latest_note_id().unwrap().as_deref(), Some(n.id.as_str()));
+        assert_eq!(engine.append_to_note(&n.id, "第二行").unwrap().body, "第一行\n第二行");
+        assert!(engine.trash_note(&n.id).unwrap());
+        let counts = engine.note_counts().unwrap();
+        assert_eq!((counts.all, counts.trash), (1, 1));
+        assert!(engine.restore_note(&n.id).unwrap());
+        assert_eq!(engine.note_counts().unwrap().all, 2);
+
+        // Re-opening is idempotent (no duplicate notes).
+        drop(engine);
+        let engine = ClipIslandEngine::open(AppConfig::load_or_default(&config_path), &PlainKeyProtector).unwrap();
+        assert_eq!(engine.note_counts().unwrap().all, 2);
     }
 }

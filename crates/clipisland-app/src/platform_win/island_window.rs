@@ -32,9 +32,11 @@ use crate::platform_win::icons::{
 };
 use crate::platform_win::layered_surface::{LayeredD2dSurface, ShadowSpec};
 use crate::platform_win::messages::{
-    WM_PERF_STATS_READY, WM_POPUP_BLOCKED, WM_POPUP_PICKED, WM_SETTINGS_ACTION_PICK_POPUP,
+    WM_PERF_STATS_READY, WM_POPUP_BLOCKED, WM_POPUP_PICKED, WM_SETTINGS_ACTION_NOTES,
+    WM_SETTINGS_ACTION_PICK_POPUP,
 };
 use crate::platform_win::net_monitor::{self, NetMonitor, WM_WIDGET_NET_SAMPLE};
+use crate::platform_win::notes_view;
 use crate::platform_win::notifications::{
     activate_notification_window, inspect_window_origin, install_shell_hook, uninstall_shell_hook,
     NotificationWatcher, NotificationWorkerEvent, HSHELL_FLASH, HSHELL_RUDEAPPACTIVATED,
@@ -45,9 +47,9 @@ use crate::platform_win::paste::send_direct_paste;
 use crate::platform_win::popup_blocker::{self, PopupBlockerWorker};
 use crate::platform_win::settings_window::{
     close_settings_window, current_settings_hwnd, open_desktop_widgets_settings,
-    open_desktop_zones_settings as open_zones_settings_win, open_settings_window,
-    open_storage_settings, peek_clear_draft_filter, refresh_settings_config, resolve_dark,
-    restore_settings, sync_settings_trigger_config, take_updated_config,
+    open_desktop_zones_settings as open_zones_settings_win, open_notes_settings,
+    open_settings_window, open_storage_settings, peek_clear_draft_filter, refresh_settings_config,
+    resolve_dark, restore_settings, sync_settings_trigger_config, take_updated_config,
     update_clear_storage_snapshot, update_hotkey_status, update_notification_seen_apps,
     update_notification_status, update_perf_snapshot, update_updater_state, ClearStorageSnapshot,
     WM_SETTINGS_ACTION_APPLY_UPDATE, WM_SETTINGS_ACTION_CHECK_UPDATE,
@@ -60,6 +62,7 @@ use crate::platform_win::settings_window::{
 };
 use crate::platform_win::shell_icons::{self, WM_SHELL_ICON_READY};
 use crate::platform_win::shortcut;
+use crate::platform_win::sticky_editor;
 use crate::platform_win::sys_monitor::{self, WM_SYS_SAMPLE};
 use crate::platform_win::tray::{
     TrayIcon, MENU_ID_CHECK_UPDATE, MENU_ID_CLEAR, MENU_ID_CREATE_SHORTCUT, MENU_ID_DESKTOP_WIDGETS,
@@ -92,6 +95,7 @@ use clipisland_core::desktop_zones::DesktopZoneConfig;
 use clipisland_core::model::{
     ClearFilter, ClearTimePreset, ClearTypeFilter, ClipboardItem, ItemType,
 };
+use clipisland_core::notes::{self, NoteFilter};
 use clipisland_core::notifications::{
     resolve_app_display_name, NotificationFeed, NotificationListenerStatus, NotificationRowRole,
     SystemNotification,
@@ -109,6 +113,7 @@ use clipisland_core::trigger::{EdgeTriggerStateMachine, IslandVisibility, Trigge
 use clipisland_core::updater::{UpdateState, RELEASES_PAGE_URL};
 use clipisland_core::widgets::{
     format_speed_rate, DesktopWidgetConfig, SpeedUnit, WidgetElement, WidgetKind,
+    MAX_DESKTOP_WIDGETS,
 };
 use clipisland_core::ClipIslandEngine;
 use std::cell::RefCell;
@@ -2346,6 +2351,9 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
     const CMD_TOGGLE_FAV: usize = 0x717;
     const CMD_COPY_DIAG: usize = 0x718;
     const CMD_DELETE: usize = 0x719;
+    const CMD_NOTE_NEW: usize = 0x71A;
+    const CMD_NOTE_APPEND: usize = 0x71B;
+    const CMD_NOTE_TODO: usize = 0x71C;
 
     let snapshot = APP.with(|slot| {
         let borrow = slot.borrow();
@@ -2368,6 +2376,18 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         } else {
             None
         };
+        let latest_note = rt
+            .engine
+            .latest_note_id()
+            .ok()
+            .flatten()
+            .and_then(|id| {
+                rt.engine
+                    .get_note(&id)
+                    .ok()
+                    .flatten()
+                    .map(|n| (n.id.clone(), n.display_title()))
+            });
         let auto_paste = !rt.ui.preview_pinned
             && rt.engine.config().hotkey.auto_paste
             && !rt.prev_foreground.0.is_null();
@@ -2379,10 +2399,13 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
             item,
             plain_opt,
             html_opt,
+            latest_note,
         ))
     });
 
-    let Some((hwnd, dark_mode, auto_paste, locked, item, plain_opt, html_opt)) = snapshot else {
+    let Some((hwnd, dark_mode, auto_paste, locked, item, plain_opt, html_opt, latest_note)) =
+        snapshot
+    else {
         return;
     };
 
@@ -2565,6 +2588,56 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         );
     }
 
+    let note_source_text: Option<String> = if locked {
+        None
+    } else {
+        match item.item_type {
+            ItemType::Text | ItemType::Rich => plain_opt.clone(),
+            ItemType::Link => plain_opt
+                .clone()
+                .or_else(|| item.link_url.clone())
+                .or_else(|| Some(item.preview.clone())),
+            ItemType::Image => extract_ocr_text(&item.metadata_json),
+            ItemType::File => None,
+        }
+        .filter(|s| !s.trim().is_empty())
+    };
+    let latest_note_meta = latest_note
+        .as_ref()
+        .map(|(_, t)| t.chars().take(12).collect::<String>())
+        .unwrap_or_default();
+    let todo_converted = note_source_text
+        .as_deref()
+        .map(notes::split_lines_to_todos)
+        .unwrap_or_default();
+    let todo_lines = todo_converted.lines().count();
+    let todo_meta = if todo_lines >= 2 {
+        format!("拆成 {todo_lines} 条")
+    } else {
+        String::new()
+    };
+
+    if note_source_text.is_some() {
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::action(CMD_NOTE_NEW, "发到便签").with_icon(KubaiIcon::FileText),
+        );
+        if latest_note.is_some() {
+            entries.push(
+                MenuEntry::action(CMD_NOTE_APPEND, "追加到便签")
+                    .with_icon(KubaiIcon::FileText)
+                    .with_meta(&latest_note_meta),
+            );
+        }
+        if !todo_converted.is_empty() {
+            entries.push(
+                MenuEntry::action(CMD_NOTE_TODO, "转为待办")
+                    .with_icon(KubaiIcon::ListChecks)
+                    .with_meta(&todo_meta),
+            );
+        }
+    }
+
     entries.push(MenuEntry::Separator);
     entries.push(
         MenuEntry::action(
@@ -2600,6 +2673,28 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         return;
     }
 
+    if selected_cmd == CMD_NOTE_TODO && todo_lines >= 2 {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST,
+        };
+        let (total, preview) = notes::format_todo_confirm_preview(&todo_converted, 8);
+        let msg = format!("将按行拆分为 {total} 条待办并新建便签：\n\n{preview}\n\n确认创建？");
+        let text_w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+        let cap_w: Vec<u16> = "转为待办便签".encode_utf16().chain(std::iter::once(0)).collect();
+        let res = unsafe {
+            MessageBoxW(
+                hwnd,
+                PCWSTR(text_w.as_ptr()),
+                PCWSTR(cap_w.as_ptr()),
+                MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
+            )
+        };
+        if res != IDOK {
+            return;
+        }
+    }
+
+    let mut synced_widget_cfg: Option<AppConfig> = None;
     APP.with(|slot| {
         let Some(ref mut rt) = *slot.borrow_mut() else {
             return;
@@ -2782,9 +2877,54 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
             CMD_DELETE => {
                 delete_item_with_undo(rt, &item.id);
             }
+            CMD_NOTE_NEW => {
+                if let Some(ref text) = note_source_text {
+                    if rt.engine.create_note("", text, Some(&item.id)).is_ok() {
+                        sync_notes_view_if_open(rt, None);
+                        trigger_pill_toast(rt, "已发到新便签");
+                    } else {
+                        trigger_pill_toast(rt, "创建便签失败");
+                    }
+                }
+            }
+            CMD_NOTE_APPEND => {
+                if let (Some(ref text), Some((ref target_id, _))) = (&note_source_text, &latest_note)
+                {
+                    if let Ok(updated) = rt.engine.append_to_note(target_id, text) {
+                        synced_widget_cfg =
+                            sync_note_to_desktop_cards_in_rt(rt, &updated.id, &updated.body);
+                        sync_notes_view_if_open(rt, None);
+                        trigger_pill_toast(rt, "已追加到便签");
+                    } else {
+                        trigger_pill_toast(rt, "追加便签失败");
+                    }
+                }
+            }
+            CMD_NOTE_TODO => {
+                if !todo_converted.is_empty() {
+                    if rt
+                        .engine
+                        .create_note("", &todo_converted, Some(&item.id))
+                        .is_ok()
+                    {
+                        sync_notes_view_if_open(rt, None);
+                        let msg = if todo_lines >= 2 {
+                            format!("已拆分为 {todo_lines} 条待办便签")
+                        } else {
+                            "已转为待办便签".to_string()
+                        };
+                        trigger_pill_toast(rt, &msg);
+                    } else {
+                        trigger_pill_toast(rt, "创建待办失败");
+                    }
+                }
+            }
             _ => {}
         }
     });
+    if let Some(cfg) = synced_widget_cfg {
+        desktop_widgets::sync(&cfg);
+    }
 }
 
 /// Shows a native Win32 popup menu for high-frequency clipboard quick-clearing.
@@ -3165,6 +3305,331 @@ pub(super) fn open_widget_detail_by_id(id: &str) {
     }
 }
 
+fn build_notes_snapshot(
+    rt: &AppRuntime,
+    filter: NoteFilter,
+    query: &str,
+    feedback: Option<String>,
+) -> notes_view::NotesSnapshot {
+    let counts = rt.engine.note_counts().unwrap_or_default();
+    let on_desktop: std::collections::HashSet<&str> = rt
+        .engine
+        .config()
+        .desktop_widgets
+        .widgets
+        .iter()
+        .filter(|w| w.kind.is_sticky_note() && !w.note_id.is_empty())
+        .map(|w| w.note_id.as_str())
+        .collect();
+    let items = rt
+        .engine
+        .list_notes(filter, query)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| {
+            let display_title = n.display_title();
+            let preview = n.preview(120);
+            let (todo_done, todo_total) = n.todo_counts();
+            let on_desk = on_desktop.contains(n.id.as_str());
+            notes_view::NoteListItem {
+                id: n.id,
+                display_title,
+                preview,
+                todo_done,
+                todo_total,
+                has_source_clip: n.source_clipboard_id.is_some(),
+                on_desktop: on_desk,
+                updated_at: n.updated_at,
+                deleted_at: n.deleted_at,
+            }
+        })
+        .collect();
+    notes_view::NotesSnapshot {
+        filter,
+        query: query.to_string(),
+        counts,
+        items,
+        feedback,
+    }
+}
+
+fn sync_notes_view_if_open(rt: &AppRuntime, feedback: Option<String>) {
+    if !notes_view::is_open() {
+        return;
+    }
+    let (filter, query) = notes_view::current_query_state();
+    let snap = build_notes_snapshot(rt, filter, &query, feedback);
+    notes_view::update_snapshot(snap);
+}
+
+fn sync_note_to_desktop_cards_in_rt(
+    rt: &mut AppRuntime,
+    note_id: &str,
+    new_body: &str,
+) -> Option<AppConfig> {
+    let needs_update = rt
+        .engine
+        .config()
+        .desktop_widgets
+        .widgets
+        .iter()
+        .any(|w| w.kind.is_sticky_note() && w.note_id == note_id && w.body != new_body);
+    if !needs_update {
+        return None;
+    }
+    let mut cfg = rt.engine.config().clone();
+    for w in &mut cfg.desktop_widgets.widgets {
+        if w.kind.is_sticky_note() && w.note_id == note_id {
+            w.body = new_body.to_string();
+        }
+    }
+    let protector = WindowsDpapiProtector;
+    if rt.engine.update_config(cfg, &protector).is_ok() {
+        let live = rt.engine.config().clone();
+        refresh_settings_config(&live);
+        Some(live)
+    } else {
+        rt.engine.record_error("CONFIG_SAVE_FAILED");
+        None
+    }
+}
+
+/// Persists edits committed from the standalone popup note editor (no desktop card required).
+pub(super) fn save_note_body_from_editor(note_id: &str, body: String) -> bool {
+    let mut ok = false;
+    let mut synced_cfg: Option<AppConfig> = None;
+    APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return;
+        };
+        if rt.engine.save_note_content(note_id, None, &body).is_ok() {
+            ok = true;
+            synced_cfg = sync_note_to_desktop_cards_in_rt(rt, note_id, &body);
+            sync_notes_view_if_open(rt, Some("已保存".to_string()));
+        }
+    });
+    if let Some(cfg) = synced_cfg {
+        desktop_widgets::sync(&cfg);
+    }
+    ok
+}
+
+pub(super) fn open_notes_settings_from_anywhere() {
+    let args = APP.with(|slot| {
+        slot.borrow().as_ref().map(|rt| {
+            let perf = fast_perf_snapshot_and_schedule(rt);
+            (
+                rt.hwnd,
+                rt.engine.config().clone(),
+                perf,
+                rt.hotkey_status,
+                rt.update_state.clone(),
+            )
+        })
+    });
+    if let Some((hwnd, config, perf, hotkey_status, update_state)) = args {
+        open_notes_settings(hwnd, config, perf, hotkey_status, update_state);
+    }
+}
+
+fn handle_notes_commands() {
+    for cmd in notes_view::drain_commands() {
+        match cmd {
+            notes_view::NotesCommand::Refresh { filter, query } => {
+                APP.with(|slot| {
+                    if let Ok(borrow) = slot.try_borrow() {
+                        if let Some(ref rt) = *borrow {
+                            let snap = build_notes_snapshot(rt, filter, &query, None);
+                            notes_view::update_snapshot(snap);
+                        }
+                    }
+                });
+            }
+            notes_view::NotesCommand::CreateAndEdit {
+                owner_hwnd_raw,
+                dark,
+            } => {
+                let created = APP.with(|slot| {
+                    let Ok(mut borrow) = slot.try_borrow_mut() else {
+                        return None;
+                    };
+                    let rt = borrow.as_mut()?;
+                    let note = rt.engine.create_note("", "", None).ok()?;
+                    sync_notes_view_if_open(rt, None);
+                    Some((note.id.clone(), note.display_title(), note.body))
+                });
+                if let Some((id, title, body)) = created {
+                    sticky_editor::open_for_note(
+                        HWND(owner_hwnd_raw as *mut core::ffi::c_void),
+                        &id,
+                        &title,
+                        &body,
+                        dark,
+                    );
+                }
+            }
+            notes_view::NotesCommand::EditNote {
+                note_id,
+                owner_hwnd_raw,
+                dark,
+            } => {
+                let found = APP.with(|slot| {
+                    let Ok(borrow) = slot.try_borrow() else {
+                        return None;
+                    };
+                    let rt = borrow.as_ref()?;
+                    let note = rt.engine.get_note(&note_id).ok().flatten()?;
+                    if note.deleted_at.is_some() {
+                        return None;
+                    }
+                    Some((note.id.clone(), note.display_title(), note.body))
+                });
+                if let Some((id, title, body)) = found {
+                    sticky_editor::open_for_note(
+                        HWND(owner_hwnd_raw as *mut core::ffi::c_void),
+                        &id,
+                        &title,
+                        &body,
+                        dark,
+                    );
+                }
+            }
+            notes_view::NotesCommand::PinToDesktop { note_id } => {
+                let synced_cfg = APP.with(|slot| {
+                    let Ok(mut borrow) = slot.try_borrow_mut() else {
+                        return None;
+                    };
+                    let rt = borrow.as_mut()?;
+                    let Some(note) = rt.engine.get_note(&note_id).ok().flatten() else {
+                        return None;
+                    };
+                    if note.deleted_at.is_some() {
+                        return None;
+                    }
+                    let mut cfg = rt.engine.config().clone();
+                    let feedback: String;
+                    let mut need_save = false;
+                    if let Some(existing) = cfg
+                        .desktop_widgets
+                        .widgets
+                        .iter_mut()
+                        .find(|w| w.kind.is_sticky_note() && w.note_id == note_id)
+                    {
+                        cfg.desktop_widgets.enabled = true;
+                        existing.visible = true;
+                        existing.title = note.title.clone();
+                        existing.body = note.body.clone();
+                        feedback = "已在桌面显示该便签卡".to_string();
+                        need_save = true;
+                    } else if cfg.desktop_widgets.widgets.len() >= MAX_DESKTOP_WIDGETS {
+                        feedback = format!("桌面卡已达上限 ({MAX_DESKTOP_WIDGETS})");
+                    } else {
+                        let idx = cfg.desktop_widgets.widgets.len();
+                        let dark = resolve_dark(&cfg);
+                        let mut card = DesktopWidgetConfig::for_kind_with_theme(
+                            WidgetKind::StickyNote,
+                            idx,
+                            dark,
+                        );
+                        card.note_id = note.id.clone();
+                        card.title = note.title.clone();
+                        card.body = note.body.clone();
+                        cfg.desktop_widgets.widgets.push(card);
+                        cfg.desktop_widgets.enabled = true;
+                        feedback = "已放到桌面".to_string();
+                        need_save = true;
+                    }
+                    let mut out_cfg = None;
+                    if need_save {
+                        let protector = WindowsDpapiProtector;
+                        if rt.engine.update_config(cfg, &protector).is_ok() {
+                            let live = rt.engine.config().clone();
+                            refresh_settings_config(&live);
+                            out_cfg = Some(live);
+                        } else {
+                            rt.engine.record_error("CONFIG_SAVE_FAILED");
+                        }
+                    }
+                    sync_notes_view_if_open(rt, Some(feedback));
+                    out_cfg
+                });
+                if let Some(cfg) = synced_cfg {
+                    desktop_widgets::sync(&cfg);
+                }
+            }
+            notes_view::NotesCommand::TrashNote { note_id } => {
+                sticky_editor::discard_for_note(&note_id);
+                let synced_cfg = APP.with(|slot| {
+                    let Ok(mut borrow) = slot.try_borrow_mut() else {
+                        return None;
+                    };
+                    let rt = borrow.as_mut()?;
+                    let _ = rt.engine.trash_note(&note_id);
+                    let had_card = rt
+                        .engine
+                        .config()
+                        .desktop_widgets
+                        .widgets
+                        .iter()
+                        .any(|w| w.kind.is_sticky_note() && w.note_id == note_id);
+                    let mut out_cfg = None;
+                    if had_card {
+                        let mut cfg = rt.engine.config().clone();
+                        cfg.desktop_widgets
+                            .widgets
+                            .retain(|w| !(w.kind.is_sticky_note() && w.note_id == note_id));
+                        let protector = WindowsDpapiProtector;
+                        if rt.engine.update_config(cfg, &protector).is_ok() {
+                            let live = rt.engine.config().clone();
+                            refresh_settings_config(&live);
+                            out_cfg = Some(live);
+                        }
+                    }
+                    sync_notes_view_if_open(rt, Some("已移入回收站（保留 30 天）".to_string()));
+                    out_cfg
+                });
+                if let Some(cfg) = synced_cfg {
+                    desktop_widgets::sync(&cfg);
+                }
+            }
+            notes_view::NotesCommand::RestoreNote { note_id } => {
+                APP.with(|slot| {
+                    if let Ok(mut borrow) = slot.try_borrow_mut() {
+                        if let Some(ref mut rt) = *borrow {
+                            let _ = rt.engine.restore_note(&note_id);
+                            sync_notes_view_if_open(rt, Some("已恢复便签".to_string()));
+                        }
+                    }
+                });
+            }
+            notes_view::NotesCommand::DeleteForever { note_id } => {
+                sticky_editor::discard_for_note(&note_id);
+                APP.with(|slot| {
+                    if let Ok(mut borrow) = slot.try_borrow_mut() {
+                        if let Some(ref mut rt) = *borrow {
+                            let _ = rt.engine.delete_note_forever(&note_id);
+                            sync_notes_view_if_open(rt, Some("已彻底删除".to_string()));
+                        }
+                    }
+                });
+            }
+            notes_view::NotesCommand::EmptyTrash => {
+                APP.with(|slot| {
+                    if let Ok(mut borrow) = slot.try_borrow_mut() {
+                        if let Some(ref mut rt) = *borrow {
+                            let n = rt.engine.empty_note_trash().unwrap_or(0);
+                            sync_notes_view_if_open(rt, Some(format!("已清空回收站（{n} 条）")));
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
 thread_local! {
     static PREVIEW_NET_IF: std::cell::RefCell<Option<i32>> = const { std::cell::RefCell::new(None) };
     static PREVIEW_SYS_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3381,6 +3846,7 @@ fn apply_app_config_change(change: impl FnOnce(&mut AppConfig)) -> bool {
             Ok(()) => {
                 let normalized = rt.engine.config().clone();
                 refresh_settings_config(&normalized);
+                sync_notes_view_if_open(rt, None);
                 updated = Some(normalized);
             }
             Err(_) => {
@@ -4035,6 +4501,7 @@ unsafe extern "system" fn wnd_proc(
                             let live_cfg = rt.engine.config().clone();
                             rt.popup_blocker.update_config(&live_cfg.popup_blocker);
                             refresh_settings_config(&live_cfg);
+                            sync_notes_view_if_open(rt, None);
                             configure_net_monitor(rt);
                             synced_cfg = Some(live_cfg);
                             rt.ui.scroll_offset = 0;
@@ -4236,6 +4703,10 @@ unsafe extern "system" fn wnd_proc(
                     let _ = execute_clipboard_clear(rt, filter);
                 }
             });
+            LRESULT(0)
+        }
+        WM_SETTINGS_ACTION_NOTES => {
+            handle_notes_commands();
             LRESULT(0)
         }
         WM_SETTINGS_ACTION_EXPORT_CSV => {
@@ -4681,6 +5152,9 @@ unsafe extern "system" fn wnd_proc(
                             }));
                         }
                         maybe_auto_nightly_digest(rt);
+                        if rt.engine.purge_note_trash().unwrap_or(0) > 0 {
+                            sync_notes_view_if_open(rt, None);
+                        }
                     }
                 }
             });

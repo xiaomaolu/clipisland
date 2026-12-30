@@ -296,6 +296,10 @@ pub struct DesktopWidgetConfig {
     pub layer: WidgetLayer,
     /// Decorative sticker elements on text cards.
     pub elements: Vec<WidgetElement>,
+    /// Sticky Note cards are views of a note in the SQLite `notes` table (v0.6.0+).
+    /// `title`/`body` stay as the render cache; empty = not yet migrated / non-sticky card.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note_id: String,
 
     // Network card general options
     pub net_if_index: i32,
@@ -400,6 +404,7 @@ impl Default for DesktopWidgetConfig {
             click_through: false,
             layer: WidgetLayer::default(),
             elements: Vec::new(),
+            note_id: String::new(),
             net_if_index: 0,
             speed_unit: SpeedUnit::Auto,
             refresh_interval_ms: 1_000,
@@ -512,7 +517,16 @@ impl DesktopWidgetConfig {
             self.id = uuid::Uuid::new_v4().to_string();
         }
         self.title = self.title.trim_end().chars().take(WIDGET_MAX_TITLE_CHARS).collect();
-        self.body = self.body.chars().take(WIDGET_MAX_BODY_CHARS).collect();
+        if self.kind.is_sticky_note() {
+            self.body = Self::normalize_body_newlines(&self.body)
+                .chars()
+                .take(WIDGET_MAX_BODY_CHARS)
+                .collect();
+            self.note_id = self.note_id.trim().chars().take(64).collect();
+        } else {
+            self.body = self.body.chars().take(WIDGET_MAX_BODY_CHARS).collect();
+            self.note_id.clear();
+        }
         self.weather_city = self.weather_city.trim().chars().take(48).collect();
         self.width = self.width.clamp(WIDGET_MIN_WIDTH, WIDGET_MAX_WIDTH);
         self.height = self.height.clamp(WIDGET_MIN_HEIGHT, WIDGET_MAX_HEIGHT);

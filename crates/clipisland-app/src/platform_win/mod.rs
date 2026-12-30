@@ -17,6 +17,7 @@ pub mod island_window;
 pub mod layered_surface;
 pub mod messages;
 pub mod net_monitor;
+pub mod notes_view;
 pub mod notifications;
 pub mod ocr;
 pub mod paste;

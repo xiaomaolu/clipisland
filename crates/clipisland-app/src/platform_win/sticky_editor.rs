@@ -13,12 +13,12 @@ use clipisland_core::widgets::{
 };
 use std::cell::RefCell;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
-    EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
+    EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,8 +34,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GetClientRect, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW, MoveWindow,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW,
+    MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN,
     GWLP_WNDPROC, HMENU, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
@@ -60,11 +60,23 @@ enum HeaderHover {
     Close,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum EditorTarget {
+    Card {
+        hwnd: HWND,
+        card_id: String,
+        note_id: String,
+    },
+    Note {
+        note_id: String,
+        owner: HWND,
+    },
+}
+
 struct EditorState {
     host: HWND,
     edit: HWND,
-    card: HWND,
-    card_id: String,
+    target: EditorTarget,
     title: String,
     old_edit_proc: isize,
     font: HFONT,
@@ -201,12 +213,66 @@ fn hit_test_header(dpi: f32, host_w: i32, x: i32, y: i32) -> HeaderHover {
     }
 }
 
+/// Computes centered standalone popup bounds `(dpi, x, y, w, h)` over `owner` (or cursor monitor).
+unsafe fn compute_note_popup_bounds(owner: HWND) -> (f32, i32, i32, i32, i32) {
+    let owner_valid = !owner.0.is_null() && IsWindow(owner).as_bool();
+    let dpi = if owner_valid {
+        GetDpiForWindow(owner).max(96) as f32 / 96.0
+    } else {
+        1.0
+    };
+    let w = (420.0 * dpi).round() as i32;
+    let h = (480.0 * dpi).round() as i32;
+    let margin = (16.0 * dpi).round() as i32;
+
+    let (cx, cy, monitor) = if owner_valid {
+        let mut orc = RECT::default();
+        let _ = GetWindowRect(owner, &mut orc);
+        (
+            (orc.left + orc.right) / 2,
+            (orc.top + orc.bottom) / 2,
+            MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST),
+        )
+    } else {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        (pt.x, pt.y, MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST))
+    };
+
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+        let work = mi.rcWork;
+        let work_w = (work.right - work.left).max(w + margin * 2);
+        let work_h = (work.bottom - work.top).max(h + margin * 2);
+        let final_w = w.min(work_w - margin * 2).max(260);
+        let final_h = h.min(work_h - margin * 2).max(240);
+        let raw_x = if owner_valid {
+            cx - final_w / 2
+        } else {
+            (work.left + work.right - final_w) / 2
+        };
+        let raw_y = if owner_valid {
+            cy - final_h / 2
+        } else {
+            (work.top + work.bottom - final_h) / 2
+        };
+        let x = raw_x.clamp(work.left + margin, (work.right - final_w - margin).max(work.left));
+        let y = raw_y.clamp(work.top + margin, (work.bottom - final_h - margin).max(work.top));
+        (dpi, x, y, final_w, final_h)
+    } else {
+        (dpi, (cx - w / 2).max(24), (cy - h / 2).max(24), w, h)
+    }
+}
+
 /// Whether a popup editor is currently open for `card`.
 pub fn is_editing_for(card: HWND) -> bool {
     EDITOR.with(|cell| {
         cell.borrow()
             .as_ref()
-            .map(|s| s.card == card)
+            .map(|s| matches!(s.target, EditorTarget::Card { hwnd, .. } if hwnd == card))
             .unwrap_or(false)
     })
 }
@@ -216,9 +282,10 @@ pub fn is_editing_for(card: HWND) -> bool {
 /// `desktop_widgets::sync` with the freshly saved body.
 pub fn sync_before_widgets(widgets: &DesktopWidgetsConfig) -> bool {
     let active = EDITOR.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|s| (s.card, s.card_id.clone()))
+        cell.borrow().as_ref().and_then(|s| match &s.target {
+            EditorTarget::Card { hwnd, card_id, .. } => Some((*hwnd, card_id.clone())),
+            EditorTarget::Note { .. } => None,
+        })
     });
     let Some((card, card_id)) = active else {
         return false;
@@ -228,7 +295,9 @@ pub fn sync_before_widgets(widgets: &DesktopWidgetsConfig) -> bool {
         return false;
     };
     if !widgets.enabled || !cfg.visible || cfg.click_through || !cfg.kind.is_sticky_note() {
-        if let Some(state) = take_matching(|s| s.card == card) {
+        if let Some(state) =
+            take_matching(|s| matches!(s.target, EditorTarget::Card { hwnd, .. } if hwnd == card))
+        {
             return commit_state(state);
         }
         return false;
@@ -246,30 +315,60 @@ pub fn finish_all() {
 
 /// Commits and closes the popup editor belonging to `card`, if open.
 pub fn finish_for_card(card: HWND) {
-    let state = take_matching(|s| s.card == card);
+    let state =
+        take_matching(|s| matches!(s.target, EditorTarget::Card { hwnd, .. } if hwnd == card));
     if let Some(state) = state {
         let _ = commit_state(state);
     }
 }
 
+/// Commits and closes a standalone note editor owned by `owner` before `DestroyWindow(owner)`.
+pub fn finish_for_owner(owner: HWND) {
+    let state = take_matching(
+        |s| matches!(s.target, EditorTarget::Note { owner: o, .. } if o == owner),
+    );
+    if let Some(state) = state {
+        let _ = commit_state(state);
+    }
+}
+
+fn discard_state(state: EditorState) {
+    unsafe {
+        let _ = SetWindowLongPtrW(state.edit, GWLP_WNDPROC, state.old_edit_proc);
+        let _ = DestroyWindow(state.host);
+        delete_gdi_resources(
+            state.font,
+            state.header_font,
+            state.hint_font,
+            state.brush,
+            state.btn_hover_brush,
+            state.accent_brush,
+            state.accent_pen,
+            state.divider_brush,
+        );
+    }
+}
+
 /// Discards the popup editor belonging to `card` without saving.
 pub fn discard_for_card(card: HWND) {
-    let state = take_matching(|s| s.card == card);
-    if let Some(state) = state {
-        unsafe {
-            let _ = SetWindowLongPtrW(state.edit, GWLP_WNDPROC, state.old_edit_proc);
-            let _ = DestroyWindow(state.host);
-            delete_gdi_resources(
-                state.font,
-                state.header_font,
-                state.hint_font,
-                state.brush,
-                state.btn_hover_brush,
-                state.accent_brush,
-                state.accent_pen,
-                state.divider_brush,
-            );
-        }
+    if let Some(state) =
+        take_matching(|s| matches!(s.target, EditorTarget::Card { hwnd, .. } if hwnd == card))
+    {
+        discard_state(state);
+    }
+}
+
+/// Discards any open editor targeting `note_id` (either standalone or linked desktop card)
+/// without saving so trashing/deleting a note is never overwritten by a stale close commit.
+pub fn discard_for_note(note_id: &str) {
+    if note_id.is_empty() {
+        return;
+    }
+    if let Some(state) = take_matching(|s| match &s.target {
+        EditorTarget::Note { note_id: id, .. } => id == note_id,
+        EditorTarget::Card { note_id: id, .. } => !id.is_empty() && id == note_id,
+    }) {
+        discard_state(state);
     }
 }
 
@@ -303,18 +402,29 @@ fn commit_state(state: EditorState) -> bool {
             state.divider_brush,
         );
     }
-    let card_alive = unsafe { IsWindow(state.card).as_bool() };
-    if !card_alive {
-        return false;
+    match state.target {
+        EditorTarget::Card { hwnd, card_id, .. } => {
+            let card_alive = unsafe { IsWindow(hwnd).as_bool() };
+            if !card_alive {
+                return false;
+            }
+            let ok = island_window::update_desktop_widget(&card_id, move |w| {
+                w.body = cleaned;
+            });
+            if !ok {
+                island_window::resync_desktop_widgets();
+                show_save_error("保存便签内容失败：无法写入配置，请重试。");
+            }
+            ok
+        }
+        EditorTarget::Note { note_id, .. } => {
+            let ok = island_window::save_note_body_from_editor(&note_id, cleaned);
+            if !ok {
+                show_save_error("保存便签内容失败，请重试。");
+            }
+            ok
+        }
     }
-    let ok = island_window::update_desktop_widget(&state.card_id, move |w| {
-        w.body = cleaned;
-    });
-    if !ok {
-        island_window::resync_desktop_widgets();
-        show_save_error("保存便签内容失败：无法写入配置，请重试。");
-    }
-    ok
 }
 
 fn show_save_error(message: &str) {
@@ -366,7 +476,7 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         let existing = EDITOR.with(|cell| {
             cell.borrow()
                 .as_ref()
-                .filter(|s| s.card == card)
+                .filter(|s| matches!(s.target, EditorTarget::Card { hwnd, .. } if hwnd == card))
                 .map(|s| (s.host, s.edit))
         });
         if let Some((host, edit)) = existing {
@@ -378,256 +488,243 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
         if !IsWindow(card).as_bool() {
             return false;
         }
-
-        let (dpi, x, y, w, h) = compute_popup_bounds(card, cfg);
-
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(host_proc),
-            hInstance: hinst.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: HOST_CLASS,
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
-
-        let bg_f = hex_to_rgba(&cfg.bg_color, [0.94, 0.95, 0.99], 1.0);
-        let fg_f = hex_to_rgba(&cfg.text_color, [0.10, 0.11, 0.14], 1.0);
-        let acc_f = hex_to_rgba(&cfg.accent_color, [0.27, 0.49, 0.96], 1.0);
-        let dark = 0.299 * bg_f[0] + 0.587 * bg_f[1] + 0.114 * bg_f[2] < 0.54;
-
-        // Softly harmonize bright saturated card tints into a comfortable writing sheet surface
-        let sheet_rgb = if dark {
-            [
-                (bg_f[0] * 0.88 + 0.04).clamp(0.0, 1.0),
-                (bg_f[1] * 0.88 + 0.045).clamp(0.0, 1.0),
-                (bg_f[2] * 0.88 + 0.055).clamp(0.0, 1.0),
-            ]
-        } else {
-            [
-                (bg_f[0] * 0.42 + 0.58 * 0.965).clamp(0.0, 1.0),
-                (bg_f[1] * 0.42 + 0.58 * 0.972).clamp(0.0, 1.0),
-                (bg_f[2] * 0.42 + 0.58 * 0.992).clamp(0.0, 1.0),
-            ]
-        };
-        let fg_rgb = if dark {
-            [
-                fg_f[0].max(0.88),
-                fg_f[1].max(0.89),
-                fg_f[2].max(0.92),
-            ]
-        } else {
-            [
-                fg_f[0].min(0.16),
-                fg_f[1].min(0.18),
-                fg_f[2].min(0.22),
-            ]
-        };
-
-        let bg = rgb_to_colorref(sheet_rgb);
-        let fg = rgb_to_colorref(fg_rgb);
-        let hint = rgb_to_colorref([
-            sheet_rgb[0] * 0.50 + fg_rgb[0] * 0.50,
-            sheet_rgb[1] * 0.50 + fg_rgb[1] * 0.50,
-            sheet_rgb[2] * 0.50 + fg_rgb[2] * 0.50,
-        ]);
-        let btn_hov_col = rgb_to_colorref([
-            sheet_rgb[0] * 0.86 + fg_rgb[0] * 0.14,
-            sheet_rgb[1] * 0.86 + fg_rgb[1] * 0.14,
-            sheet_rgb[2] * 0.86 + fg_rgb[2] * 0.14,
-        ]);
-        let accent_col = rgb_to_colorref([acc_f[0], acc_f[1], acc_f[2]]);
-        let accent_border = rgb_to_colorref([
-            sheet_rgb[0] * 0.55 + acc_f[0] * 0.45,
-            sheet_rgb[1] * 0.55 + acc_f[1] * 0.45,
-            sheet_rgb[2] * 0.55 + acc_f[2] * 0.45,
-        ]);
-        let divider_col = rgb_to_colorref([
-            sheet_rgb[0] * 0.86 + fg_rgb[0] * 0.14,
-            sheet_rgb[1] * 0.86 + fg_rgb[1] * 0.14,
-            sheet_rgb[2] * 0.86 + fg_rgb[2] * 0.14,
-        ]);
-
-        let body_pt = cfg.body_size.clamp(14.5, 22.0);
-        let font = CreateFontW(
-            -((body_pt * dpi).round().max(14.0) as i32),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        let header_font = CreateFontW(
-            -((13.0 * dpi).round().max(12.0) as i32),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        let hint_font = CreateFontW(
-            -((12.0 * dpi).round().max(11.0) as i32),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        let brush = CreateSolidBrush(bg);
-        let btn_hover_brush = CreateSolidBrush(btn_hov_col);
-        let accent_brush = CreateSolidBrush(accent_col);
-        let accent_pen = CreatePen(PS_SOLID, 1, accent_col);
-        let divider_brush = CreateSolidBrush(divider_col);
-        if font.0.is_null()
-            || header_font.0.is_null()
-            || hint_font.0.is_null()
-            || brush.0.is_null()
-            || btn_hover_brush.0.is_null()
-            || accent_brush.0.is_null()
-            || accent_pen.0.is_null()
-            || divider_brush.0.is_null()
-        {
-            delete_gdi_resources(
-                font,
-                header_font,
-                hint_font,
-                brush,
-                btn_hover_brush,
-                accent_brush,
-                accent_pen,
-                divider_brush,
-            );
-            return false;
-        }
-
-        let host = match CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            HOST_CLASS,
-            w!("便签编辑"),
-            WS_POPUP | WS_CLIPCHILDREN,
-            x,
-            y,
-            w,
-            h,
-            card,
-            None,
-            hinst,
-            None,
-        ) {
-            Ok(hwnd) if !hwnd.is_invalid() => hwnd,
-            _ => {
-                delete_gdi_resources(
-                    font,
-                    header_font,
-                    hint_font,
-                    brush,
-                    btn_hover_brush,
-                    accent_brush,
-                    accent_pen,
-                    divider_brush,
-                );
-                return false;
-            }
-        };
-        dwm::apply_window_material(host, dark, false);
-        dwm::apply_window_border_color(host, accent_border);
-
-        let normalized_body = DesktopWidgetConfig::normalize_body_newlines(&cfg.body);
-        let char_count = count_visible_chars(&normalized_body);
-        let text: String = normalized_body
-            .replace('\n', "\r\n")
-            .chars()
-            .take(WIDGET_MAX_BODY_CHARS)
-            .collect();
-        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        let style = WINDOW_STYLE(
-            WS_CHILD.0
-                | WS_VISIBLE.0
-                | WS_TABSTOP.0
-                | WS_VSCROLL.0
-                | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL) as u32,
-        );
-        let edit = CreateWindowExW(
-            Default::default(),
-            w!("EDIT"),
-            PCWSTR(wide.as_ptr()),
-            style,
-            0,
-            0,
-            10,
-            10,
-            host,
-            HMENU(EDIT_ID as isize as *mut core::ffi::c_void),
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        if edit.is_invalid() {
-            let _ = DestroyWindow(host);
-            delete_gdi_resources(
-                font,
-                header_font,
-                hint_font,
-                brush,
-                btn_hover_brush,
-                accent_brush,
-                accent_pen,
-                divider_brush,
-            );
-            return false;
-        }
-        let _ = SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-        let _ = SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(WIDGET_MAX_BODY_CHARS), LPARAM(0));
-        let _ = SetWindowTheme(
-            edit,
-            if dark {
-                w!("DarkMode_Explorer")
-            } else {
-                w!("Explorer")
-            },
-            PCWSTR::null(),
-        );
-        let _ = SetWindowTextW(edit, PCWSTR(wide.as_ptr()));
-        let old_edit_proc = GetWindowLongPtrW(edit, GWLP_WNDPROC);
-
-        let title_str = if cfg.title.trim().is_empty() {
-            "便签".to_string()
-        } else {
-            cfg.title.trim().to_string()
-        };
-
-        EDITOR.with(|cell| {
-            *cell.borrow_mut() = Some(EditorState {
-                host,
-                edit,
-                card,
+        let bounds = compute_popup_bounds(card, cfg);
+        open_internal(
+            EditorTarget::Card {
+                hwnd: card,
                 card_id: cfg.id.clone(),
-                title: title_str,
-                old_edit_proc,
+                note_id: cfg.note_id.clone(),
+            },
+            card,
+            bounds,
+            &cfg.title,
+            &cfg.body,
+            &cfg.bg_color,
+            &cfg.text_color,
+            &cfg.accent_color,
+            cfg.body_size,
+        )
+    }
+}
+
+/// Opens (or refocuses) the standalone rounded popup editor for a note stored in SQLite
+/// (without requiring a desktop Sticky Note card).
+pub fn open_for_note(owner: HWND, note_id: &str, title: &str, body: &str, dark: bool) -> bool {
+    if note_id.trim().is_empty() {
+        return false;
+    }
+    unsafe {
+        let existing = EDITOR.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|s| {
+                    matches!(&s.target, EditorTarget::Note { note_id: id, .. } if id == note_id)
+                })
+                .map(|s| (s.host, s.edit))
+        });
+        if let Some((host, edit)) = existing {
+            let _ = SetForegroundWindow(host);
+            let _ = SetFocus(edit);
+            return true;
+        }
+        finish_all();
+        let owner_valid = !owner.0.is_null() && IsWindow(owner).as_bool();
+        let parent_hwnd = if owner_valid { owner } else { HWND::default() };
+        let bounds = compute_note_popup_bounds(parent_hwnd);
+        let (bg_hex, fg_hex, acc_hex) = if dark {
+            ("#141518", "#F4F5F7", "#5B9BF8")
+        } else {
+            ("#FFFFFF", "#111318", "#2563EB")
+        };
+        open_internal(
+            EditorTarget::Note {
+                note_id: note_id.to_string(),
+                owner: parent_hwnd,
+            },
+            parent_hwnd,
+            bounds,
+            title,
+            body,
+            bg_hex,
+            fg_hex,
+            acc_hex,
+            14.5,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn open_internal(
+    target: EditorTarget,
+    parent_hwnd: HWND,
+    (dpi, x, y, w, h): (f32, i32, i32, i32, i32),
+    title: &str,
+    body: &str,
+    bg_color: &str,
+    text_color: &str,
+    accent_color: &str,
+    body_size: f32,
+) -> bool {
+    let hinst = GetModuleHandleW(None).unwrap_or_default();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(host_proc),
+        hInstance: hinst.into(),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        lpszClassName: HOST_CLASS,
+        ..Default::default()
+    };
+    let _ = RegisterClassW(&wc);
+
+    let bg_f = hex_to_rgba(bg_color, [0.94, 0.95, 0.99], 1.0);
+    let fg_f = hex_to_rgba(text_color, [0.10, 0.11, 0.14], 1.0);
+    let acc_f = hex_to_rgba(accent_color, [0.27, 0.49, 0.96], 1.0);
+    let dark = 0.299 * bg_f[0] + 0.587 * bg_f[1] + 0.114 * bg_f[2] < 0.54;
+
+    // Softly harmonize bright saturated card tints into a comfortable writing sheet surface
+    let sheet_rgb = if dark {
+        [
+            (bg_f[0] * 0.88 + 0.04).clamp(0.0, 1.0),
+            (bg_f[1] * 0.88 + 0.045).clamp(0.0, 1.0),
+            (bg_f[2] * 0.88 + 0.055).clamp(0.0, 1.0),
+        ]
+    } else {
+        [
+            (bg_f[0] * 0.42 + 0.58 * 0.965).clamp(0.0, 1.0),
+            (bg_f[1] * 0.42 + 0.58 * 0.972).clamp(0.0, 1.0),
+            (bg_f[2] * 0.42 + 0.58 * 0.992).clamp(0.0, 1.0),
+        ]
+    };
+    let fg_rgb = if dark {
+        [
+            fg_f[0].max(0.88),
+            fg_f[1].max(0.89),
+            fg_f[2].max(0.92),
+        ]
+    } else {
+        [
+            fg_f[0].min(0.16),
+            fg_f[1].min(0.18),
+            fg_f[2].min(0.22),
+        ]
+    };
+
+    let bg = rgb_to_colorref(sheet_rgb);
+    let fg = rgb_to_colorref(fg_rgb);
+    let hint = rgb_to_colorref([
+        sheet_rgb[0] * 0.50 + fg_rgb[0] * 0.50,
+        sheet_rgb[1] * 0.50 + fg_rgb[1] * 0.50,
+        sheet_rgb[2] * 0.50 + fg_rgb[2] * 0.50,
+    ]);
+    let btn_hov_col = rgb_to_colorref([
+        sheet_rgb[0] * 0.86 + fg_rgb[0] * 0.14,
+        sheet_rgb[1] * 0.86 + fg_rgb[1] * 0.14,
+        sheet_rgb[2] * 0.86 + fg_rgb[2] * 0.14,
+    ]);
+    let accent_col = rgb_to_colorref([acc_f[0], acc_f[1], acc_f[2]]);
+    let accent_border = rgb_to_colorref([
+        sheet_rgb[0] * 0.55 + acc_f[0] * 0.45,
+        sheet_rgb[1] * 0.55 + acc_f[1] * 0.45,
+        sheet_rgb[2] * 0.55 + acc_f[2] * 0.45,
+    ]);
+    let divider_col = rgb_to_colorref([
+        sheet_rgb[0] * 0.86 + fg_rgb[0] * 0.14,
+        sheet_rgb[1] * 0.86 + fg_rgb[1] * 0.14,
+        sheet_rgb[2] * 0.86 + fg_rgb[2] * 0.14,
+    ]);
+
+    let body_pt = body_size.clamp(14.5, 22.0);
+    let font = CreateFontW(
+        -((body_pt * dpi).round().max(14.0) as i32),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        w!("Microsoft YaHei UI"),
+    );
+    let header_font = CreateFontW(
+        -((13.0 * dpi).round().max(12.0) as i32),
+        0,
+        0,
+        0,
+        600,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        w!("Microsoft YaHei UI"),
+    );
+    let hint_font = CreateFontW(
+        -((12.0 * dpi).round().max(11.0) as i32),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        w!("Microsoft YaHei UI"),
+    );
+    let brush = CreateSolidBrush(bg);
+    let btn_hover_brush = CreateSolidBrush(btn_hov_col);
+    let accent_brush = CreateSolidBrush(accent_col);
+    let accent_pen = CreatePen(PS_SOLID, 1, accent_col);
+    let divider_brush = CreateSolidBrush(divider_col);
+    if font.0.is_null()
+        || header_font.0.is_null()
+        || hint_font.0.is_null()
+        || brush.0.is_null()
+        || btn_hover_brush.0.is_null()
+        || accent_brush.0.is_null()
+        || accent_pen.0.is_null()
+        || divider_brush.0.is_null()
+    {
+        delete_gdi_resources(
+            font,
+            header_font,
+            hint_font,
+            brush,
+            btn_hover_brush,
+            accent_brush,
+            accent_pen,
+            divider_brush,
+        );
+        return false;
+    }
+
+    let host = match CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        HOST_CLASS,
+        w!("便签编辑"),
+        WS_POPUP | WS_CLIPCHILDREN,
+        x,
+        y,
+        w,
+        h,
+        parent_hwnd,
+        None,
+        hinst,
+        None,
+    ) {
+        Ok(hwnd) if !hwnd.is_invalid() => hwnd,
+        _ => {
+            delete_gdi_resources(
                 font,
                 header_font,
                 hint_font,
@@ -636,46 +733,131 @@ pub fn open_for_card(card: HWND, cfg: &DesktopWidgetConfig) -> bool {
                 accent_brush,
                 accent_pen,
                 divider_brush,
-                bg,
-                fg,
-                hint,
-                accent_col,
-                char_count,
-                hover: HeaderHover::None,
-                opening: true,
-            });
-        });
+            );
+            return false;
+        }
+    };
+    dwm::apply_window_material(host, dark, false);
+    dwm::apply_window_border_color(host, accent_border);
 
-        let subclass_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
-            edit_subclass_proc;
-        let _ = SetWindowLongPtrW(edit, GWLP_WNDPROC, subclass_proc as usize as isize);
-        let (ex, ey, ew, eh) = edit_child_rect(dpi, w, h);
-        let _ = MoveWindow(edit, ex, ey, ew, eh, true);
-
-        let _ = ShowWindow(host, SW_SHOW);
-        let _ = SetWindowPos(
-            host,
-            HWND_TOPMOST,
-            x,
-            y,
-            w,
-            h,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+    let normalized_body = DesktopWidgetConfig::normalize_body_newlines(body);
+    let char_count = count_visible_chars(&normalized_body);
+    let text: String = normalized_body
+        .replace('\n', "\r\n")
+        .chars()
+        .take(WIDGET_MAX_BODY_CHARS)
+        .collect();
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let style = WINDOW_STYLE(
+        WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_TABSTOP.0
+            | WS_VSCROLL.0
+            | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL) as u32,
+    );
+    let edit = CreateWindowExW(
+        Default::default(),
+        w!("EDIT"),
+        PCWSTR(wide.as_ptr()),
+        style,
+        0,
+        0,
+        10,
+        10,
+        host,
+        HMENU(EDIT_ID as isize as *mut core::ffi::c_void),
+        hinst,
+        None,
+    )
+    .unwrap_or_default();
+    if edit.is_invalid() {
+        let _ = DestroyWindow(host);
+        delete_gdi_resources(
+            font,
+            header_font,
+            hint_font,
+            brush,
+            btn_hover_brush,
+            accent_brush,
+            accent_pen,
+            divider_brush,
         );
-        let _ = SetForegroundWindow(host);
-        let _ = BringWindowToTop(host);
-        let _ = SetFocus(edit);
-        let len = wide.len().saturating_sub(1);
-        let _ = SendMessageW(edit, EM_SETSEL, WPARAM(len), LPARAM(len as isize));
-        let _ = InvalidateRect(edit, None, true);
-        let _ = UpdateWindow(edit);
-        EDITOR.with(|cell| {
-            if let Some(s) = cell.borrow_mut().as_mut() {
-                s.opening = false;
-            }
-        });
-        true
+        return false;
     }
+    let _ = SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    let _ = SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(WIDGET_MAX_BODY_CHARS), LPARAM(0));
+    let _ = SetWindowTheme(
+        edit,
+        if dark {
+            w!("DarkMode_Explorer")
+        } else {
+            w!("Explorer")
+        },
+        PCWSTR::null(),
+    );
+    let _ = SetWindowTextW(edit, PCWSTR(wide.as_ptr()));
+    let old_edit_proc = GetWindowLongPtrW(edit, GWLP_WNDPROC);
+
+    let title_str = if title.trim().is_empty() {
+        "便签".to_string()
+    } else {
+        title.trim().to_string()
+    };
+
+    EDITOR.with(|cell| {
+        *cell.borrow_mut() = Some(EditorState {
+            host,
+            edit,
+            target,
+            title: title_str,
+            old_edit_proc,
+            font,
+            header_font,
+            hint_font,
+            brush,
+            btn_hover_brush,
+            accent_brush,
+            accent_pen,
+            divider_brush,
+            bg,
+            fg,
+            hint,
+            accent_col,
+            char_count,
+            hover: HeaderHover::None,
+            opening: true,
+        });
+    });
+
+    let subclass_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+        edit_subclass_proc;
+    let _ = SetWindowLongPtrW(edit, GWLP_WNDPROC, subclass_proc as usize as isize);
+    let (ex, ey, ew, eh) = edit_child_rect(dpi, w, h);
+    let _ = MoveWindow(edit, ex, ey, ew, eh, true);
+
+    let _ = ShowWindow(host, SW_SHOW);
+    let _ = SetWindowPos(
+        host,
+        HWND_TOPMOST,
+        x,
+        y,
+        w,
+        h,
+        SWP_SHOWWINDOW | SWP_NOACTIVATE,
+    );
+    let _ = SetForegroundWindow(host);
+    let _ = BringWindowToTop(host);
+    let _ = SetFocus(edit);
+    let len = wide.len().saturating_sub(1);
+    let _ = SendMessageW(edit, EM_SETSEL, WPARAM(len), LPARAM(len as isize));
+    let _ = InvalidateRect(edit, None, true);
+    let _ = UpdateWindow(edit);
+    EDITOR.with(|cell| {
+        if let Some(s) = cell.borrow_mut().as_mut() {
+            s.opening = false;
+        }
+    });
+    true
 }
 
 unsafe fn insert_todo_at_end(edit: HWND) {
