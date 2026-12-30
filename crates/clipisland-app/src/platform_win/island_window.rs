@@ -25,8 +25,8 @@ use crate::platform_win::file_search_service::{
     self, FileSearchClient, FileSearchEvent,
 };
 use crate::platform_win::hotkey::{
-    register_configured_hotkeys, unregister_all_hotkeys, HotkeyRegistrationStatus, HOTKEY_ID_OPEN,
-    HOTKEY_ID_PAUSE,
+    register_configured_hotkeys, unregister_all_hotkeys, HotkeyRegistrationStatus,
+    HOTKEY_ID_FILE_SEARCH, HOTKEY_ID_OPEN, HOTKEY_ID_PAUSE,
 };
 use crate::platform_win::icons::{
     self, create_round_stroke_style, draw_batch, draw_bell, draw_brand_mark, draw_chevron_up,
@@ -603,6 +603,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             });
         });
 
+        weather_monitor::register_notify_hwnd(hwnd);
         desktop_widgets::init(hwnd, &config);
         desktop_zones::init(hwnd, &config);
         APP.with(|slot| {
@@ -5609,7 +5610,6 @@ unsafe extern "system" fn wnd_proc(
                     if let Ok(mut guard) = slot.try_borrow_mut() {
                         if let Some(ref mut rt) = *guard {
                             if rt.ui.visibility == IslandVisibility::Expanded
-                                && rt.trigger.is_explicit_open()
                                 && !rt.ui.preview_pinned
                                 && !rt.trigger_overlay_open
                                 && !rt.ole_drag_active
@@ -5659,6 +5659,29 @@ unsafe extern "system" fn wnd_proc(
                             tray.update_status(next);
                         }
                         render_and_present(rt);
+                    } else if id == HOTKEY_ID_FILE_SEARCH {
+                        if rt.ui.visibility == IslandVisibility::Expanded
+                            && rt.ui.is_files_view()
+                        {
+                            collapse_to_pill(rt);
+                        } else {
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            rt.active_monitor = monitor_for_point(pt).0;
+                            rt.ui.active_view = IslandView::Files;
+                            rt.ui.search_clear();
+                            rt.ui.caret_visible = true;
+                            rt.ui.anim.sel_y_initialized = false;
+                            rt.ui.anim.sel_x_initialized = false;
+                            rt.ui.anim.clear_refill();
+                            refresh_file_search_view(rt);
+                            if rt.ui.visibility != IslandVisibility::Expanded {
+                                expand_island(rt, true);
+                            } else {
+                                let _ = SetForegroundWindow(rt.hwnd);
+                                render_and_present(rt);
+                            }
+                        }
                     }
                 }
             });
@@ -6444,6 +6467,7 @@ unsafe extern "system" fn wnd_proc(
                     let shift = is_key_down(VK_SHIFT.0);
                     if ctrl {
                         if vk == VK_OEM_COMMA.0 {
+                            collapse_to_pill(rt);
                             open_settings_from_runtime(rt);
                             return;
                         }
@@ -7672,7 +7696,10 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                 rt.ui.toast_message = Some("正在后台重建全盘文件索引…".to_string());
                 render_and_present(rt);
             }
-            HoverTarget::HeaderSettings => open_settings_from_runtime(rt),
+            HoverTarget::HeaderSettings => {
+                collapse_to_pill(rt);
+                open_settings_from_runtime(rt);
+            }
             HoverTarget::HeaderCollapse => collapse_to_pill(rt),
             HoverTarget::HeaderPause => {
                 let next = !rt.engine.is_paused();
@@ -10686,10 +10713,12 @@ fn render_and_present(app: &mut AppRuntime) {
                         );
                         let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 
-                        draw_text(
+                        draw_text_highlighted(
                             &rt,
+                            &dwrite_factory,
                             &d2d.font_medium,
                             &hit.name,
+                            &app.ui.search_query,
                             D2D_RECT_F {
                                 left: cx + 10.0,
                                 top: card_top + 42.0,
@@ -10697,6 +10726,7 @@ fn render_and_present(app: &mut AppRuntime) {
                                 bottom: card_top + 66.0,
                             },
                             &b_c_ink1,
+                            &b_accent,
                         );
                         draw_text(
                             &rt,
@@ -10799,10 +10829,12 @@ fn render_and_present(app: &mut AppRuntime) {
                             );
                         }
 
-                        draw_text(
+                        draw_text_highlighted(
                             &rt,
+                            &dwrite_factory,
                             &d2d.font_medium,
                             &hit.name,
+                            &app.ui.search_query,
                             D2D_RECT_F {
                                 left: ox + 50.0,
                                 top: ry + 8.0,
@@ -10810,6 +10842,7 @@ fn render_and_present(app: &mut AppRuntime) {
                                 bottom: ry + 28.0,
                             },
                             &b_c_ink1,
+                            &b_accent,
                         );
                         draw_text(
                             &rt,
@@ -12277,7 +12310,12 @@ fn render_and_present(app: &mut AppRuntime) {
                         app.ui.file_search_elapsed_ms
                     )
                 } else {
-                    format!("{} 文件", app.ui.file_search_status.indexed_files)
+                    let n = app.ui.file_search_status.indexed_files;
+                    if n >= 100_000 {
+                        format!("{:.1}万 文件", n as f64 / 10_000.0)
+                    } else {
+                        format!("{n} 文件")
+                    }
                 };
                 (hint, count)
             } else if app.ui.is_notifications_view() {
@@ -12332,8 +12370,11 @@ fn render_and_present(app: &mut AppRuntime) {
                 );
                 (hint, count)
             };
-            let right_reserve = if app.ui.is_notifications_view() || app.ui.is_calendar_view() {
-                98.0
+            let right_reserve = if app.ui.is_notifications_view()
+                || app.ui.is_calendar_view()
+                || app.ui.is_files_view()
+            {
+                104.0
             } else {
                 72.0
             };
@@ -12976,4 +13017,56 @@ unsafe fn draw_text(
             windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
         );
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_text_highlighted(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    query: &str,
+    rect: D2D_RECT_F,
+    base_brush: &ID2D1SolidColorBrush,
+    accent_brush: &ID2D1SolidColorBrush,
+) {
+    let ranges = clipisland_core::file_search::highlight_match_ranges_utf16(text, query);
+    if ranges.is_empty() {
+        draw_text(rt, fmt, text, rect, base_brush);
+        return;
+    }
+    let max_w = (rect.right - rect.left).max(1.0);
+    let max_h = (rect.bottom - rect.top).max(1.0);
+    let drawn = with_wide_scratch(text, |wide| {
+        let Ok(layout) = dwrite.CreateTextLayout(wide, fmt, max_w, max_h) else {
+            return false;
+        };
+        for (start, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let tr = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE {
+                startPosition: start,
+                length: len,
+            };
+            let _ = layout.SetDrawingEffect(accent_brush, tr);
+            let _ = layout.SetFontWeight(
+                windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                tr,
+            );
+        }
+        rt.DrawTextLayout(
+            D2D_POINT_2F {
+                x: rect.left,
+                y: rect.top,
+            },
+            &layout,
+            base_brush,
+            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
+        true
+    });
+    if !drawn {
+        draw_text(rt, fmt, text, rect, base_brush);
+    }
 }

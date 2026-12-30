@@ -147,6 +147,7 @@ enum SettingsTab {
     DesktopZones,
     DesktopWidgets,
     Notes,
+    FileSearch,
     Notifications,
     PopupBlocker,
     Storage,
@@ -155,13 +156,14 @@ enum SettingsTab {
     About,
 }
 
-const ALL_TABS_ORDERED: [SettingsTab; 12] = [
+const ALL_TABS_ORDERED: [SettingsTab; 13] = [
     SettingsTab::Appearance,
     SettingsTab::Trigger,
     SettingsTab::Shortcuts,
     SettingsTab::DesktopWidgets,
     SettingsTab::Notes,
     SettingsTab::DesktopZones,
+    SettingsTab::FileSearch,
     SettingsTab::Notifications,
     SettingsTab::PopupBlocker,
     SettingsTab::Storage,
@@ -181,6 +183,7 @@ const SIDEBAR_GROUPS: [(&str, &[SettingsTab]); 3] = [
             SettingsTab::DesktopWidgets,
             SettingsTab::Notes,
             SettingsTab::DesktopZones,
+            SettingsTab::FileSearch,
             SettingsTab::Notifications,
             SettingsTab::PopupBlocker,
         ],
@@ -192,17 +195,18 @@ const SIDEBAR_GROUPS: [(&str, &[SettingsTab]); 3] = [
 ];
 
 const SIDEBAR_GROUP_HEADER_H: f32 = 16.0;
-const SIDEBAR_ITEM_H: f32 = 30.0;
-const SIDEBAR_GROUP_GAP: f32 = 12.0;
+const SIDEBAR_ITEM_H: f32 = 29.0;
+const SIDEBAR_GROUP_GAP: f32 = 11.0;
 
 fn tab_content_height(tab: SettingsTab) -> f32 {
     match tab {
         SettingsTab::Trigger => 540.0,
-        SettingsTab::Shortcuts => 380.0,
+        SettingsTab::Shortcuts => 436.0,
         SettingsTab::Appearance => 380.0,
         SettingsTab::DesktopWidgets => 560.0,
         SettingsTab::Notes => 520.0,
-        SettingsTab::DesktopZones => 710.0,
+        SettingsTab::DesktopZones => 530.0,
+        SettingsTab::FileSearch => 380.0,
         SettingsTab::Notifications => 490.0,
         SettingsTab::PopupBlocker => 580.0,
         SettingsTab::Storage => 560.0,
@@ -359,6 +363,7 @@ impl SettingsTab {
             SettingsTab::DesktopZones => ZH.tab_zones,
             SettingsTab::DesktopWidgets => ZH.tab_widgets,
             SettingsTab::Notes => "便签",
+            SettingsTab::FileSearch => "文件搜索",
             SettingsTab::Notifications => ZH.tab_notifications,
             SettingsTab::PopupBlocker => "弹窗拦截",
             SettingsTab::Storage => ZH.tab_storage,
@@ -376,6 +381,7 @@ impl SettingsTab {
             SettingsTab::DesktopZones => KubaiIcon::Folder,
             SettingsTab::DesktopWidgets => KubaiIcon::ListChecks,
             SettingsTab::Notes => KubaiIcon::FileText,
+            SettingsTab::FileSearch => KubaiIcon::Search,
             SettingsTab::Notifications => KubaiIcon::Bell,
             SettingsTab::PopupBlocker => KubaiIcon::ShieldCheck,
             SettingsTab::Storage => KubaiIcon::HardDrive,
@@ -617,6 +623,7 @@ fn classify_widget_list_click(cx: f32, cr: f32, win_h: f32, y: f32, x: f32, card
 enum HotkeyField {
     Open,
     Pause,
+    FileSearch,
 }
 
 const HOTKEY_CUSTOM_SENTINEL: &str = "__CUSTOM__";
@@ -644,6 +651,15 @@ const PAUSE_HOTKEY_PRESETS: [(&str, &str); 5] = [
     ("自定义按键…", HOTKEY_CUSTOM_SENTINEL),
 ];
 
+const FILE_SEARCH_HOTKEY_PRESETS: [(&str, &str); 6] = [
+    ("Ctrl+Alt+F（推荐）", "Ctrl+Alt+F"),
+    ("Alt+Shift+F", "Alt+Shift+F"),
+    ("Ctrl+Shift+F", "Ctrl+Shift+F"),
+    ("Alt+F", "Alt+F"),
+    ("禁用", "Off"),
+    ("自定义按键…", HOTKEY_CUSTOM_SENTINEL),
+];
+
 const THEME_SEGMENT_W: f32 = 228.0;
 const OPACITY_SLIDER_W: f32 = 176.0;
 const OPACITY_VAL_W: f32 = 46.0;
@@ -654,6 +670,7 @@ fn hotkey_presets(field: HotkeyField) -> &'static [(&'static str, &'static str)]
     match field {
         HotkeyField::Open => &OPEN_HOTKEY_PRESETS,
         HotkeyField::Pause => &PAUSE_HOTKEY_PRESETS,
+        HotkeyField::FileSearch => &FILE_SEARCH_HOTKEY_PRESETS,
     }
 }
 
@@ -661,6 +678,7 @@ fn hotkey_row_y(field: HotkeyField) -> f32 {
     match field {
         HotkeyField::Open => 62.0,
         HotkeyField::Pause => 118.0,
+        HotkeyField::FileSearch => 174.0,
     }
 }
 
@@ -1653,7 +1671,7 @@ pub fn update_file_search_status(status: FileSearchStatus) {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             if let Some(st) = guard.as_mut() {
                 st.file_search_status = status;
-                if st.tab == SettingsTab::DesktopZones {
+                if st.tab == SettingsTab::FileSearch {
                     unsafe {
                         let _ = InvalidateRect(st.hwnd, None, false);
                     }
@@ -2557,10 +2575,16 @@ unsafe extern "system" fn settings_wnd_proc(
                         let win = GetKeyState(VK_LWIN.0 as i32) < 0
                             || GetKeyState(VK_RWIN.0 as i32) < 0;
                         if !(ctrl || alt || shift || win)
-                            && field == HotkeyField::Pause
+                            && matches!(field, HotkeyField::Pause | HotkeyField::FileSearch)
                             && (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32)
                         {
-                            st.config.hotkey.pause = "Off".to_string();
+                            match field {
+                                HotkeyField::Pause => st.config.hotkey.pause = "Off".to_string(),
+                                HotkeyField::FileSearch => {
+                                    st.config.hotkey.file_search = "Off".to_string()
+                                }
+                                HotkeyField::Open => {}
+                            }
                             set_interaction(st, SettingsInteraction::Idle);
                             push_config_update(st);
                             let _ = InvalidateRect(hwnd, None, false);
@@ -2570,6 +2594,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             match field {
                                 HotkeyField::Open => st.config.hotkey.open = spec,
                                 HotkeyField::Pause => st.config.hotkey.pause = spec,
+                                HotkeyField::FileSearch => st.config.hotkey.file_search = spec,
                             }
                             set_interaction(st, SettingsInteraction::Idle);
                             push_config_update(st);
@@ -2627,6 +2652,9 @@ unsafe extern "system" fn settings_wnd_proc(
                                 match field {
                                     HotkeyField::Open => st.config.hotkey.open = spec.to_string(),
                                     HotkeyField::Pause => st.config.hotkey.pause = spec.to_string(),
+                                    HotkeyField::FileSearch => {
+                                        st.config.hotkey.file_search = spec.to_string()
+                                    }
                                 }
                                 push_config_update(st);
                             }
@@ -2714,6 +2742,13 @@ unsafe extern "system" fn settings_wnd_proc(
                             if next_tab == SettingsTab::Storage {
                                 st.clear_snap.feedback = None;
                                 request_clear_preview(st);
+                            } else if next_tab == SettingsTab::FileSearch {
+                                let _ = PostMessageW(
+                                    st.owner_hwnd,
+                                    WM_SETTINGS_ACTION_FILE_SEARCH,
+                                    WPARAM(4),
+                                    LPARAM(0),
+                                );
                             }
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -2810,11 +2845,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                         }
                         SettingsTab::Shortcuts => match row {
-                            0 | 1 => {
-                                let field = if row == 0 {
-                                    HotkeyField::Open
-                                } else {
-                                    HotkeyField::Pause
+                            0 | 1 | 2 => {
+                                let field = match row {
+                                    0 => HotkeyField::Open,
+                                    1 => HotkeyField::Pause,
+                                    _ => HotkeyField::FileSearch,
                                 };
                                 let ry = hotkey_row_y(field);
                                 let drop_r = hotkey_dropdown_rect(cr, ry);
@@ -2841,12 +2876,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                     let _ = InvalidateRect(hwnd, None, false);
                                 }
                             }
-                            2 => {
+                            3 => {
                                 set_hotkey_recording(st, None);
                                 st.config.hotkey.auto_paste = !st.config.hotkey.auto_paste;
                                 changed = true;
                             }
-                            3 => {
+                            4 => {
                                 set_hotkey_recording(st, None);
                                 st.config.performance.ocr_enabled =
                                     !st.config.performance.ocr_enabled;
@@ -3016,7 +3051,10 @@ unsafe extern "system" fn settings_wnd_proc(
                                     resolve_dark(&st.config),
                                 ));
                             }
-                            8 => {
+                            _ => {}
+                        },
+                        SettingsTab::FileSearch => match row {
+                            0 => {
                                 let next = !st.config.file_search.enabled;
                                 st.config.file_search.enabled = next;
                                 changed = true;
@@ -3027,12 +3065,27 @@ unsafe extern "system" fn settings_wnd_proc(
                                     LPARAM(0),
                                 );
                             }
-                            9 => {
+                            1 => {
                                 st.config.file_search.filter_noise =
                                     !st.config.file_search.filter_noise;
                                 changed = true;
                             }
-                            10 => {
+                            2 => {
+                                st.config.file_search.max_results =
+                                    match st.config.file_search.max_results {
+                                        0..=30 => 50,
+                                        31..=50 => 100,
+                                        51..=100 => 200,
+                                        _ => 30,
+                                    };
+                                changed = true;
+                            }
+                            3 => {
+                                st.tab = SettingsTab::Shortcuts;
+                                st.scroll_y = 0.0;
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            4 => {
                                 let action = if st.file_search_status.running { 3 } else { 4 };
                                 let _ = PostMessageW(
                                     st.owner_hwnd,
@@ -4522,8 +4575,42 @@ fn paint_settings(st: &SettingsState) -> bool {
                     stroke,
                 );
 
+                let fs_recording = st.recording_hotkey() == Some(HotkeyField::FileSearch);
+                let fs_off = st.config.hotkey.file_search.trim().is_empty()
+                    || st.config.hotkey.file_search.eq_ignore_ascii_case("off")
+                    || st.config.hotkey.file_search == "禁用";
+                let fs_note = if fs_recording {
+                    "请按下组合键 · Backspace 禁用"
+                } else if fs_off {
+                    "已禁用"
+                } else if st.hotkey_status.file_search_registered {
+                    "直达顶部「文件」全盘搜索"
+                } else {
+                    "已被占用，请更换"
+                };
+                draw_hotkey_dropdown_row(
+                    rt,
+                    d2d,
+                    cx,
+                    cr,
+                    hotkey_row_y(HotkeyField::FileSearch),
+                    "全盘文件搜索",
+                    fs_note,
+                    &hotkey_display_label(&st.config.hotkey.file_search),
+                    st.hotkey_menu_field() == Some(HotkeyField::FileSearch),
+                    fs_recording,
+                    &b_ink1,
+                    &b_ink2,
+                    &b_ink3,
+                    &b_hair,
+                    &b_sel,
+                    &b_accent,
+                    &b_white,
+                    stroke,
+                );
+
                 draw_switch_row(
-                    rt, d2d, cx, cr, 174.0,
+                    rt, d2d, cx, cr, 230.0,
                     "选中自动粘贴",
                     "切回原窗口并发送 Ctrl+V",
                     st.config.hotkey.auto_paste,
@@ -4531,7 +4618,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                 );
 
                 draw_switch_row(
-                    rt, d2d, cx, cr, 230.0,
+                    rt, d2d, cx, cr, 286.0,
                     "截图 OCR 搜图",
                     "离线识别截图文字",
                     st.config.performance.ocr_enabled,
@@ -4539,7 +4626,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                 );
 
                 draw_value_row(
-                    rt, d2d, cx, cr, 286.0,
+                    rt, d2d, cx, cr, 342.0,
                     "内置快捷键",
                     "Alt+1~9 快选 · Tab 分类 · Space 预览",
                     "已启用",
@@ -4889,19 +4976,37 @@ fn paint_settings(st: &SettingsState) -> bool {
                     "管理",
                     &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
+            }
+            SettingsTab::FileSearch => {
                 draw_switch_row(
-                    rt, d2d, cx, cr, 510.0,
-                    "全盘极速文件搜索（内置 NTFS）",
+                    rt, d2d, cx, cr, 62.0,
+                    "启用全盘极速文件搜索（内置 NTFS）",
                     "直接读取 NTFS 主文件表 · 开启/关闭时仅需授权一次",
                     st.config.file_search.enabled,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
                 draw_switch_row(
-                    rt, d2d, cx, cr, 566.0,
+                    rt, d2d, cx, cr, 118.0,
                     "过滤系统与开发噪音目录",
                     "隐藏 $Recycle.Bin、WinSxS、node_modules、.git 等噪音项",
                     st.config.file_search.filter_noise,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+                let max_res_label = format!("{} 条", st.config.file_search.max_results);
+                draw_value_row(
+                    rt, d2d, cx, cr, 174.0,
+                    "单次最大返回条数",
+                    "支持中文拼音首字母（如 ht .pdf）、多词与盘符筛选",
+                    &max_res_label,
+                    &b_ink1, &b_ink3, &b_hair, &b_accent,
+                );
+                let hk_label = hotkey_display_label(&st.config.hotkey.file_search);
+                draw_value_row(
+                    rt, d2d, cx, cr, 230.0,
+                    "全局直达快捷键",
+                    "点击跳转「快捷键」页面自定义或禁用",
+                    &hk_label,
+                    &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
                 let fs_st = &st.file_search_status;
                 let fs_desc = if fs_st.running {
@@ -4928,7 +5033,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                     "未运行 · 开启上方开关或切至顶部「文件」标签页授权启动".to_string()
                 };
                 draw_value_row(
-                    rt, d2d, cx, cr, 622.0,
+                    rt, d2d, cx, cr, 286.0,
                     "文件索引服务状态",
                     &fs_desc,
                     if fs_st.running { "重建索引" } else { "刷新状态" },
@@ -5675,6 +5780,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                 let current_spec = match field {
                     HotkeyField::Open => st.config.hotkey.open.as_str(),
                     HotkeyField::Pause => st.config.hotkey.pause.as_str(),
+                    HotkeyField::FileSearch => st.config.hotkey.file_search.as_str(),
                 };
                 draw_hotkey_dropdown_menu(
                     rt,
@@ -7614,7 +7720,7 @@ mod tests {
     #[test]
     fn hotkey_dropdown_hit_testing_matches_menu_geometry() {
         let cr = CLIENT_W_DIP as f32 - 28.0;
-        for field in [HotkeyField::Open, HotkeyField::Pause] {
+        for field in [HotkeyField::Open, HotkeyField::Pause, HotkeyField::FileSearch] {
             let menu = hotkey_menu_rect(cr, field);
             let mid_x = (menu.left + menu.right) * 0.5;
             assert_eq!(hotkey_menu_item_at(cr, field, mid_x, menu.top - 1.0), None);

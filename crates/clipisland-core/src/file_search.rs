@@ -594,30 +594,209 @@ fn is_word_boundary(bytes: &[u8], pos: usize) -> bool {
 
 #[inline]
 fn is_ascii_letters(s: &str) -> bool {
-    s.len() >= 2 && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_alphabetic())
+    s.len() >= 2 && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-/// Matches word-initial letters for multi-word ASCII filenames (e.g. `cs` -> `clip_search.rs`).
+/// Matches word-initial letters for multi-word ASCII filenames (e.g. `csd` -> `clip_search_design.md`)
+/// AND Chinese pinyin initials for CJK filenames (e.g. `ht` / `xmht` -> `项目合同_2026.pdf`).
 fn matches_initials(lower_name: &str, query: &str) -> bool {
-    let mut q_bytes = query.bytes();
-    let Some(mut target) = q_bytes.next() else {
+    let q = query.as_bytes();
+    if q.is_empty() {
         return false;
-    };
+    }
+
+    // Fast path for pure-ASCII names: zero UTF-8 decoding overhead.
+    if lower_name.is_ascii() {
+        return matches_ascii_word_initials(lower_name.as_bytes(), q);
+    }
+
+    // Mixed / Chinese filename: collect up to 64 initial letters (CJK pinyin initials + ASCII
+    // word-start letters) on the stack — zero heap allocation in the hot search loop.
+    let mut initials = [0u8; 64];
+    let mut len = 0usize;
     let mut at_boundary = true;
-    for b in lower_name.bytes() {
+    for ch in lower_name.chars() {
+        if len >= initials.len() {
+            break;
+        }
+        if ch.is_ascii() {
+            let b = ch as u8;
+            if matches!(b, b' ' | b'_' | b'-' | b'.' | b'(' | b'[' | b'/') {
+                at_boundary = true;
+            } else {
+                if at_boundary && b.is_ascii_alphabetic() {
+                    initials[len] = b;
+                    len += 1;
+                }
+                at_boundary = false;
+            }
+        } else {
+            if let Some(py) = crate::pinyin_initials::cjk_pinyin_initial(ch) {
+                initials[len] = py;
+                len += 1;
+            }
+            at_boundary = true;
+        }
+    }
+    if len < q.len() {
+        return false;
+    }
+    // Prefer contiguous substring of initials (e.g. `ht` in `xmht`, `bg` in `jdbg`).
+    if find_substring(&initials[..len], q).is_some() {
+        return true;
+    }
+    // Fallback: ordered subsequence for multi-word jumps when query length >= 3.
+    if q.len() >= 3 {
+        let mut qi = 0usize;
+        for &b in &initials[..len] {
+            if b == q[qi] {
+                qi += 1;
+                if qi == q.len() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn matches_ascii_word_initials(bytes: &[u8], q: &[u8]) -> bool {
+    let mut qi = 0usize;
+    let mut at_boundary = true;
+    for &b in bytes {
         if matches!(b, b' ' | b'_' | b'-' | b'.' | b'(' | b'[') {
             at_boundary = true;
             continue;
         }
-        if at_boundary && b == target {
-            match q_bytes.next() {
-                Some(next) => target = next,
-                None => return true,
+        if at_boundary && b == q[qi] {
+            qi += 1;
+            if qi == q.len() {
+                return true;
             }
         }
         at_boundary = false;
     }
     false
+}
+
+/// Computes merged UTF-16 `(start, length)` highlight ranges in `name` for the active search query.
+/// Designed for DirectWrite `IDWriteTextLayout::SetDrawingEffect` on the visible top-N rows.
+pub fn highlight_match_ranges_utf16(name: &str, query: &str) -> Vec<(u32, u32)> {
+    let parsed = ParsedQuery::parse(query);
+    if name.is_empty() || (parsed.name_terms.is_empty() && parsed.ext_filters.is_empty()) {
+        return Vec::new();
+    }
+
+    // Build per-char lowercase + UTF-16 offset map once for `name`.
+    let mut chars_lower: Vec<(char, u32, u32)> = Vec::with_capacity(name.len());
+    let mut lower_str = String::with_capacity(name.len());
+    let mut utf16_pos: u32 = 0;
+    for ch in name.chars() {
+        let u16_len = ch.len_utf16() as u32;
+        let low = ch.to_lowercase().next().unwrap_or(ch);
+        chars_lower.push((low, utf16_pos, u16_len));
+        lower_str.push(low);
+        utf16_pos += u16_len;
+    }
+
+    let mut byte_to_u16: Vec<u32> = Vec::with_capacity(lower_str.len() + 1);
+    let mut cur_u16 = 0u32;
+    for ch in lower_str.chars() {
+        for _ in 0..ch.len_utf8() {
+            byte_to_u16.push(cur_u16);
+        }
+        cur_u16 += ch.len_utf16() as u32;
+    }
+    byte_to_u16.push(cur_u16);
+
+    let mut raw_ranges: Vec<(u32, u32)> = Vec::new(); // (start_u16, end_u16)
+
+    // 1. Extension filters (e.g. `.pdf`)
+    for ext in &parsed.ext_filters {
+        if lower_str.ends_with(ext.as_str()) {
+            let start_b = lower_str.len() - ext.len();
+            let s = byte_to_u16[start_b];
+            let e = byte_to_u16[lower_str.len()];
+            if e > s {
+                raw_ranges.push((s, e));
+            }
+        }
+    }
+
+    // 2. Name terms: direct substring match first, then pinyin / word-initial match
+    for term in &parsed.name_terms {
+        if let Some(pos_b) = find_substring(lower_str.as_bytes(), term.as_bytes()) {
+            let end_b = pos_b + term.len();
+            if end_b <= lower_str.len() {
+                let s = byte_to_u16[pos_b];
+                let e = byte_to_u16[end_b];
+                if e > s {
+                    raw_ranges.push((s, e));
+                    continue;
+                }
+            }
+        }
+        if is_ascii_letters(term) {
+            let q = term.as_bytes();
+            // Collect (initial_byte, start_u16, len_u16)
+            let mut init_slots: Vec<(u8, u32, u32)> = Vec::with_capacity(32);
+            let mut at_boundary = true;
+            for &(low_ch, u16_s, u16_l) in &chars_lower {
+                if low_ch.is_ascii() {
+                    let b = low_ch as u8;
+                    if matches!(b, b' ' | b'_' | b'-' | b'.' | b'(' | b'[' | b'/') {
+                        at_boundary = true;
+                    } else {
+                        if at_boundary && b.is_ascii_alphabetic() {
+                            init_slots.push((b, u16_s, u16_l));
+                        }
+                        at_boundary = false;
+                    }
+                } else {
+                    if let Some(py) = crate::pinyin_initials::cjk_pinyin_initial(low_ch) {
+                        init_slots.push((py, u16_s, u16_l));
+                    }
+                    at_boundary = true;
+                }
+            }
+            let init_bytes: Vec<u8> = init_slots.iter().map(|s| s.0).collect();
+            if let Some(pos) = find_substring(&init_bytes, q) {
+                for slot in &init_slots[pos..pos + q.len()] {
+                    raw_ranges.push((slot.1, slot.1 + slot.2));
+                }
+            } else {
+                let mut qi = 0usize;
+                for slot in &init_slots {
+                    if slot.0 == q[qi] {
+                        raw_ranges.push((slot.1, slot.1 + slot.2));
+                        qi += 1;
+                        if qi == q.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if raw_ranges.is_empty() {
+        return Vec::new();
+    }
+    raw_ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw_ranges.len());
+    for (s, e) in raw_ranges {
+        if let Some(last) = merged.last_mut() {
+            let last_end = last.0 + last.1;
+            if s <= last_end {
+                let new_end = last_end.max(e);
+                last.1 = new_end - last.0;
+                continue;
+            }
+        }
+        merged.push((s, e - s));
+    }
+    merged
 }
 
 /// Filters noisy NTFS metafiles and high-churn system/build directories.
@@ -692,6 +871,29 @@ mod tests {
         let (init_hits, _) = idx.search("csd", 10, true);
         assert_eq!(init_hits.len(), 1);
         assert_eq!(init_hits[0].name, "clip_search_design.md");
+    }
+
+    #[test]
+    fn searches_chinese_pinyin_initials_and_computes_highlights() {
+        let idx = sample_index();
+        // `xmht` matches `项目合同_2026.pdf`
+        let (hits, _) = idx.search("xmht", 10, true);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "项目合同_2026.pdf");
+
+        // Contiguous inner pinyin `ht .pdf` matches `项目合同_2026.pdf`
+        let (hits2, _) = idx.search("ht .pdf", 10, true);
+        assert_eq!(hits2.len(), 1);
+        assert_eq!(hits2[0].name, "项目合同_2026.pdf");
+
+        // Highlight ranges for `ht .pdf` on `项目合同_2026.pdf`:
+        // `项`(0) `目`(1) `合`(2) `同`(3) `_`(4) `2`(5) `0`(6) `2`(7) `6`(8) `.pdf`(9..13)
+        let ranges = highlight_match_ranges_utf16("项目合同_2026.pdf", "ht .pdf");
+        assert_eq!(ranges, vec![(2, 2), (9, 4)]);
+
+        // Highlight ranges for ASCII word-initials `csd` on `clip_search_design.md`
+        let ascii_ranges = highlight_match_ranges_utf16("clip_search_design.md", "csd");
+        assert_eq!(ascii_ranges, vec![(0, 1), (5, 1), (12, 1)]);
     }
 
     #[test]

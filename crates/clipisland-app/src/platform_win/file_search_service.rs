@@ -48,12 +48,12 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, RegisterServiceCtrlHandlerExW, SetServiceStatus,
-    StartServiceCtrlDispatcherW, StartServiceW, SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN,
-    SERVICE_ACCEPT_STOP, SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING,
-    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
-    SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
+    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_MANAGER_ALL_ACCESS,
+    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
+    SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_HIDE};
@@ -61,6 +61,8 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_HIDE};
 const DRIVE_FIXED_TYPE: u32 = 3;
 const PIPE_BUF_BYTES: u32 = 65_536;
 const SERVICE_ALL_ACCESS_MASK: u32 = 0x000F_01FF;
+const SC_MANAGER_CONNECT_MASK: u32 = 0x0001;
+const SERVICE_QUERY_STATUS_MASK: u32 = 0x0004;
 const ERROR_JOURNAL_ENTRY_DELETED_CODE: u32 = 1181;
 const ERROR_JOURNAL_NOT_ACTIVE_CODE: u32 = 1179;
 
@@ -88,7 +90,31 @@ pub fn handle_cli_args() -> bool {
         let _ = stop_and_uninstall_service();
         return true;
     }
+    if args.iter().any(|a| a == "--restart-search-service") {
+        let _ = restart_installed_service();
+        return true;
+    }
     false
+}
+
+/// Unprivileged check for whether `ClipIslandSearch` is currently registered with SCM.
+pub fn is_service_installed() -> bool {
+    let svc_name_w = to_wide_null(SEARCH_SERVICE_NAME);
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT_MASK) else {
+            return false;
+        };
+        let found = OpenServiceW(scm, PCWSTR(svc_name_w.as_ptr()), SERVICE_QUERY_STATUS_MASK);
+        let installed = match found {
+            Ok(svc) => {
+                let _ = CloseServiceHandle(svc);
+                true
+            }
+            Err(_) => false,
+        };
+        let _ = CloseServiceHandle(scm);
+        installed
+    }
 }
 
 /// Triggers a one-time UAC prompt to register and start `ClipIslandSearch` pointing at the
@@ -100,6 +126,11 @@ pub fn request_install_service_elevated() -> bool {
 /// Triggers a one-time UAC prompt to stop and unregister `ClipIslandSearch`.
 pub fn request_uninstall_service_elevated() -> bool {
     launch_self_elevated("--uninstall-search-service")
+}
+
+/// Triggers a UAC prompt after a hot self-update to restart `ClipIslandSearch` on the new binary.
+pub fn request_restart_service_elevated() -> bool {
+    launch_self_elevated("--restart-search-service")
 }
 
 fn launch_self_elevated(flag: &str) -> bool {
@@ -195,6 +226,50 @@ fn stop_and_uninstall_service() -> Result<(), String> {
                 }
             }
             let _ = DeleteService(svc);
+            let _ = CloseServiceHandle(svc);
+        }
+        let _ = CloseServiceHandle(scm);
+    }
+    Ok(())
+}
+
+/// Stops an existing `ClipIslandSearch` service, updates its binary path to the current
+/// executable, and restarts it cleanly (used right after hot self-updates).
+fn restart_installed_service() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let bin_path = format!("\"{}\" --search-service", exe.to_string_lossy());
+    let svc_name_w = to_wide_null(SEARCH_SERVICE_NAME);
+    let disp_name_w = to_wide_null(SEARCH_SERVICE_DISPLAY_NAME);
+    let bin_path_w = to_wide_null(&bin_path);
+
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
+            .map_err(|e| format!("OpenSCManagerW: {e}"))?;
+        if let Ok(svc) = OpenServiceW(scm, PCWSTR(svc_name_w.as_ptr()), SERVICE_ALL_ACCESS_MASK) {
+            let mut st = SERVICE_STATUS::default();
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+            for _ in 0..30 {
+                if QueryServiceStatus(svc, &mut st).is_ok()
+                    && st.dwCurrentState == SERVICE_STOPPED
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let _ = ChangeServiceConfigW(
+                svc,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                PCWSTR(bin_path_w.as_ptr()),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR(disp_name_w.as_ptr()),
+            );
+            let _ = StartServiceW(svc, None);
             let _ = CloseServiceHandle(svc);
         }
         let _ = CloseServiceHandle(scm);

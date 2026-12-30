@@ -7,6 +7,7 @@ pub mod model;
 pub mod normalizer;
 pub mod notes;
 pub mod notifications;
+pub mod pinyin_initials;
 pub mod popup_blocker;
 pub mod preview;
 pub mod privacy;
