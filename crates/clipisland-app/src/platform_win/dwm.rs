@@ -67,6 +67,31 @@ pub fn apply_window_material(hwnd: HWND, dark_mode: bool, enable_acrylic: bool) 
             &backdrop as *const _ as *const _,
             std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
         );
+
+        // Override Windows "Show accent color on title bars" so Settings & Color Picker
+        // keep a cohesive dark/light titlebar instead of a bright system-accent strip.
+        let caption_color = if dark_mode {
+            COLORREF(0x001D_1917) // #17191D (BGR)
+        } else {
+            COLORREF(0x00FA_F8F6) // #F6F8FA (BGR)
+        };
+        let text_color = if dark_mode {
+            COLORREF(0x00F0_ECF0) // light ink
+        } else {
+            COLORREF(0x0024_1E18) // dark ink
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_CAPTION_COLOR,
+            &caption_color as *const _ as *const _,
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_TEXT_COLOR,
+            &text_color as *const _ as *const _,
+            std::mem::size_of::<COLORREF>() as u32,
+        );
     }
 }
 

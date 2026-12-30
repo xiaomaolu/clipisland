@@ -58,7 +58,9 @@ use windows::Win32::System::Services::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_HIDE};
 
+const DRIVE_REMOVABLE_TYPE: u32 = 2;
 const DRIVE_FIXED_TYPE: u32 = 3;
+const NON_NTFS_SCAN_CAP: usize = 500_000;
 const PIPE_BUF_BYTES: u32 = 65_536;
 const SERVICE_ALL_ACCESS_MASK: u32 = 0x000F_01FF;
 const SC_MANAGER_CONNECT_MASK: u32 = 0x0001;
@@ -403,7 +405,7 @@ fn run_service_core(stop: Arc<AtomicBool>) {
     run_named_pipe_server(index, stop, rebuild_flag);
 }
 
-fn discover_fixed_ntfs_drives() -> Vec<char> {
+fn discover_searchable_drives() -> Vec<(char, bool)> {
     let mut out = Vec::new();
     let mask = unsafe { GetLogicalDrives() };
     for i in 0..26u32 {
@@ -411,9 +413,13 @@ fn discover_fixed_ntfs_drives() -> Vec<char> {
             continue;
         }
         let letter = (b'A' + i as u8) as char;
+        // Skip legacy floppy drive slots A:/B: unless explicitly fixed
         let root_w = to_wide_null(&format!("{letter}:\\"));
         let dtype = unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) };
-        if dtype != DRIVE_FIXED_TYPE {
+        if dtype != DRIVE_FIXED_TYPE && dtype != DRIVE_REMOVABLE_TYPE {
+            continue;
+        }
+        if dtype == DRIVE_REMOVABLE_TYPE && (letter == 'A' || letter == 'B') {
             continue;
         }
         let mut fs_name = [0u16; 32];
@@ -431,12 +437,73 @@ fn discover_fixed_ntfs_drives() -> Vec<char> {
         if ok {
             let end = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
             let fs = String::from_utf16_lossy(&fs_name[..end]);
-            if fs.eq_ignore_ascii_case("NTFS") {
-                out.push(letter);
+            let is_ntfs = fs.eq_ignore_ascii_case("NTFS");
+            let is_supported = is_ntfs
+                || fs.eq_ignore_ascii_case("exFAT")
+                || fs.eq_ignore_ascii_case("FAT32")
+                || fs.eq_ignore_ascii_case("FAT")
+                || fs.eq_ignore_ascii_case("ReFS");
+            if is_supported {
+                out.push((letter, is_ntfs));
             }
         }
     }
     out
+}
+
+/// Fallback iterative directory walk for non-NTFS drives (exFAT, FAT32, ReFS) or removable
+/// NTFS volumes without an active USN Journal.
+fn scan_non_ntfs_volume(drive: char, stop: &AtomicBool) -> Option<VolumeIndex> {
+    let root_path = std::path::PathBuf::from(format!("{drive}:\\"));
+    if !root_path.exists() {
+        return None;
+    }
+    let root_frn = 1u64;
+    let mut vol = VolumeIndex::with_capacity(drive, root_frn, 8_192);
+    let mut next_frn = 2u64;
+    let mut stack: Vec<(std::path::PathBuf, u64)> = vec![(root_path, root_frn)];
+    let mut scanned = 0usize;
+
+    while let Some((dir_path, parent_frn)) = stack.pop() {
+        if stop.load(Ordering::Acquire) || scanned >= NON_NTFS_SCAN_CAP {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if stop.load(Ordering::Acquire) || scanned >= NON_NTFS_SCAN_CAP {
+                break;
+            }
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
+            if name.is_empty() {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            // Avoid symlink loops on external/exFAT drives
+            if ft.is_symlink() {
+                continue;
+            }
+            let is_dir = ft.is_dir();
+            if is_dir
+                && (name.eq_ignore_ascii_case("$RECYCLE.BIN")
+                    || name.eq_ignore_ascii_case("System Volume Information"))
+            {
+                continue;
+            }
+            let frn = next_frn;
+            next_frn += 1;
+            vol.upsert(frn, parent_frn, &name, is_dir);
+            scanned += 1;
+            if is_dir {
+                stack.push((entry.path(), frn));
+            }
+        }
+    }
+    Some(vol)
 }
 
 fn open_volume_handle(drive: char) -> Option<HANDLE> {
@@ -713,26 +780,35 @@ fn run_ntfs_index_and_usn(
     if let Ok(mut guard) = index.write() {
         guard.indexing = true;
     }
-    let drives = discover_fixed_ntfs_drives();
+    let drives = discover_searchable_drives();
     let mut watchers = Vec::new();
-    for drive in drives {
+    for (drive, is_ntfs) in drives {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if let Some(vol) = scan_ntfs_volume(drive, &stop) {
-            let jid = vol.journal_id;
-            let nusn = vol.next_usn;
+        if is_ntfs {
+            if let Some(vol) = scan_ntfs_volume(drive, &stop) {
+                let jid = vol.journal_id;
+                let nusn = vol.next_usn;
+                if let Ok(mut guard) = index.write() {
+                    guard.replace_volume(vol);
+                }
+                let idx_c = index.clone();
+                let stop_c = stop.clone();
+                let reb_c = rebuild.clone();
+                if let Ok(h) = thread::Builder::new()
+                    .name(format!("clipisland-usn-{drive}"))
+                    .spawn(move || watch_volume_usn(drive, jid, nusn, idx_c, stop_c, reb_c))
+                {
+                    watchers.push(h);
+                }
+                continue;
+            }
+        }
+        // Non-NTFS (exFAT/FAT32/ReFS) or removable NTFS without USN Journal: directory-walk fallback.
+        if let Some(vol) = scan_non_ntfs_volume(drive, &stop) {
             if let Ok(mut guard) = index.write() {
                 guard.replace_volume(vol);
-            }
-            let idx_c = index.clone();
-            let stop_c = stop.clone();
-            let reb_c = rebuild.clone();
-            if let Ok(h) = thread::Builder::new()
-                .name(format!("clipisland-usn-{drive}"))
-                .spawn(move || watch_volume_usn(drive, jid, nusn, idx_c, stop_c, reb_c))
-            {
-                watchers.push(h);
             }
         }
     }

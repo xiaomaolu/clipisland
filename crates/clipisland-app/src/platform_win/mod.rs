@@ -1,6 +1,7 @@
 pub mod autostart;
 pub mod bitmap_cache;
 pub mod clipboard;
+pub mod color_picker;
 pub mod d2d_kit;
 pub mod d2d_menu;
 pub mod desktop_widgets;

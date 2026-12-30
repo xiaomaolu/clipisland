@@ -280,20 +280,20 @@ struct ActiveRowRects {
 fn active_row_rects(layout: &NotesLayout, idx: usize) -> ActiveRowRects {
     let top = layout.list_top + idx as f32 * ROW_STRIDE;
     let card = BoxD::new(layout.pad_x, top, layout.right, top + ROW_H);
-    let bt = top + 11.0;
-    let bb = bt + 26.0;
-    let gap = 5.0;
-    let trash_btn = BoxD::new(card.r - 12.0 - 42.0, bt, card.r - 12.0, bb);
-    let pin_btn = BoxD::new(trash_btn.l - gap - 62.0, bt, trash_btn.l - gap, bb);
-    let export_btn = BoxD::new(pin_btn.l - gap - 42.0, bt, pin_btn.l - gap, bb);
-    let history_btn = BoxD::new(export_btn.l - gap - 42.0, bt, export_btn.l - gap, bb);
+    let bt = top + 10.0;
+    let bb = bt + 24.0;
+    let gap = 8.0;
+    let trash_btn = BoxD::new(card.r - 12.0 - 44.0, bt, card.r - 12.0, bb);
+    let pin_btn = BoxD::new(trash_btn.l - gap - 68.0, bt, trash_btn.l - gap, bb);
+    let export_btn = BoxD::new(pin_btn.l - gap - 44.0, bt, pin_btn.l - gap, bb);
+    let history_btn = BoxD::new(export_btn.l - gap - 44.0, bt, export_btn.l - gap, bb);
     ActiveRowRects {
         card,
         history_btn,
         export_btn,
         pin_btn,
         trash_btn,
-        text_right: (history_btn.l - 10.0).max(card.l + 70.0),
+        text_right: (history_btn.l - 12.0).max(card.l + 70.0),
     }
 }
 
@@ -1807,33 +1807,6 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
                     rt.DrawRoundedRectangle(&rr, bb, 1.0, None);
                 }
 
-                // Subtle 3px left accent strip for high-priority / desktop-linked / open-todo notes
-                let has_open = item.todo_total > item.todo_done;
-                if item.deleted_at.is_none()
-                    && (item.high_priority_todos > 0 || item.on_desktop || has_open)
-                {
-                    let strip_col = if item.high_priority_todos > 0 {
-                        pal.status_danger
-                    } else if item.on_desktop {
-                        pal.accent
-                    } else {
-                        [pal.accent[0], pal.accent[1], pal.accent[2], 0.45]
-                    };
-                    if let Some(b_strip) = mk_brush(rt, strip_col) {
-                        let srr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: card.l + 1.0,
-                                top: card.t + 12.0,
-                                right: card.l + 4.0,
-                                bottom: card.b - 12.0,
-                            },
-                            radiusX: 1.5,
-                            radiusY: 1.5,
-                        };
-                        rt.FillRoundedRectangle(&srr, &b_strip);
-                    }
-                }
-
                 let text_l = card.l + 14.0;
                 let preview_text = if item.preview.is_empty() {
                     "（空便签）"
@@ -1917,6 +1890,7 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
                         },
                         &b_ink1,
                     );
+                    let ghost_bg = [0.0, 0.0, 0.0, 0.0];
                     draw_btn(
                         rt,
                         &d2d.font_btn_center,
@@ -1925,9 +1899,13 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
                         if st.hover == NotesHit::RowHistory(idx) {
                             soft_btn_hov
                         } else {
-                            soft_btn_bg
+                            ghost_bg
                         },
-                        pal.ink_secondary,
+                        if st.hover == NotesHit::RowHistory(idx) {
+                            pal.ink_primary
+                        } else {
+                            pal.ink_muted
+                        },
                         None,
                     );
                     draw_btn(
@@ -1938,13 +1916,17 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
                         if st.hover == NotesHit::RowExportMd(idx) {
                             soft_btn_hov
                         } else {
-                            soft_btn_bg
+                            ghost_bg
                         },
-                        pal.ink_secondary,
+                        if st.hover == NotesHit::RowExportMd(idx) {
+                            pal.ink_primary
+                        } else {
+                            pal.ink_muted
+                        },
                         None,
                     );
                     let pin_bg = if item.on_desktop {
-                        [pal.accent[0], pal.accent[1], pal.accent[2], 0.14]
+                        [pal.accent[0], pal.accent[1], pal.accent[2], 0.16]
                     } else if st.hover == NotesHit::RowPin(idx) {
                         soft_btn_hov
                     } else {
@@ -1977,12 +1959,12 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
                                 0.18,
                             ]
                         } else {
-                            soft_btn_bg
+                            ghost_bg
                         },
                         if st.hover == NotesHit::RowTrash(idx) {
                             pal.status_danger
                         } else {
-                            pal.ink_secondary
+                            pal.ink_muted
                         },
                         None,
                     );

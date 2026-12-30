@@ -47,7 +47,6 @@ use windows::Win32::Graphics::Gdi::{
     ScreenToClient, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::Controls::{SetWindowTheme, EM_SETLIMITTEXT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE};
@@ -2292,31 +2291,15 @@ pub fn classify_click(
 }
 
 fn pick_color_hex(hwnd: HWND, current: &str) -> Option<String> {
-    unsafe {
-        let initial = parse_hex_color(current)
-            .map(|c| {
-                let r = (c[0] * 255.0).round() as u32;
-                let g = (c[1] * 255.0).round() as u32;
-                let b = (c[2] * 255.0).round() as u32;
-                r | (g << 8) | (b << 16)
-            })
-            .unwrap_or(0);
-        let mut custom = [COLORREF(0); 16];
-        let mut cc = CHOOSECOLORW {
-            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-            hwndOwner: hwnd,
-            rgbResult: COLORREF(initial),
-            lpCustColors: custom.as_mut_ptr(),
-            Flags: CC_RGBINIT | CC_FULLOPEN,
-            ..Default::default()
-        };
-        if ChooseColorW(&mut cc).as_bool() {
-            let c = cc.rgbResult.0;
-            Some(format!("#{:02X}{:02X}{:02X}", c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF))
+    let dark = unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const DetailState;
+        if !ptr.is_null() {
+            (*ptr).dark
         } else {
-            None
+            crate::platform_win::dwm::is_system_dark_mode()
         }
-    }
+    };
+    crate::platform_win::color_picker::pick_color_modal(hwnd, current, dark)
 }
 
 fn center_on_screen_scaled(w_dip: i32, h_dip: i32, scale: f32) -> (i32, i32) {
