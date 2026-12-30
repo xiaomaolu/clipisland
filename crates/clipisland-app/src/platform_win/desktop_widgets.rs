@@ -82,6 +82,7 @@ const MENU_REFRESH_WEATHER: usize = 0x10B;
 const MENU_EDIT_CONTENT: usize = 0x10C;
 const MENU_ADD_TODO: usize = 0x10D;
 const MENU_ADD_CALENDAR: usize = 0x10E;
+const MENU_MANAGE_NOTES: usize = 0x114;
 
 struct WidgetSurface {
     _factory: ID2D1Factory,
@@ -1025,9 +1026,18 @@ fn show_context_menu(hwnd: HWND) {
             active: false,
         },
     ];
-    let remove_label = format!("删除此{kind_label}");
+    let remove_label = if is_sticky {
+        "从桌面移除（便签仍保留）".to_string()
+    } else {
+        format!("删除此{kind_label}")
+    };
+    let remove_confirm = if is_sticky {
+        "再次点击移出桌面"
+    } else {
+        "再次点击确认删除"
+    };
 
-    let mut entries = Vec::with_capacity(12);
+    let mut entries = Vec::with_capacity(14);
     if is_sticky {
         entries.push(
             MenuEntry::action(MENU_EDIT_CONTENT, "编辑便签内容")
@@ -1036,6 +1046,9 @@ fn show_context_menu(hwnd: HWND) {
         );
         entries.push(
             MenuEntry::action(MENU_ADD_TODO, "新建待办事项").with_icon(KubaiIcon::ListChecks),
+        );
+        entries.push(
+            MenuEntry::action(MENU_MANAGE_NOTES, "管理全部便签…").with_icon(KubaiIcon::FileText),
         );
         entries.push(MenuEntry::Separator);
     }
@@ -1076,7 +1089,7 @@ fn show_context_menu(hwnd: HWND) {
             MenuEntry::action(MENU_REMOVE, &remove_label)
                 .with_icon(KubaiIcon::Trash)
                 .danger()
-                .with_confirm("再次点击确认删除"),
+                .with_confirm(remove_confirm),
         );
     }
 
@@ -1203,6 +1216,9 @@ fn handle_menu_command(id: &str, weather_city: &str, cmd: usize) {
         }
         MENU_SETTINGS => {
             island_window::open_desktop_settings_from_anywhere();
+        }
+        MENU_MANAGE_NOTES => {
+            island_window::open_notes_settings_from_anywhere();
         }
         _ => {}
     }

@@ -292,11 +292,16 @@ impl SqliteStorage {
                 .execute("ALTER TABLE items ADD COLUMN source_process_path TEXT", [])
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
+        crate::notes::init_schema(&self.conn)?;
         Ok(())
     }
 
     pub fn layout(&self) -> &StorageLayout {
         &self.layout
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     /// Creates a backup snapshot and rotates old backups keeping at most 3 (FR-002).
@@ -1672,6 +1677,7 @@ impl SqliteStorage {
             fs::rename(&tmp, &path)?;
             migrated += 1;
         }
+        migrated += self.migrate_notes_encryption(old_privacy, new_privacy)?;
         self.record_audit(
             "migrate_encryption",
             None,
