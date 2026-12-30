@@ -1,4 +1,5 @@
 use crate::desktop_zones::DesktopZonesConfig;
+use crate::file_search::FileSearchConfig;
 use crate::model::Result;
 use crate::popup_blocker::PopupBlockerConfig;
 use crate::widgets::DesktopWidgetsConfig;
@@ -609,6 +610,9 @@ pub struct AppConfig {
     /// Native event-driven Windows popup ad blocker ("弹窗拦截").
     #[serde(default)]
     pub popup_blocker: PopupBlockerConfig,
+    /// Built-in NTFS MFT/USN instant local file search service ("极速文件搜索").
+    #[serde(default)]
+    pub file_search: FileSearchConfig,
 }
 
 impl Default for AppConfig {
@@ -630,6 +634,7 @@ impl Default for AppConfig {
             desktop_widgets: DesktopWidgetsConfig::default(),
             desktop_zones: DesktopZonesConfig::default(),
             popup_blocker: PopupBlockerConfig::default(),
+            file_search: FileSearchConfig::default(),
         }
     }
 }
@@ -667,6 +672,7 @@ impl AppConfig {
         self.desktop_widgets.normalize();
         self.desktop_zones.normalize();
         self.popup_blocker.normalize();
+        self.file_search.normalize();
     }
 
     pub fn load_or_default(path: &Path) -> Self {

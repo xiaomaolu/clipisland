@@ -5,6 +5,7 @@ use clipisland_core::calendar::{
     shift_day, shift_month, today_local_ymd, CalendarDaySummary, DayContextDigest, DayPart,
 };
 use clipisland_core::config::LayoutMode;
+use clipisland_core::file_search::{FileSearchHit, FileSearchStatus};
 use clipisland_core::model::{ClipboardItem, ItemType, ListQuery, SortOrder};
 use clipisland_core::notifications::SystemNotification;
 use clipisland_core::shelf::ShelfItem;
@@ -45,6 +46,7 @@ pub enum IslandView {
     Calendar,
     Notifications,
     Shelf,
+    Files,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -101,7 +103,11 @@ pub enum HoverTarget {
     HeaderClipboard,
     HeaderCalendar,
     HeaderShelf,
+    HeaderFiles,
     HeaderNotifications,
+    FilesEnableBtn,
+    FilesRebuildBtn,
+    FilesRow(usize),
     HeaderPause,
     HeaderBatch,
     HeaderClear,
@@ -817,6 +823,12 @@ pub struct IslandUiModel {
     pub shelf_items: Vec<ShelfItem>,
     pub shelf_selected_index: usize,
     pub shelf_scroll_offset: usize,
+    pub file_search_hits: Vec<FileSearchHit>,
+    pub file_search_selected_index: usize,
+    pub file_search_scroll_offset: usize,
+    pub file_search_seq: u64,
+    pub file_search_elapsed_ms: u32,
+    pub file_search_status: FileSearchStatus,
     pub drop_hover_active: bool,
     pub cal_year: i32,
     pub cal_month: u32,
@@ -889,6 +901,12 @@ impl Default for IslandUiModel {
             shelf_items: Vec::new(),
             shelf_selected_index: 0,
             shelf_scroll_offset: 0,
+            file_search_hits: Vec::new(),
+            file_search_selected_index: 0,
+            file_search_scroll_offset: 0,
+            file_search_seq: 0,
+            file_search_elapsed_ms: 0,
+            file_search_status: FileSearchStatus::default(),
             drop_hover_active: false,
             cal_year: ty,
             cal_month: tm,
@@ -993,6 +1011,11 @@ impl IslandUiModel {
     #[inline]
     pub fn is_shelf_view(&self) -> bool {
         self.active_view == IslandView::Shelf
+    }
+
+    #[inline]
+    pub fn is_files_view(&self) -> bool {
+        self.active_view == IslandView::Files
     }
 
     pub fn cal_day_key(&self) -> String {
@@ -1342,8 +1365,8 @@ impl IslandUiModel {
             }
         } else if self.is_horizontal() {
             base + Self::FILTER_HEIGHT
-        } else if self.is_shelf_view() {
-            // Shelf view shows its status + Drag-All / Clear toolbar and needs no filter strip.
+        } else if self.is_shelf_view() || self.is_files_view() {
+            // Shelf and Files views show their toolbar/search bar and need no filter strip.
             base + Self::TOOLBAR_HEIGHT
         } else {
             base + Self::TOOLBAR_HEIGHT + Self::FILTER_HEIGHT
@@ -1379,6 +1402,11 @@ impl IslandUiModel {
                 self.shelf_selected_index,
                 self.shelf_scroll_offset,
             ),
+            IslandView::Files => (
+                self.file_search_hits.len(),
+                self.file_search_selected_index,
+                self.file_search_scroll_offset,
+            ),
             IslandView::Clipboard | IslandView::Calendar => {
                 (self.items.len(), self.selected_index, self.scroll_offset)
             }
@@ -1401,6 +1429,7 @@ impl IslandUiModel {
         let (len, sel) = match self.active_view {
             IslandView::Notifications => (self.notifications.len(), self.notif_selected_index),
             IslandView::Shelf => (self.shelf_items.len(), self.shelf_selected_index),
+            IslandView::Files => (self.file_search_hits.len(), self.file_search_selected_index),
             IslandView::Clipboard | IslandView::Calendar => (self.items.len(), self.selected_index),
         };
         if len == 0 || sel >= len {
@@ -1899,12 +1928,65 @@ impl IslandUiModel {
         }
     }
 
+    pub fn move_file_search_selection(&mut self, delta: isize) {
+        let len = self.file_search_hits.len();
+        if len == 0 {
+            self.file_search_selected_index = 0;
+            self.file_search_scroll_offset = 0;
+            return;
+        }
+        let next = (self.file_search_selected_index as isize + delta)
+            .clamp(0, len.saturating_sub(1) as isize) as usize;
+        self.file_search_selected_index = next;
+        let vis = self.visible_rows().max(1);
+        if next < self.file_search_scroll_offset {
+            self.file_search_scroll_offset = next;
+        } else if next >= self.file_search_scroll_offset + vis {
+            self.file_search_scroll_offset = next + 1 - vis;
+        }
+        if self.active_view == IslandView::Files {
+            self.sync_scroll_visual_bounds();
+        }
+    }
+
+    pub fn scroll_file_search_by(&mut self, delta: isize) {
+        let max_off = self
+            .file_search_hits
+            .len()
+            .saturating_sub(self.visible_rows().max(1));
+        self.file_search_scroll_offset =
+            (self.file_search_scroll_offset as isize + delta).clamp(0, max_off as isize) as usize;
+        if self.active_view == IslandView::Files {
+            self.sync_scroll_visual_bounds();
+        }
+    }
+
+    pub fn set_file_search_results(&mut self, hits: Vec<FileSearchHit>, elapsed_ms: u32) {
+        self.file_search_hits = hits;
+        self.file_search_elapsed_ms = elapsed_ms;
+        if self.file_search_hits.is_empty() {
+            self.file_search_selected_index = 0;
+            self.file_search_scroll_offset = 0;
+        } else {
+            self.file_search_scroll_offset = self
+                .file_search_scroll_offset
+                .min(self.file_search_hits.len().saturating_sub(self.visible_rows().max(1)));
+            if self.file_search_selected_index >= self.file_search_hits.len() {
+                self.file_search_selected_index = self.file_search_hits.len() - 1;
+            }
+        }
+        if self.active_view == IslandView::Files {
+            self.sync_scroll_visual_bounds();
+        }
+    }
+
     /// Returns the active view's integer target scroll offset for smooth visual scroll interpolation.
     pub fn active_scroll_offset(&self) -> usize {
         match self.active_view {
             IslandView::Clipboard | IslandView::Calendar => self.scroll_offset,
             IslandView::Notifications => self.notif_scroll_offset,
             IslandView::Shelf => self.shelf_scroll_offset,
+            IslandView::Files => self.file_search_scroll_offset,
         }
     }
 
@@ -1914,6 +1996,7 @@ impl IslandUiModel {
             IslandView::Clipboard | IslandView::Calendar => self.items.len(),
             IslandView::Notifications => self.notifications.len(),
             IslandView::Shelf => self.shelf_items.len(),
+            IslandView::Files => self.file_search_hits.len(),
         };
         len.saturating_sub(self.visible_rows().max(1))
     }
@@ -1926,6 +2009,7 @@ impl IslandUiModel {
             IslandView::Clipboard | IslandView::Calendar => self.items.len(),
             IslandView::Notifications => self.notifications.len(),
             IslandView::Shelf => self.shelf_items.len(),
+            IslandView::Files => self.file_search_hits.len(),
         };
         if len == 0 {
             self.anim.scroll_visual = 0.0;
@@ -2208,6 +2292,7 @@ impl IslandUiModel {
             HoverTarget::HeaderClipboard => Some("剪贴板历史"),
             HoverTarget::HeaderCalendar => Some("本地时间轴日历 · 按天/小时回溯"),
             HoverTarget::HeaderShelf => Some("临时文件中转站 · 拖入文件暂存"),
+            HoverTarget::HeaderFiles => Some("全盘极速文件搜索 · 输入关键词秒搜本地文件"),
             HoverTarget::HeaderNotifications => Some("系统消息通知中心"),
             HoverTarget::HeaderPause => Some(if paused {
                 "恢复剪贴板记录"

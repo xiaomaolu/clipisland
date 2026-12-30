@@ -8,8 +8,9 @@ pub use crate::platform_win::messages::{
     WM_SETTINGS_ACTION_APPLY_UPDATE, WM_SETTINGS_ACTION_CHECK_UPDATE,
     WM_SETTINGS_ACTION_CLEAR_EXECUTE, WM_SETTINGS_ACTION_CLEAR_PREVIEW,
     WM_SETTINGS_ACTION_CLEAR_THUMBS, WM_SETTINGS_ACTION_EXPORT_CSV,
-    WM_SETTINGS_ACTION_OPEN_RELEASES, WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY,
-    WM_SETTINGS_ACTION_PICK_POPUP, WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_ACTION_RESET_ZONES,
+    WM_SETTINGS_ACTION_FILE_SEARCH, WM_SETTINGS_ACTION_OPEN_RELEASES,
+    WM_SETTINGS_ACTION_OPEN_TRIGGER_OVERLAY, WM_SETTINGS_ACTION_PICK_POPUP,
+    WM_SETTINGS_ACTION_REBUILD_FTS, WM_SETTINGS_ACTION_RESET_ZONES,
     WM_SETTINGS_ACTION_RESTORE_DESKTOP_ICONS, WM_SETTINGS_ACTION_TEST_NOTIFICATION,
     WM_SETTINGS_APPLIED, WM_SETTINGS_HOTKEY_RECORDING,
 };
@@ -27,6 +28,7 @@ use clipisland_core::config::{
     EDGE_BAR_MAX_HEIGHT, EDGE_BAR_MAX_WIDTH, EDGE_BAR_MIN_HEIGHT, EDGE_BAR_MIN_WIDTH,
 };
 use clipisland_core::desktop_zones::DesktopZonesConfig;
+use clipisland_core::file_search::FileSearchStatus;
 use clipisland_core::model::{
     ClearFilter, ClearPreview, ClearSourceFilter, ClearTimePreset, ClearTypeFilter, PerfSnapshot,
     SourceAppStat,
@@ -200,7 +202,7 @@ fn tab_content_height(tab: SettingsTab) -> f32 {
         SettingsTab::Appearance => 380.0,
         SettingsTab::DesktopWidgets => 560.0,
         SettingsTab::Notes => 520.0,
-        SettingsTab::DesktopZones => 530.0,
+        SettingsTab::DesktopZones => 710.0,
         SettingsTab::Notifications => 490.0,
         SettingsTab::PopupBlocker => 580.0,
         SettingsTab::Storage => 560.0,
@@ -1371,6 +1373,7 @@ struct SettingsState {
     hotkey_status: HotkeyRegistrationStatus,
     update_state: UpdateState,
     notif_status: NotificationListenerStatus,
+    file_search_status: FileSearchStatus,
     perf: PerfSnapshot,
     d2d: Option<SettingsD2d>,
 }
@@ -1514,6 +1517,7 @@ thread_local! {
     static LAST_UPDATED_CONFIG: RefCell<Option<AppConfig>> = const { RefCell::new(None) };
     static LAST_NOTIF_STATUS: RefCell<NotificationListenerStatus> = RefCell::new(NotificationListenerStatus::default());
     static LAST_NOTIF_APPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static LAST_FILE_SEARCH_STATUS: RefCell<FileSearchStatus> = RefCell::new(FileSearchStatus::default());
 }
 
 fn notification_known_apps(cfg: &AppConfig) -> Vec<String> {
@@ -1633,6 +1637,26 @@ pub fn update_notification_status(status: NotificationListenerStatus) {
                 st.notif_status = status;
                 unsafe {
                     let _ = InvalidateRect(st.hwnd, None, false);
+                }
+            }
+        }
+    });
+}
+
+pub fn update_file_search_status(status: FileSearchStatus) {
+    LAST_FILE_SEARCH_STATUS.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = status.clone();
+        }
+    });
+    SETTINGS_WIN.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.file_search_status = status;
+                if st.tab == SettingsTab::DesktopZones {
+                    unsafe {
+                        let _ = InvalidateRect(st.hwnd, None, false);
+                    }
                 }
             }
         }
@@ -1807,6 +1831,7 @@ fn open_settings_internal(
                 st.hotkey_status = hotkey_status;
                 st.update_state = update_state;
                 st.notif_status = LAST_NOTIF_STATUS.with(|s| s.borrow().clone());
+                st.file_search_status = LAST_FILE_SEARCH_STATUS.with(|s| s.borrow().clone());
                 set_interaction(st, SettingsInteraction::Idle);
                 if initial_tab == SettingsTab::Storage {
                     st.clear_snap.feedback = None;
@@ -1931,6 +1956,7 @@ fn open_settings_internal(
                 hotkey_status,
                 update_state,
                 notif_status: LAST_NOTIF_STATUS.with(|s| s.borrow().clone()),
+                file_search_status: LAST_FILE_SEARCH_STATUS.with(|s| s.borrow().clone()),
                 perf,
                 d2d,
             });
@@ -2989,6 +3015,31 @@ unsafe extern "system" fn settings_wnd_proc(
                                     st.config.desktop_zones.clone(),
                                     resolve_dark(&st.config),
                                 ));
+                            }
+                            8 => {
+                                let next = !st.config.file_search.enabled;
+                                st.config.file_search.enabled = next;
+                                changed = true;
+                                let _ = PostMessageW(
+                                    st.owner_hwnd,
+                                    WM_SETTINGS_ACTION_FILE_SEARCH,
+                                    WPARAM(if next { 1 } else { 2 }),
+                                    LPARAM(0),
+                                );
+                            }
+                            9 => {
+                                st.config.file_search.filter_noise =
+                                    !st.config.file_search.filter_noise;
+                                changed = true;
+                            }
+                            10 => {
+                                let action = if st.file_search_status.running { 3 } else { 4 };
+                                let _ = PostMessageW(
+                                    st.owner_hwnd,
+                                    WM_SETTINGS_ACTION_FILE_SEARCH,
+                                    WPARAM(action),
+                                    LPARAM(0),
+                                );
                             }
                             _ => {}
                         },
@@ -4836,6 +4887,51 @@ fn paint_settings(st: &SettingsState) -> bool {
                     "分区与纳入规则",
                     "显隐、排序与自定义扩展名/关键词",
                     "管理",
+                    &b_ink1, &b_ink3, &b_hair, &b_accent,
+                );
+                draw_switch_row(
+                    rt, d2d, cx, cr, 510.0,
+                    "全盘极速文件搜索（内置 NTFS）",
+                    "直接读取 NTFS 主文件表 · 开启/关闭时仅需授权一次",
+                    st.config.file_search.enabled,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+                draw_switch_row(
+                    rt, d2d, cx, cr, 566.0,
+                    "过滤系统与开发噪音目录",
+                    "隐藏 $Recycle.Bin、WinSxS、node_modules、.git 等噪音项",
+                    st.config.file_search.filter_noise,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
+                );
+                let fs_st = &st.file_search_status;
+                let fs_desc = if fs_st.running {
+                    let vols = if fs_st.volumes.is_empty() {
+                        "NTFS".to_string()
+                    } else {
+                        fs_st
+                            .volumes
+                            .iter()
+                            .map(|c| format!("{c}:"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    if fs_st.indexing {
+                        format!("索引中 · {vols} · 已收录 {} 个文件", fs_st.indexed_files)
+                    } else {
+                        format!(
+                            "运行中 · {} 文件 · 卷 {vols} · 约 {:.1} MB",
+                            fs_st.indexed_files,
+                            fs_st.approx_mem_kb as f64 / 1024.0
+                        )
+                    }
+                } else {
+                    "未运行 · 开启上方开关或切至顶部「文件」标签页授权启动".to_string()
+                };
+                draw_value_row(
+                    rt, d2d, cx, cr, 622.0,
+                    "文件索引服务状态",
+                    &fs_desc,
+                    if fs_st.running { "重建索引" } else { "刷新状态" },
                     &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
             }
