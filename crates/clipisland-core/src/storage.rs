@@ -321,38 +321,130 @@ impl SqliteStorage {
     }
 
     /// Inserts or deduplicates a normalized clipboard item (`IStorage::upsert`).
-    /// Deduplication window (FR-001): within `dedup_window_secs`, identical `hash` updates
-    /// `last_used_at` and increments `use_count` instead of creating a duplicate row.
+    /// - Within `dedup_window_secs` (default 30s), identical `hash` updates `last_used_at` and `use_count`.
+    /// - Within a 10-minute copy session (`600_000 ms`), copying identical `hash` from a *different*
+    ///   `source_app` also merges into the existing record, appending the new app to `metadata_json["sources"]`.
     pub fn upsert(
         &mut self,
         norm: NormalizedItem,
         history_cfg: &HistoryConfig,
         privacy: &PrivacyService,
     ) -> Result<(ClipboardItem, bool)> {
+        const CROSS_APP_SESSION_MS: i64 = 600_000;
         let window_ms = (history_cfg.dedup_window_secs * 1000) as i64;
-        let min_ts = norm.created_at.saturating_sub(window_ms);
+        let same_app_min_ts = norm.created_at.saturating_sub(window_ms);
+        let session_min_ts = norm.created_at.saturating_sub(CROSS_APP_SESSION_MS.max(window_ms));
 
-        let existing_id: Option<String> = self
+        let alt_hash: String = match (norm.item_type, norm.full_text.as_deref()) {
+            (ItemType::Text, Some(t)) => crate::normalizer::sha256_hex(b"rich:", t.as_bytes()),
+            (ItemType::Rich, Some(t)) => crate::normalizer::sha256_hex(b"text:", t.as_bytes()),
+            _ => norm.hash.clone(),
+        };
+
+        let candidate: Option<(String, Option<String>, i64, String, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT id FROM items WHERE hash = ?1 AND COALESCE(last_used_at, created_at) >= ?2
-                 ORDER BY created_at DESC LIMIT 1",
-                params![norm.hash, min_ts],
-                |r| r.get(0),
+                "SELECT id, source_app, COALESCE(last_used_at, created_at), metadata_json, rich_ref
+                 FROM items
+                 WHERE hash IN (?1, ?2) AND COALESCE(last_used_at, created_at) >= ?3
+                 ORDER BY COALESCE(last_used_at, created_at) DESC LIMIT 1",
+                params![norm.hash, alt_hash, session_min_ts],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        if let Some(id) = existing_id {
-            self.conn
-                .execute(
-                    "UPDATE items SET last_used_at = ?1, use_count = use_count + 1 WHERE id = ?2",
-                    params![norm.created_at, id],
-                )
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-            self.record_audit("dedup_hit", Some(&id), "{}")?;
-            let item = self.get_by_id(&id)?;
-            return Ok((item, true));
+        if let Some((id, prev_app, prev_ts, prev_meta, prev_rich_ref)) = candidate {
+            let within_strict_window = prev_ts >= same_app_min_ts;
+            let incoming_app = norm.source_app.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let existing_app = prev_app.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let is_different_app = match (incoming_app, existing_app) {
+                (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+                _ => false,
+            };
+
+            if within_strict_window || is_different_app {
+                let merged_meta = merge_dedup_metadata_json(
+                    &prev_meta,
+                    &norm.metadata_json,
+                    existing_app,
+                    incoming_app,
+                );
+                let next_primary_app = existing_app
+                    .map(str::to_string)
+                    .or_else(|| incoming_app.map(str::to_string));
+
+                // If existing record was plain text and incoming copy carries rich HTML/RTF,
+                // upgrade the existing record in-place so rich fidelity is preserved without duplicating!
+                let upgraded_rich = if prev_rich_ref.is_none() {
+                    if let Some((ref ext, ref body)) = norm.rich_content {
+                        let ym = chrono::DateTime::from_timestamp_millis(norm.created_at)
+                            .unwrap_or_else(Utc::now)
+                            .format("%Y-%m")
+                            .to_string();
+                        let month_dir = self.layout.blobs_dir.join(&ym);
+                        fs::create_dir_all(&month_dir)?;
+                        let rel = format!("{ym}/{id}.{ext}");
+                        let bytes = privacy.encrypt_bytes(body.as_bytes())?;
+                        fs::write(self.layout.blobs_dir.join(&rel), bytes)?;
+                        Some(rel)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(rich_rel) = upgraded_rich {
+                    self.conn
+                        .execute(
+                            "UPDATE items
+                             SET type = 'rich',
+                                 hash = ?1,
+                                 rich_ref = ?2,
+                                 size_bytes = MAX(size_bytes, ?3),
+                                 last_used_at = ?4,
+                                 use_count = use_count + 1,
+                                 source_app = COALESCE(source_app, ?5),
+                                 source_process_path = COALESCE(source_process_path, ?6),
+                                 metadata_json = ?7
+                             WHERE id = ?8",
+                            params![
+                                norm.hash,
+                                rich_rel,
+                                norm.size_bytes as i64,
+                                norm.created_at,
+                                next_primary_app,
+                                norm.source_process_path,
+                                merged_meta,
+                                id
+                            ],
+                        )
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                } else {
+                    self.conn
+                        .execute(
+                            "UPDATE items
+                             SET last_used_at = ?1,
+                                 use_count = use_count + 1,
+                                 source_app = COALESCE(source_app, ?2),
+                                 source_process_path = COALESCE(source_process_path, ?3),
+                                 metadata_json = ?4
+                             WHERE id = ?5",
+                            params![
+                                norm.created_at,
+                                next_primary_app,
+                                norm.source_process_path,
+                                merged_meta,
+                                id
+                            ],
+                        )
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                }
+                self.record_audit("dedup_hit", Some(&id), "{}")?;
+                let item = self.get_by_id(&id)?;
+                return Ok((item, true));
+            }
         }
 
         let id = Uuid::new_v4().to_string();
@@ -486,16 +578,18 @@ impl SqliteStorage {
     fn load_files(&self, item_id: &str) -> Result<Vec<FileEntry>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT path, name, size, mtime, exists_flag FROM files WHERE item_id = ?1")
+            .prepare("SELECT path, name, size, mtime FROM files WHERE item_id = ?1")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![item_id], |r| {
+                let path: String = r.get(0)?;
+                let exists = Path::new(&path).exists();
                 Ok(FileEntry {
-                    path: r.get(0)?,
+                    path,
                     name: r.get(1)?,
                     size: r.get::<_, i64>(2)? as u64,
                     mtime: r.get(3)?,
-                    exists: r.get::<_, i32>(4)? != 0,
+                    exists,
                 })
             })
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -505,6 +599,44 @@ impl SqliteStorage {
             out.push(r.map_err(|e| CoreError::Storage(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    /// Returns IDs of unpinned, non-favorite `File` items where every referenced file/directory
+    /// no longer exists on disk.
+    pub fn broken_file_item_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id FROM items WHERE type = 'file' AND pinned = 0 AND favorite = 0",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let mut broken = Vec::new();
+        for id in ids {
+            let entries = self.load_files(&id)?;
+            if !entries.is_empty() && entries.iter().all(|f| !f.exists) {
+                broken.push(id);
+            }
+        }
+        Ok(broken)
+    }
+
+    pub fn count_broken_file_items(&self) -> Result<usize> {
+        Ok(self.broken_file_item_ids()?.len())
+    }
+
+    pub fn delete_broken_file_items(&mut self, secure_delete: bool) -> Result<PruneReport> {
+        let ids = self.broken_file_item_ids()?;
+        if ids.is_empty() {
+            return Ok(PruneReport::default());
+        }
+        self.delete(&ids, secure_delete)
     }
 
     /// Queries items with FTS5 CJK bigram search, category/favorite/time/app filters, and sorting.
@@ -1748,3 +1880,64 @@ fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardItem> {
         files: Vec::new(),
     })
 }
+
+fn merge_dedup_metadata_json(
+    prev_json: &str,
+    incoming_json: &str,
+    existing_primary: Option<&str>,
+    incoming_app: Option<&str>,
+) -> String {
+    let mut base: serde_json::Value =
+        serde_json::from_str(prev_json).unwrap_or_else(|_| serde_json::json!({}));
+    if !base.is_object() {
+        base = serde_json::json!({});
+    }
+    let inc: serde_json::Value =
+        serde_json::from_str(incoming_json).unwrap_or_else(|_| serde_json::json!({}));
+
+    if let Some(obj) = base.as_object_mut() {
+        // 1. Merge unique source apps (up to 6) preserving encounter order
+        let mut sources: Vec<String> = obj
+            .get("sources")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for candidate in [existing_primary, incoming_app].into_iter().flatten() {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty()
+                && !sources.iter().any(|s| s.eq_ignore_ascii_case(trimmed))
+                && sources.len() < 6
+            {
+                sources.push(trimmed.to_string());
+            }
+        }
+        if !sources.is_empty() {
+            obj.insert("sources".to_string(), serde_json::json!(sources));
+        }
+
+        // 2. Keep whichever format_manifest has richer format detail
+        let prev_fmt_len = obj
+            .get("formats")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if let Some(inc_fmts) = inc.get("formats").and_then(|v| v.as_array()) {
+            if inc_fmts.len() > prev_fmt_len {
+                obj.insert(
+                    "formats".to_string(),
+                    serde_json::Value::Array(inc_fmts.clone()),
+                );
+            }
+        }
+    }
+
+    serde_json::to_string(&base).unwrap_or_else(|_| prev_json.to_string())
+}
+

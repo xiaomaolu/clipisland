@@ -1,4 +1,6 @@
-use clipisland_core::model::{CaptureContext, ClipboardPayload};
+use clipisland_core::model::{
+    CaptureContext, CaptureDiagOutcome, ClipboardFormatEntry, ClipboardPayload, CoreError,
+};
 use clipisland_core::{CapturePlan, ClipIslandEngine, PreparedCapture};
 use std::sync::mpsc::{self, Receiver, Sender};
 use image::ImageFormat;
@@ -13,9 +15,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, MAX_PATH, WPARAM};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
+    GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
@@ -38,10 +41,15 @@ struct Request {
 
 type CaptureResult = clipisland_core::model::Result<Option<PreparedCapture>>;
 
+struct WorkerReply {
+    result: CaptureResult,
+    diag_skip: Option<(CaptureDiagOutcome, Option<String>, usize)>,
+}
+
 /// One job at a time. While conversion is busy only the latest unread clipboard is still available.
 pub struct CaptureWorker {
     requests: Sender<Request>,
-    results: Receiver<CaptureResult>,
+    results: Receiver<WorkerReply>,
     busy: bool,
     pending: Option<Request>,
 }
@@ -54,11 +62,47 @@ impl CaptureWorker {
         thread::Builder::new().name("clipboard-capture".into()).spawn(move || {
             let hwnd = HWND(target as *mut _);
             while let Ok(job) = jobs.recv() {
-                let result = match read_current_payload(hwnd, &formats, job.sequence) {
-                    Some(payload) => job.plan.prepare(payload),
-                    None => Ok(None),
+                let src_app = job.plan.source_app().map(str::to_string);
+                let reply = match read_current_payload(hwnd, &formats, job.sequence) {
+                    RawReadOutcome::Ready(payload, manifest) => {
+                        let fmt_cnt = manifest.len();
+                        match job.plan.prepare_with_manifest(payload, manifest) {
+                            Ok(Some(prepared)) => WorkerReply {
+                                result: Ok(Some(prepared)),
+                                diag_skip: None,
+                            },
+                            Ok(None) => WorkerReply {
+                                result: Ok(None),
+                                diag_skip: Some((
+                                    CaptureDiagOutcome::SkippedEmpty,
+                                    src_app,
+                                    fmt_cnt,
+                                )),
+                            },
+                            Err(err) => {
+                                let outcome = match err {
+                                    CoreError::InvalidArgument(_) => {
+                                        CaptureDiagOutcome::SkippedOversize
+                                    }
+                                    _ => CaptureDiagOutcome::DecodeFailed,
+                                };
+                                WorkerReply {
+                                    result: Err(err),
+                                    diag_skip: Some((outcome, src_app, fmt_cnt)),
+                                }
+                            }
+                        }
+                    }
+                    RawReadOutcome::Busy => WorkerReply {
+                        result: Ok(None),
+                        diag_skip: Some((CaptureDiagOutcome::ClipboardBusy, src_app, 0)),
+                    },
+                    RawReadOutcome::SelfOrSuperseded => WorkerReply {
+                        result: Ok(None),
+                        diag_skip: None,
+                    },
                 };
-                if tx.send(result).is_err() {
+                if tx.send(reply).is_err() {
                     break;
                 }
                 unsafe {
@@ -89,15 +133,18 @@ impl CaptureWorker {
         }
     }
 
-    pub fn receive(&mut self, engine: &ClipIslandEngine) -> Option<CaptureResult> {
-        let result = self.results.try_recv().ok()?;
+    pub fn receive(&mut self, engine: &mut ClipIslandEngine) -> Option<CaptureResult> {
+        let reply = self.results.try_recv().ok()?;
         self.busy = false;
+        if let Some((outcome, src_app, fmt_cnt)) = reply.diag_skip {
+            engine.record_capture_diag(outcome, src_app, fmt_cnt);
+        }
         if let Some(job) = self.pending.take() {
             if engine.capture_is_current(&job.plan) {
                 self.busy = self.requests.send(job).is_ok();
             }
         }
-        Some(result)
+        Some(reply.result)
     }
 }
 
@@ -151,17 +198,90 @@ fn open_clipboard_with_retry(hwnd: HWND) -> bool {
     false
 }
 
-/// Reads the current Windows clipboard into a `ClipboardPayload`, skipping self-writes.
-fn read_current_payload(hwnd: HWND, fmts: &ClipboardFormats, sequence: u32) -> Option<ClipboardPayload> {
+enum RawReadOutcome {
+    Ready(ClipboardPayload, Vec<ClipboardFormatEntry>),
+    SelfOrSuperseded,
+    Busy,
+}
+
+fn describe_clipboard_format(fmt: u32, fmts: &ClipboardFormats) -> (String, bool) {
+    match fmt {
+        1 => ("CF_TEXT".to_string(), true),
+        2 => ("CF_BITMAP".to_string(), true),
+        7 => ("CF_OEMTEXT".to_string(), true),
+        8 => ("CF_DIB".to_string(), true),
+        13 => ("CF_UNICODETEXT".to_string(), true),
+        15 => ("CF_HDROP".to_string(), true),
+        17 => ("CF_DIBV5".to_string(), true),
+        f if f != 0 && f == fmts.png => ("PNG".to_string(), true),
+        f if f != 0 && f == fmts.html => ("HTML Format".to_string(), true),
+        f if f != 0 && f == fmts.rtf => ("Rich Text Format".to_string(), true),
+        _ => {
+            let mut buf = [0u16; 96];
+            let len = unsafe { GetClipboardFormatNameW(fmt, &mut buf) };
+            if len > 0 {
+                let name = String::from_utf16_lossy(&buf[..len as usize]);
+                let replayable = name.eq_ignore_ascii_case("PNG")
+                    || name.eq_ignore_ascii_case("HTML Format")
+                    || name.eq_ignore_ascii_case("Rich Text Format");
+                (name, replayable)
+            } else {
+                (format!("CF_{fmt}"), false)
+            }
+        }
+    }
+}
+
+unsafe fn enumerate_live_format_manifest(
+    fmts: &ClipboardFormats,
+    files: Option<&Vec<String>>,
+    png_len: usize,
+    bmp_len: usize,
+    html: Option<&String>,
+    rtf: Option<&String>,
+    plain: Option<&String>,
+) -> Vec<ClipboardFormatEntry> {
+    let mut manifest = Vec::new();
+    let mut cur = EnumClipboardFormats(0);
+    while cur != 0 && manifest.len() < 16 {
+        if cur != fmts.self_write {
+            let (name, replayable) = describe_clipboard_format(cur, fmts);
+            if !manifest.iter().any(|e: &ClipboardFormatEntry| e.name == name) {
+                let bytes = match cur {
+                    13 => plain.map(|s| s.encode_utf16().count() * 2).unwrap_or(0),
+                    15 => files
+                        .map(|fs| fs.iter().map(|p| (p.len() + 1) * 2).sum())
+                        .unwrap_or(0),
+                    2 | 8 | 17 => bmp_len.max(png_len),
+                    f if f == fmts.png => png_len,
+                    f if f == fmts.html => html.map(|s| s.len()).unwrap_or(0),
+                    f if f == fmts.rtf => rtf.map(|s| s.len()).unwrap_or(0),
+                    _ => 0,
+                };
+                manifest.push(ClipboardFormatEntry {
+                    name,
+                    bytes,
+                    replayable,
+                });
+            }
+        }
+        cur = EnumClipboardFormats(cur);
+    }
+    manifest
+}
+
+/// Reads the current Windows clipboard into a `ClipboardPayload` + `format_manifest`, skipping self-writes.
+fn read_current_payload(hwnd: HWND, fmts: &ClipboardFormats, sequence: u32) -> RawReadOutcome {
     if !open_clipboard_with_retry(hwnd) {
-        return None;
+        return RawReadOutcome::Busy;
     }
 
     let mut bmp = None;
-    let mut result = unsafe {
+    let mut outcome = unsafe {
         if GetClipboardSequenceNumber() != sequence
-            || (fmts.self_write != 0 && IsClipboardFormatAvailable(fmts.self_write).is_ok()) {
-            None
+            || (fmts.self_write != 0 && IsClipboardFormatAvailable(fmts.self_write).is_ok())
+        {
+            RawReadOutcome::SelfOrSuperseded
         } else {
             let files = read_hdrop();
             let image_bytes = if files.is_none() {
@@ -177,15 +297,30 @@ fn read_current_payload(hwnd: HWND, fmts: &ClipboardFormats, sequence: u32) -> O
             let rtf = read_utf8_format(fmts.rtf);
             let plain_text = read_unicode_text();
 
-            Some(ClipboardPayload {
-                files,
-                image_bytes,
-                html,
-                rtf,
-                plain_text,
-                context: CaptureContext::default(),
-                captured_at_ms: chrono::Utc::now().timestamp_millis(),
-            })
+            let png_len = image_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
+            let bmp_len = bmp.as_ref().map(|b| b.len()).unwrap_or(0);
+            let manifest = enumerate_live_format_manifest(
+                fmts,
+                files.as_ref(),
+                png_len,
+                bmp_len,
+                html.as_ref(),
+                rtf.as_ref(),
+                plain_text.as_ref(),
+            );
+
+            RawReadOutcome::Ready(
+                ClipboardPayload {
+                    files,
+                    image_bytes,
+                    html,
+                    rtf,
+                    plain_text,
+                    context: CaptureContext::default(),
+                    captured_at_ms: chrono::Utc::now().timestamp_millis(),
+                },
+                manifest,
+            )
         }
     };
 
@@ -193,10 +328,10 @@ fn read_current_payload(hwnd: HWND, fmts: &ClipboardFormats, sequence: u32) -> O
         let _ = CloseClipboard();
     }
     // Decoding may take much longer than copying the bytes. Release the clipboard first.
-    if let (Some(payload), Some(bmp)) = (&mut result, bmp) {
+    if let (RawReadOutcome::Ready(payload, _), Some(bmp)) = (&mut outcome, bmp) {
         payload.image_bytes = bmp_to_png(&bmp);
     }
-    result
+    outcome
 }
 
 /// Writes UTF-16 text (`CF_UNICODETEXT`) to Windows clipboard with self-write marker (FR-005).
