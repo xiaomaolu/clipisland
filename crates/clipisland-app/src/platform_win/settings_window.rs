@@ -7420,7 +7420,7 @@ mod tests {
     fn grouped_sidebar_hits_all_tabs_without_overlap() {
         let (headers, items) = sidebar_layout();
         assert_eq!(headers.len(), 3);
-        assert_eq!(items.len(), 11);
+        assert_eq!(items.len(), ALL_TABS_ORDERED.len());
         for pair in items.windows(2) {
             assert!(pair[1].1.top > pair[0].1.bottom, "sidebar items must not overlap");
         }
