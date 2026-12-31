@@ -108,6 +108,7 @@ pub enum HoverTarget {
     FilesEnableBtn,
     FilesRebuildBtn,
     FilesRow(usize),
+    FileSearchHistory(usize),
     HeaderPause,
     HeaderBatch,
     HeaderClear,
