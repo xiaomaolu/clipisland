@@ -955,14 +955,12 @@ fn handle_pipe_client(
 // Unprivileged UI Client (Zero-Polling Condvar Worker + Named Pipe IPC)
 // ============================================================================
 
-pub fn send_pipe_request(req: &FileSearchRequest) -> Option<FileSearchResponse> {
+fn pipe_exchange(payload: &str) -> Option<FileSearchResponse> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(SEARCH_PIPE_NAME)
         .ok()?;
-    let mut payload = serde_json::to_string(req).ok()?;
-    payload.push('\n');
     file.write_all(payload.as_bytes()).ok()?;
     file.flush().ok()?;
     let mut reader = BufReader::new(file);
@@ -972,6 +970,25 @@ pub fn send_pipe_request(req: &FileSearchRequest) -> Option<FileSearchResponse> 
         return None;
     }
     serde_json::from_str::<FileSearchResponse>(line.trim()).ok()
+}
+
+pub fn send_pipe_request(req: &FileSearchRequest) -> Option<FileSearchResponse> {
+    const ATTEMPTS: usize = 6;
+    const RETRY_DELAY_MS: u64 = 10;
+
+    let mut payload = serde_json::to_string(req).ok()?;
+    payload.push('\n');
+    for attempt in 0..ATTEMPTS {
+        if let Some(response) = pipe_exchange(&payload) {
+            return Some(response);
+        }
+        // The single-instance-sequential pipe server briefly has no listening instance between
+        // clients. Rapid typing can hit that gap; a short retry keeps queries healthy.
+        if attempt + 1 < ATTEMPTS {
+            thread::sleep(Duration::from_millis(RETRY_DELAY_MS));
+        }
+    }
+    None
 }
 
 /// Result delivered asynchronously to the main island UI thread via `WM_FILE_SEARCH_READY`.

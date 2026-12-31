@@ -204,6 +204,12 @@ enum PendingPopupMenu {
     },
     ShelfContext(usize),
     FileSearchContext(usize),
+    FileSearchEnable,
+    FileSearchDisable,
+    FileSearchOpen {
+        path: PathBuf,
+        reveal: bool,
+    },
     NotifContext {
         idx: usize,
         app_name: String,
@@ -1437,46 +1443,117 @@ fn refresh_file_search_view(rt: &mut AppRuntime) {
     client.request_query(seq, query, cfg.max_results, cfg.filter_noise);
 }
 
-fn trigger_enable_file_search(rt: &mut AppRuntime) {
-    let mut next_cfg = rt.engine.config().clone();
-    if !next_cfg.file_search.enabled {
+/// Enables the feature in a short `APP` borrow, then requests UAC/service installation with no
+/// borrow held. `ShellExecuteW("runas")` dispatches nested messages (including mouse-up), so it
+/// must never run inside an `APP.with` closure.
+fn run_file_search_enable_deferred() {
+    let prepared = APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return false;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return false;
+        };
+        let mut next_cfg = rt.engine.config().clone();
+        if next_cfg.file_search.enabled {
+            return true;
+        }
         next_cfg.file_search.enabled = true;
         let protector = WindowsDpapiProtector;
-        let _ = rt.engine.update_config(next_cfg.clone(), &protector);
+        if rt.engine.update_config(next_cfg.clone(), &protector).is_err() {
+            rt.ui.toast_message = Some("保存文件搜索设置失败，请重试".to_string());
+            render_and_present(rt);
+            return false;
+        }
         refresh_settings_config(&next_cfg);
+        true
+    });
+    if !prepared {
+        return;
     }
+
     let launched = file_search_service::request_install_service_elevated();
-    if launched {
-        let client = ensure_file_search_client(rt);
-        client.request_status();
+    APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return;
+        };
+        if launched {
+            let client = ensure_file_search_client(rt);
+            client.request_status();
+            unsafe {
+                let _ = SetTimer(rt.hwnd, TIMER_FILE_SEARCH_PROBE, 1800, None);
+            }
+            rt.ui.toast_message = Some("正在授权并启动全盘文件索引服务…".to_string());
+        } else {
+            rt.ui.toast_message = Some("已取消授权，可在设置中随时开启".to_string());
+        }
+        render_and_present(rt);
+    });
+}
+
+/// Disables the feature and clears its UI state, then requests service removal outside any
+/// `APP` borrow for the same re-entrancy reason as `run_file_search_enable_deferred`.
+fn run_file_search_disable_deferred() {
+    let prepared = APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return false;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return false;
+        };
+        let mut next_cfg = rt.engine.config().clone();
+        if next_cfg.file_search.enabled {
+            next_cfg.file_search.enabled = false;
+            let protector = WindowsDpapiProtector;
+            let _ = rt.engine.update_config(next_cfg.clone(), &protector);
+            refresh_settings_config(&next_cfg);
+        }
+        rt.ui.file_search_hits.clear();
+        rt.ui.file_search_selected_index = 0;
+        rt.ui.file_search_scroll_offset = 0;
+        rt.ui.file_search_status = Default::default();
+        update_file_search_status(rt.ui.file_search_status.clone());
+        true
+    });
+    if !prepared {
+        return;
+    }
+
+    let _ = file_search_service::request_uninstall_service_elevated();
+    APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return;
+        };
         unsafe {
             let _ = SetTimer(rt.hwnd, TIMER_FILE_SEARCH_PROBE, 1800, None);
         }
-        rt.ui.toast_message = Some("正在授权并启动全盘文件索引服务…".to_string());
-    } else {
-        rt.ui.toast_message = Some("已取消授权，可在设置中随时开启".to_string());
-    }
-    render_and_present(rt);
+        render_and_present(rt);
+    });
 }
 
-fn trigger_disable_file_search(rt: &mut AppRuntime) {
-    let mut next_cfg = rt.engine.config().clone();
-    if next_cfg.file_search.enabled {
-        next_cfg.file_search.enabled = false;
-        let protector = WindowsDpapiProtector;
-        let _ = rt.engine.update_config(next_cfg.clone(), &protector);
-        refresh_settings_config(&next_cfg);
+/// Opens/reveals a file-search result after the `APP` borrow is gone. Shell activation can run
+/// slow shell extensions or a DDE/UAC message loop, which previously caused `WM_LBUTTONUP`
+/// to re-enter `APP` and panic.
+fn run_file_search_open_deferred(path: &std::path::Path, reveal: bool) {
+    if reveal {
+        let _ = reveal_in_explorer(path);
+        return;
     }
-    let _ = file_search_service::request_uninstall_service_elevated();
-    rt.ui.file_search_hits.clear();
-    rt.ui.file_search_selected_index = 0;
-    rt.ui.file_search_scroll_offset = 0;
-    rt.ui.file_search_status = Default::default();
-    update_file_search_status(rt.ui.file_search_status.clone());
-    unsafe {
-        let _ = SetTimer(rt.hwnd, TIMER_FILE_SEARCH_PROBE, 1800, None);
-    }
-    render_and_present(rt);
+    let _ = open_shell_path(path);
+    APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        if let Some(ref mut rt) = *borrow {
+            collapse_to_pill(rt);
+        }
+    });
 }
 
 fn restart_results(rt: &mut AppRuntime) {
@@ -2192,6 +2269,11 @@ fn run_pending_popup_menu(menu: PendingPopupMenu) {
         }
         PendingPopupMenu::ShelfContext(idx) => run_shelf_context_menu_deferred(idx),
         PendingPopupMenu::FileSearchContext(idx) => run_file_search_context_menu_deferred(idx),
+        PendingPopupMenu::FileSearchEnable => run_file_search_enable_deferred(),
+        PendingPopupMenu::FileSearchDisable => run_file_search_disable_deferred(),
+        PendingPopupMenu::FileSearchOpen { path, reveal } => {
+            run_file_search_open_deferred(&path, reveal)
+        }
         PendingPopupMenu::NotifContext { idx, app_name } => {
             run_notif_context_menu_deferred(idx, &app_name)
         }
@@ -4385,16 +4467,25 @@ fn run_file_search_context_menu_deferred(idx: usize) {
     }
 
     let path = PathBuf::from(&hit.path);
+    // Shell activation may pump nested messages. Run it with no `APP` borrow held, matching the
+    // deferred handling used for the enable/disable UAC actions.
+    if selected_cmd == CMD_OPEN {
+        let _ = open_shell_path(&path);
+        APP.with(|slot| {
+            if let Some(ref mut rt) = *slot.borrow_mut() {
+                collapse_to_pill(rt);
+            }
+        });
+        return;
+    }
+    if selected_cmd == CMD_REVEAL {
+        let _ = reveal_in_explorer(&path);
+        return;
+    }
+
     APP.with(|slot| {
         if let Some(ref mut rt) = *slot.borrow_mut() {
             match selected_cmd {
-                CMD_OPEN => {
-                    let _ = open_shell_path(&path);
-                    collapse_to_pill(rt);
-                }
-                CMD_REVEAL => {
-                    let _ = reveal_in_explorer(&path);
-                }
                 CMD_COPY_FILE => copy_shelf_paths_to_clipboard(rt, &[path]),
                 CMD_COPY_PATH => {
                     if write_plain_text(rt.hwnd, &rt.formats, &hit.path) {
@@ -5129,12 +5220,17 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETTINGS_ACTION_FILE_SEARCH => {
             let action = wparam.0;
+            let mut pending_file_search_action: Option<PendingPopupMenu> = None;
             APP.with(|slot| {
                 if let Ok(mut guard) = slot.try_borrow_mut() {
                     if let Some(ref mut rt) = *guard {
                         match action {
-                            1 => trigger_enable_file_search(rt),
-                            2 => trigger_disable_file_search(rt),
+                            1 => {
+                                pending_file_search_action = Some(PendingPopupMenu::FileSearchEnable)
+                            }
+                            2 => {
+                                pending_file_search_action = Some(PendingPopupMenu::FileSearchDisable)
+                            }
                             3 => {
                                 let client = ensure_file_search_client(rt);
                                 client.request_rebuild();
@@ -5150,6 +5246,9 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             });
+            if let Some(menu) = pending_file_search_action {
+                run_pending_popup_menu(menu);
+            }
             LRESULT(0)
         }
         WM_FILE_SEARCH_READY => {
@@ -5173,9 +5272,17 @@ unsafe extern "system" fn wnd_proc(
                                     service_running,
                                     ..
                                 } => {
-                                    rt.ui.file_search_status.running = service_running;
                                     if service_running {
+                                        rt.ui.file_search_status.running = true;
                                         rt.ui.file_search_status.indexed_files = indexed_total;
+                                    } else {
+                                        // A single query can lose the race with the service
+                                        // recreating its listening pipe instance. Do not flip the
+                                        // UI to "not running" on that transient failure; ask for
+                                        // an authoritative Status event instead.
+                                        if let Some(client) = rt.file_search.as_ref() {
+                                            client.request_status();
+                                        }
                                     }
                                     latest_status_for_settings =
                                         Some(rt.ui.file_search_status.clone());
@@ -6040,6 +6147,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let mut pending_file_search_action: Option<PendingPopupMenu> = None;
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     if rt.preview_pan_drag.take().is_some() {
@@ -6087,19 +6195,20 @@ unsafe extern "system" fn wnd_proc(
                             DragCandidate::FileSearchItem { idx, .. } => {
                                 if let Some(hit) = rt.ui.file_search_hits.get(idx).cloned() {
                                     rt.ui.file_search_selected_index = idx;
-                                    let path = PathBuf::from(&hit.path);
-                                    if shift {
-                                        let _ = reveal_in_explorer(&path);
-                                    } else {
-                                        let _ = open_shell_path(&path);
-                                        collapse_to_pill(rt);
-                                    }
+                                    pending_file_search_action =
+                                        Some(PendingPopupMenu::FileSearchOpen {
+                                            path: PathBuf::from(&hit.path),
+                                            reveal: shift,
+                                        });
                                 }
                             }
                         }
                     }
                 }
             });
+            if let Some(menu) = pending_file_search_action {
+                run_pending_popup_menu(menu);
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -6704,14 +6813,17 @@ unsafe extern "system" fn wnd_proc(
                                 .cloned()
                             {
                                 let path = PathBuf::from(&hit.path);
-                                if shift {
-                                    let _ = reveal_in_explorer(&path);
-                                } else {
-                                    let _ = open_shell_path(&path);
-                                    collapse_to_pill(rt);
-                                }
+                                pending_popup = Some(PendingPopupMenu::FileSearchOpen {
+                                    path,
+                                    reveal: shift,
+                                });
                             } else if !rt.ui.file_search_status.running {
-                                trigger_enable_file_search(rt);
+                                // Enter opens a selected result; it must never start the elevated
+                                // service installer. Authorization is only requested by an
+                                // explicit click on the "开启" button.
+                                rt.ui.toast_message =
+                                    Some("文件搜索服务未启动，请点击「开启」授权".to_string());
+                                render_and_present(rt);
                             }
                         }
                         return;
@@ -7823,7 +7935,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             HoverTarget::HeaderShelf => switch_view(rt, IslandView::Shelf),
             HoverTarget::HeaderFiles => switch_view(rt, IslandView::Files),
             HoverTarget::HeaderNotifications => switch_view(rt, IslandView::Notifications),
-            HoverTarget::FilesEnableBtn => trigger_enable_file_search(rt),
+            HoverTarget::FilesEnableBtn => return Some(PendingPopupMenu::FileSearchEnable),
             HoverTarget::FilesRebuildBtn => {
                 let client = ensure_file_search_client(rt);
                 client.request_rebuild();
@@ -8057,17 +8169,14 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
     }
     if rt.ui.is_files_view() {
         match hit_test_hover(rt, x, y) {
-            HoverTarget::FilesEnableBtn => trigger_enable_file_search(rt),
+            HoverTarget::FilesEnableBtn => return Some(PendingPopupMenu::FileSearchEnable),
             HoverTarget::FilesRow(idx) => {
                 if let Some(hit) = rt.ui.file_search_hits.get(idx).cloned() {
                     rt.ui.file_search_selected_index = idx;
-                    let path = PathBuf::from(&hit.path);
-                    if is_key_down(VK_SHIFT.0) {
-                        let _ = reveal_in_explorer(&path);
-                    } else {
-                        let _ = open_shell_path(&path);
-                        collapse_to_pill(rt);
-                    }
+                    return Some(PendingPopupMenu::FileSearchOpen {
+                        path: PathBuf::from(&hit.path),
+                        reveal: is_key_down(VK_SHIFT.0),
+                    });
                 }
             }
             _ => {}
