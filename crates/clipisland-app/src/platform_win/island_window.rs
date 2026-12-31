@@ -7178,6 +7178,89 @@ fn hit_test_calendar(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     HoverTarget::None
 }
 
+#[derive(Clone, Copy)]
+struct FileEmptyCardLayout {
+    zone_left: f32,
+    zone_top: f32,
+    zone_w: f32,
+    zone_h: f32,
+    content_top: f32,
+    icon_size: f32,
+    title_h: f32,
+    show_desc: bool,
+    desc_h: f32,
+    gap_icon_title: f32,
+    gap_title_desc: f32,
+    cta_rect: Option<D2D_RECT_F>,
+}
+
+/// Shared geometry for the file-search empty-state card, mirroring the shelf empty state.
+fn file_search_empty_card_layout(
+    ox: f32,
+    ew: f32,
+    list_top: f32,
+    list_bottom: f32,
+    needs_cta: bool,
+) -> FileEmptyCardLayout {
+    let center_x = ox + ew * 0.5;
+    let center_y = (list_top + list_bottom) * 0.5;
+    let avail_h = (list_bottom - list_top).max(80.0);
+    let zone_w = ((ew - 96.0).clamp(240.0, 560.0)).min((ew - 32.0).max(220.0));
+    let max_zone_h = if needs_cta { 196.0 } else { 176.0 };
+    let zone_h = (avail_h - 16.0).clamp(92.0, max_zone_h);
+    let compact = if needs_cta { zone_h < 184.0 } else { zone_h < 150.0 };
+    let icon_size = if compact { 40.0 } else { 48.0 };
+    let title_h = if compact { 21.0 } else { 24.0 };
+    let show_cta = needs_cta && zone_h >= 116.0;
+    let show_desc = if needs_cta { zone_h >= 148.0 } else { zone_h >= 128.0 };
+    let desc_h = if show_desc { if compact { 34.0 } else { 38.0 } } else { 0.0 };
+    let gap_icon_title = if compact { 8.0 } else { 12.0 };
+    let gap_title_desc = if show_desc { if compact { 2.0 } else { 4.0 } } else { 0.0 };
+    let btn_h = if show_cta { 30.0 } else { 0.0 };
+    let gap_before_cta = if show_cta {
+        if show_desc {
+            if compact { 6.0 } else { 8.0 }
+        } else if compact {
+            8.0
+        } else {
+            6.0
+        }
+    } else {
+        0.0
+    };
+    let content_h =
+        icon_size + gap_icon_title + title_h + gap_title_desc + desc_h + gap_before_cta + btn_h;
+    let zone_top = center_y - zone_h * 0.5;
+    let content_top = zone_top + ((zone_h - content_h) * 0.5).max(6.0);
+    let cta_rect = if show_cta {
+        let btn_w = (zone_w - 48.0).clamp(196.0, 232.0);
+        let btn_top =
+            content_top + icon_size + gap_icon_title + title_h + gap_title_desc + desc_h + gap_before_cta;
+        Some(D2D_RECT_F {
+            left: center_x - btn_w * 0.5,
+            top: btn_top,
+            right: center_x + btn_w * 0.5,
+            bottom: btn_top + btn_h,
+        })
+    } else {
+        None
+    };
+    FileEmptyCardLayout {
+        zone_left: center_x - zone_w * 0.5,
+        zone_top,
+        zone_w,
+        zone_h,
+        content_top,
+        icon_size,
+        title_h,
+        show_desc,
+        desc_h,
+        gap_icon_title,
+        gap_title_desc,
+        cta_rect,
+    }
+}
+
 fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     if rt.ui.visibility != IslandVisibility::Expanded || rt.ui.anim.expand_t < 0.85 {
         return HoverTarget::None;
@@ -7435,13 +7518,10 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     }
     if rt.ui.is_files_view() {
         if !rt.ui.file_search_status.running {
-            let mid_x = ew * 0.5;
-            let mid_y = (list_top + list_bottom) * 0.5;
-            if x >= mid_x - 108.0
-                && x <= mid_x + 108.0
-                && y >= mid_y + 22.0
-                && y <= mid_y + 54.0
-            {
+            let layout = file_search_empty_card_layout(0.0, ew, list_top, list_bottom, true);
+            if layout.cta_rect.is_some_and(|r| {
+                x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+            }) {
                 return HoverTarget::FilesEnableBtn;
             }
             return HoverTarget::None;
@@ -10659,92 +10739,112 @@ fn render_and_present(app: &mut AppRuntime) {
                     }
                 }
             } else if app.ui.is_files_view() {
-                if !app.ui.file_search_status.running {
-                    let mid_x = ox + ew * 0.5;
-                    let mid_y = (list_top + list_bot) * 0.5;
-                    draw_search(&rt, mid_x - 8.0, mid_y - 42.0, &b_accent, stroke);
+                let running = app.ui.file_search_status.running;
+                if !running || app.ui.file_search_hits.is_empty() {
+                    let layout = file_search_empty_card_layout(ox, ew, list_top, list_bot, !running);
+                    let center_x = ox + ew * 0.5;
+                    let zone_rect = D2D_RECT_F {
+                        left: layout.zone_left,
+                        top: layout.zone_top,
+                        right: layout.zone_left + layout.zone_w,
+                        bottom: layout.zone_top + layout.zone_h,
+                    };
+                    let zone_rr = D2D1_ROUNDED_RECT {
+                        rect: zone_rect,
+                        radiusX: 18.0,
+                        radiusY: 18.0,
+                    };
+                    rt.FillRoundedRectangle(&zone_rr, &b_card_bg);
+                    rt.DrawRoundedRectangle(
+                        &zone_rr,
+                        &b_card_border,
+                        1.0,
+                        d2d.dash_stroke.as_ref(),
+                    );
+
+                    let icon_left = center_x - layout.icon_size * 0.5;
+                    let icon_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: icon_left,
+                            top: layout.content_top,
+                            right: icon_left + layout.icon_size,
+                            bottom: layout.content_top + layout.icon_size,
+                        },
+                        radiusX: layout.icon_size * 0.34,
+                        radiusY: layout.icon_size * 0.34,
+                    };
+                    rt.FillRoundedRectangle(&icon_rr, &b_accent_soft);
+                    draw_search(
+                        &rt,
+                        center_x - 8.0,
+                        layout.content_top + layout.icon_size * 0.5 - 8.0,
+                        &b_accent,
+                        stroke,
+                    );
+
+                    let (empty_title, empty_desc) = if !running {
+                        (
+                            "内置 NTFS 全盘极速文件搜索",
+                            "直接读取 NTFS 主文件表 · 毫秒级全盘搜索\n后台零轮询 · 结果可直接拖出到微信 / 浏览器",
+                        )
+                    } else if app.ui.search_query.trim().is_empty() {
+                        (
+                            "输入关键词即可全盘秒搜",
+                            "支持多词、后缀与盘符过滤\n示例：季度报告 .pdf · ext:rs · d: 截图",
+                        )
+                    } else {
+                        (
+                            "没有找到匹配的文件",
+                            "可尝试多词空格、.后缀 或盘符如 d:\n按 Esc 清空搜索后重新输入关键词",
+                        )
+                    };
+                    let text_pad = if layout.icon_size < 44.0 { 18.0 } else { 28.0 };
+                    let title_top = layout.content_top + layout.icon_size + layout.gap_icon_title;
                     draw_text(
                         &rt,
-                        &d2d.font_medium,
-                        "内置 NTFS 全盘极速文件搜索",
+                        &d2d.font_empty_title,
+                        empty_title,
                         D2D_RECT_F {
-                            left: ox + 24.0,
-                            top: mid_y - 20.0,
-                            right: ox + ew - 24.0,
-                            bottom: mid_y + 2.0,
+                            left: layout.zone_left + text_pad,
+                            top: title_top,
+                            right: layout.zone_left + layout.zone_w - text_pad,
+                            bottom: title_top + layout.title_h,
                         },
                         &b_c_ink1,
                     );
-                    draw_text(
-                        &rt,
-                        &d2d.font_small_center,
-                        "直接读取 NTFS 主文件表 · 毫秒级全盘搜索 · 后台零轮询",
-                        D2D_RECT_F {
-                            left: ox + 24.0,
-                            top: mid_y + 2.0,
-                            right: ox + ew - 24.0,
-                            bottom: mid_y + 20.0,
-                        },
-                        &b_c_ink3,
-                    );
-                    let btn_r = D2D_RECT_F {
-                        left: mid_x - 108.0,
-                        top: mid_y + 22.0,
-                        right: mid_x + 108.0,
-                        bottom: mid_y + 54.0,
-                    };
-                    let btn_hov = app.ui.hover == HoverTarget::FilesEnableBtn;
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: btn_r,
-                            radiusX: UiRadius::CONTROL,
-                            radiusY: UiRadius::CONTROL,
-                        },
-                        if btn_hov { &b_accent } else { &b_accent_soft },
-                    );
-                    draw_text(
-                        &rt,
-                        &d2d.font_small_center,
-                        "开启全盘极速搜索（需授权一次）",
-                        btn_r,
-                        if btn_hov { &b_white } else { &b_accent },
-                    );
-                } else if app.ui.file_search_hits.is_empty() {
-                    let mid_x = ox + ew * 0.5;
-                    let mid_y = (list_top + list_bot) * 0.5;
-                    draw_search(&rt, mid_x - 8.0, mid_y - 30.0, &b_accent, stroke);
-                    let empty_title = if app.ui.search_query.trim().is_empty() {
-                        format!(
-                            "输入关键词即可全盘秒搜 · 已索引 {} 个文件",
-                            app.ui.file_search_status.indexed_files
-                        )
-                    } else {
-                        "未找到匹配文件 · 可尝试多词空格、.后缀 或盘符如 d:".to_string()
-                    };
-                    draw_text(
-                        &rt,
-                        &d2d.font_medium,
-                        &empty_title,
-                        D2D_RECT_F {
-                            left: ox + 24.0,
-                            top: mid_y - 4.0,
-                            right: ox + ew - 24.0,
-                            bottom: mid_y + 20.0,
-                        },
-                        &b_c_ink2,
-                    );
-                    draw_text(
-                        &rt,
-                        &d2d.font_small_center,
-                        "示例：季度报告 .pdf  |  ext:rs  |  d: 截图  ·  支持直接拖出到微信 / 浏览器",
-                        D2D_RECT_F {
-                            left: ox + 24.0,
-                            top: mid_y + 20.0,
-                            right: ox + ew - 24.0,
-                            bottom: mid_y + 42.0,
-                        },
-                        &b_c_ink3,
-                    );
+                    if layout.show_desc {
+                        let desc_top = title_top + layout.title_h + layout.gap_title_desc;
+                        draw_text(
+                            &rt,
+                            &d2d.font_empty_desc,
+                            empty_desc,
+                            D2D_RECT_F {
+                                left: layout.zone_left + text_pad,
+                                top: desc_top,
+                                right: layout.zone_left + layout.zone_w - text_pad,
+                                bottom: desc_top + layout.desc_h,
+                            },
+                            &b_c_ink3,
+                        );
+                    }
+                    if let Some(btn_r) = layout.cta_rect {
+                        let btn_hov = app.ui.hover == HoverTarget::FilesEnableBtn;
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: btn_r,
+                                radiusX: UiRadius::CONTROL,
+                                radiusY: UiRadius::CONTROL,
+                            },
+                            if btn_hov { &b_accent } else { &b_accent_soft },
+                        );
+                        draw_text(
+                            &rt,
+                            &d2d.font_small_center,
+                            "开启全盘极速搜索（需授权一次）",
+                            btn_r,
+                            if btn_hov { &b_white } else { &b_accent },
+                        );
+                    }
                 } else if horiz {
                     let card_top = list_top + 10.0;
                     let card_bot = list_bot - 12.0;
@@ -13459,5 +13559,53 @@ unsafe fn draw_text_highlighted(
     });
     if !drawn {
         draw_text(rt, fmt, text, rect, base_brush);
+    }
+}
+
+#[cfg(test)]
+mod file_empty_card_tests {
+    use super::*;
+
+    #[test]
+    fn file_empty_card_cta_fits_inside_card_for_common_sizes() {
+        for ew in [320.0_f32, 520.0, 900.0] {
+            for available_h in [116.0_f32, 132.0, 164.0, 200.0, 300.0] {
+                let layout =
+                    file_search_empty_card_layout(0.0, ew, 100.0, 100.0 + available_h, true);
+                let Some(cta) = layout.cta_rect else {
+                    continue;
+                };
+                assert!(
+                    cta.left >= layout.zone_left && cta.right <= layout.zone_left + layout.zone_w,
+                    "CTA must stay inside the card horizontally (ew={ew}, h={available_h})"
+                );
+                assert!(
+                    cta.top >= layout.zone_top && cta.bottom <= layout.zone_top + layout.zone_h,
+                    "CTA must stay inside the card vertically (ew={ew}, h={available_h})"
+                );
+                assert!(
+                    layout.zone_left + layout.zone_w <= ew + 0.01,
+                    "card must stay inside the panel (ew={ew})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn file_empty_card_cta_hidden_when_height_is_tiny_or_running() {
+        let tiny = file_search_empty_card_layout(0.0, 520.0, 100.0, 180.0, true);
+        assert!(tiny.cta_rect.is_none());
+
+        let running = file_search_empty_card_layout(0.0, 520.0, 100.0, 280.0, false);
+        assert!(running.cta_rect.is_none());
+        assert!(running.show_desc);
+    }
+
+    #[test]
+    fn file_empty_card_uses_compact_spacing_in_short_content_area() {
+        let layout = file_search_empty_card_layout(0.0, 900.0, 100.0, 280.0, true);
+        assert!(layout.icon_size < 48.0);
+        assert!(layout.show_desc);
+        assert!(layout.cta_rect.is_some());
     }
 }
