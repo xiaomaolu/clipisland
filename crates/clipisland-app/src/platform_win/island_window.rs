@@ -189,6 +189,8 @@ const TIMER_STARTUP_SHORTCUT_PROMPT: usize = 13;
 const TIMER_IDLE_TRIM: usize = 14;
 const IDLE_TRIM_DELAY_MS: u32 = 45_000;
 const TIMER_FILE_SEARCH_PROBE: usize = 15;
+const TIMER_FILE_SEARCH_DEBOUNCE: usize = 16;
+const FILE_SEARCH_DEBOUNCE_MS: u32 = 45;
 
 /// Deferred Win32 modal popup menus and cross-window focus transfers executed AFTER dropping the
 /// `APP` `RefCell` borrow so nested messages can never cause a `BorrowMutError`.
@@ -338,12 +340,25 @@ impl D2dResources {
     }
 }
 
+#[derive(Clone, Debug)]
+struct FilePreviewInfo {
+    path: String,
+    is_dir: bool,
+    is_image: bool,
+    size_bytes: Option<u64>,
+    modified_label: Option<String>,
+    text_snippet: Option<String>,
+    dir_entries: Vec<(String, bool)>,
+    dir_has_more: bool,
+    error: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 enum DragCandidate {
     ClipboardItem { sx: f32, sy: f32, idx: usize, was_previewed: bool },
     ShelfItem { sx: f32, sy: f32, idx: usize },
     ShelfAll { sx: f32, sy: f32 },
-    FileSearchItem { sx: f32, sy: f32, idx: usize },
+    FileSearchItem { sx: f32, sy: f32, idx: usize, was_previewed: bool },
 }
 
 struct AppRuntime {
@@ -366,6 +381,8 @@ struct AppRuntime {
     shelf: FileShelf,
     shelf_icons: HashMap<PathBuf, ID2D1Bitmap>,
     file_search: Option<FileSearchClient>,
+    file_search_excluded_synced: bool,
+    file_preview_cache: Option<FilePreviewInfo>,
     hotkey_status: HotkeyRegistrationStatus,
     backup: Option<std::thread::JoinHandle<()>>,
     tray: Option<TrayIcon>,
@@ -527,6 +544,8 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             shelf: FileShelf::new(),
             shelf_icons: HashMap::new(),
             file_search: None,
+            file_search_excluded_synced: false,
+            file_preview_cache: None,
             hotkey_status: hk,
             backup: None,
             tray,
@@ -1443,6 +1462,193 @@ fn refresh_file_search_view(rt: &mut AppRuntime) {
     client.request_query(seq, query, cfg.max_results, cfg.filter_noise);
 }
 
+fn schedule_file_search_debounced(rt: &mut AppRuntime) {
+    if rt.ui.search_query.trim().is_empty() {
+        unsafe {
+            let _ = KillTimer(rt.hwnd, TIMER_FILE_SEARCH_DEBOUNCE);
+        }
+        refresh_file_search_view(rt);
+        return;
+    }
+    if !rt.ui.file_search_status.running {
+        ensure_file_search_client(rt).request_status();
+    }
+    unsafe {
+        let _ = SetTimer(
+            rt.hwnd,
+            TIMER_FILE_SEARCH_DEBOUNCE,
+            FILE_SEARCH_DEBOUNCE_MS,
+            None,
+        );
+    }
+}
+
+fn is_previewable_image_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "ico"
+    )
+}
+
+fn is_previewable_text_ext(ext: &str, name_lower: &str) -> bool {
+    matches!(
+        ext,
+        "txt"
+            | "md"
+            | "markdown"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sql"
+            | "sh"
+            | "bash"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "log"
+            | "csv"
+            | "env"
+            | "gitignore"
+            | "editorconfig"
+            | "vue"
+            | "svelte"
+    ) || matches!(
+        name_lower,
+        "readme" | "license" | "makefile" | "dockerfile" | ".gitignore" | ".env"
+    )
+}
+
+fn file_preview_bmp_key(path: &str) -> String {
+    format!("file:{path}")
+}
+
+fn load_file_preview_info(path_str: &str, is_dir_hint: bool) -> FilePreviewInfo {
+    const MAX_PREVIEW_IMG_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_PREVIEW_TEXT_BYTES: u64 = 4096;
+    const MAX_DIR_ENTRIES: usize = 12;
+
+    let path = PathBuf::from(path_str);
+    let mut info = FilePreviewInfo {
+        path: path_str.to_string(),
+        is_dir: is_dir_hint,
+        is_image: false,
+        size_bytes: None,
+        modified_label: None,
+        text_snippet: None,
+        dir_entries: Vec::new(),
+        dir_has_more: false,
+        error: None,
+    };
+
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            info.error = Some(match e.kind() {
+                std::io::ErrorKind::NotFound => "文件已被移动或删除".to_string(),
+                std::io::ErrorKind::PermissionDenied => "无权限读取此项目".to_string(),
+                _ => "无法读取文件详情".to_string(),
+            });
+            return info;
+        }
+    };
+
+    info.is_dir = meta.is_dir();
+    if let Ok(modified) = meta.modified() {
+        let dt: chrono::DateTime<chrono::Local> = modified.into();
+        info.modified_label = Some(dt.format("%Y-%m-%d %H:%M").to_string());
+    }
+
+    if info.is_dir {
+        if let Ok(rd) = std::fs::read_dir(&path) {
+            let mut entries: Vec<(String, bool)> = Vec::new();
+            for entry in rd.flatten() {
+                if entries.len() >= MAX_DIR_ENTRIES {
+                    info.dir_has_more = true;
+                    break;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let child_is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                entries.push((name, child_is_dir));
+            }
+            entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+            info.dir_entries = entries;
+        } else {
+            info.error = Some("无权限列出目录内容".to_string());
+        }
+        return info;
+    }
+
+    let len = meta.len();
+    info.size_bytes = Some(len);
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let name_lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if is_previewable_image_ext(&ext) && len > 0 && len <= MAX_PREVIEW_IMG_BYTES {
+        info.is_image = true;
+        return info;
+    }
+
+    if is_previewable_text_ext(&ext, &name_lower) && len > 0 {
+        if let Ok(file) = std::fs::File::open(&path) {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if file.take(MAX_PREVIEW_TEXT_BYTES).read_to_end(&mut buf).is_ok()
+                && !buf.is_empty()
+                && !buf.contains(&0)
+            {
+                let raw = String::from_utf8_lossy(&buf).replace("\r\n", "\n");
+                let mut snippet: String = raw.lines().take(20).collect::<Vec<_>>().join("\n");
+                if snippet.chars().count() > 1200 {
+                    snippet = snippet.chars().take(1200).collect();
+                    snippet.push('…');
+                } else if len > MAX_PREVIEW_TEXT_BYTES || raw.lines().count() > 20 {
+                    snippet.push_str("\n…");
+                }
+                if !snippet.trim().is_empty() {
+                    info.text_snippet = Some(snippet);
+                }
+            }
+        }
+    }
+
+    info
+}
+
 /// Enables the feature in a short `APP` borrow, then requests UAC/service installation with no
 /// borrow held. `ShellExecuteW("runas")` dispatches nested messages (including mouse-up), so it
 /// must never run inside an `APP.with` closure.
@@ -1515,6 +1721,8 @@ fn run_file_search_disable_deferred() {
         rt.ui.file_search_selected_index = 0;
         rt.ui.file_search_scroll_offset = 0;
         rt.ui.file_search_status = Default::default();
+        rt.file_preview_cache = None;
+        rt.file_search_excluded_synced = false;
         update_file_search_status(rt.ui.file_search_status.clone());
         true
     });
@@ -1578,7 +1786,8 @@ fn restart_results(rt: &mut AppRuntime) {
             rt.ui.file_search_selected_index = 0;
             rt.ui.file_search_scroll_offset = 0;
             rt.ui.anim.sel_y_initialized = false;
-            refresh_file_search_view(rt);
+            rt.file_preview_cache = None;
+            schedule_file_search_debounced(rt);
         }
         IslandView::Clipboard | IslandView::Calendar => {
             rt.ui.reset_results();
@@ -1630,6 +1839,44 @@ fn refresh_preview_data(rt: &mut AppRuntime) {
     if !rt.ui.preview_open {
         rt.ui.preview_text = None;
         rt.ui.preview_img_dims = None;
+        rt.file_preview_cache = None;
+        return;
+    }
+    if rt.ui.is_files_view() {
+        rt.ui.preview_text = None;
+        rt.ui.preview_img_dims = None;
+        let Some(hit) = rt.ui.selected_file_hit().cloned() else {
+            rt.file_preview_cache = None;
+            return;
+        };
+        let needs_load = rt
+            .file_preview_cache
+            .as_ref()
+            .map(|c| c.path.as_str())
+            != Some(hit.path.as_str());
+        if needs_load {
+            let info = load_file_preview_info(&hit.path, hit.is_dir);
+            if info.is_image {
+                let key = file_preview_bmp_key(&info.path);
+                if rt.preview_bitmaps.get_cached(&key).is_none() {
+                    let img_path = PathBuf::from(&info.path);
+                    rt.preview_decoder.request(&key, || {
+                        let len = std::fs::metadata(&img_path).ok()?.len();
+                        if len == 0 || len > 8 * 1024 * 1024 {
+                            return None;
+                        }
+                        std::fs::read(&img_path).ok()
+                    });
+                }
+            }
+            rt.file_preview_cache = Some(info);
+        }
+        return;
+    }
+    if rt.ui.is_notifications_view() {
+        rt.ui.preview_text = None;
+        rt.ui.preview_img_dims = None;
+        rt.file_preview_cache = None;
         return;
     }
     let Some(item) = rt.ui.preview_item().cloned() else {
@@ -2065,6 +2312,7 @@ fn collapse_to_pill(rt: &mut AppRuntime) {
     rt.ui.wheel_accum = 0;
     unsafe {
         let _ = KillTimer(rt.hwnd, TIMER_TOOLTIP);
+        let _ = KillTimer(rt.hwnd, TIMER_FILE_SEARCH_DEBOUNCE);
     }
     rt.ui.visibility = IslandVisibility::Pill;
     sync_cursor_band_filter(rt);
@@ -2075,6 +2323,7 @@ fn collapse_to_pill(rt: &mut AppRuntime) {
     rt.ui.search_clear();
     rt.ui.preview_text = None;
     rt.ui.preview_img_dims = None;
+    rt.file_preview_cache = None;
     let instant = rt.ui.low_power || !rt.engine.config().performance.animations_enabled;
     if instant {
         rt.ui.anim.expand_t = 0.0;
@@ -4931,59 +5180,73 @@ unsafe extern "system" fn wnd_proc(
             if let Some(next_cfg) = take_updated_config() {
                 let mut synced_cfg: Option<AppConfig> = None;
                 APP.with(|slot| {
-                    if let Some(ref mut rt) = *slot.borrow_mut() {
-                        let protector = WindowsDpapiProtector;
-                        let change_autostart = next_cfg.autostart != rt.engine.config().autostart;
-                        let change_hotkey = next_cfg.hotkey.open != rt.engine.config().hotkey.open
-                            || next_cfg.hotkey.pause != rt.engine.config().hotkey.pause;
-                        if rt.engine.update_config(next_cfg.clone(), &protector).is_ok() {
-                            if change_autostart {
-                                let _ = set_autostart(next_cfg.autostart);
-                            }
-                            if change_hotkey {
-                                let hk = register_configured_hotkeys(hwnd, &next_cfg.hotkey);
-                                rt.hotkey_status = hk;
-                                update_hotkey_status(hk);
-                                if !hk.open_registered || !hk.pause_registered {
-                                    rt.engine.record_error("HOTKEY_CONFLICT");
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ref mut rt) = *guard {
+                            let protector = WindowsDpapiProtector;
+                            let change_autostart = next_cfg.autostart != rt.engine.config().autostart;
+                            let change_hotkey = next_cfg.hotkey.open != rt.engine.config().hotkey.open
+                                || next_cfg.hotkey.pause != rt.engine.config().hotkey.pause
+                                || next_cfg.hotkey.file_search != rt.engine.config().hotkey.file_search;
+                            let change_excluded_drives = next_cfg.file_search.excluded_drives
+                                != rt.engine.config().file_search.excluded_drives;
+                            if rt.engine.update_config(next_cfg.clone(), &protector).is_ok() {
+                                if change_autostart {
+                                    let _ = set_autostart(next_cfg.autostart);
                                 }
+                                if change_hotkey {
+                                    let hk = register_configured_hotkeys(hwnd, &next_cfg.hotkey);
+                                    rt.hotkey_status = hk;
+                                    update_hotkey_status(hk);
+                                    if !hk.open_registered || !hk.pause_registered {
+                                        rt.engine.record_error("HOTKEY_CONFLICT");
+                                    }
+                                }
+                                if change_excluded_drives {
+                                    let excluded = next_cfg.file_search.excluded_drives.clone();
+                                    rt.file_search_excluded_synced = true;
+                                    ensure_file_search_client(rt)
+                                        .request_set_excluded_drives(excluded);
+                                    if rt.ui.is_files_view() && !rt.ui.search_query.trim().is_empty() {
+                                        schedule_file_search_debounced(rt);
+                                    }
+                                }
+                                rt.trigger.update_config(next_cfg.trigger.clone());
+                                rt.ui.revealed_sensitive.clear();
+                                rt.ui.anim.cue_target = 0.0;
+                                rt.ui.anim.dwell_progress = 0.0;
+                                rt.ui.anim.pill_hover_target = 0.0;
+                                rt.ui.dark_mode = resolve_dark(&next_cfg);
+                                rt.ui.bg_opacity_percent = next_cfg.appearance.bg_opacity_percent;
+                                rt.ui.layout_mode = next_cfg.appearance.layout_mode;
+                                rt.ui.low_power = next_cfg.performance.low_power;
+                                sync_notification_watcher(rt);
+                                let live_cfg = rt.engine.config().clone();
+                                rt.popup_blocker.update_config(&live_cfg.popup_blocker);
+                                refresh_settings_config(&live_cfg);
+                                sync_notes_view_if_open(rt, None);
+                                configure_net_monitor(rt);
+                                synced_cfg = Some(live_cfg);
+                                rt.ui.scroll_offset = 0;
+                                rt.ui.anim.sel_y_initialized = false;
+                                if rt.ui.visibility == IslandVisibility::Expanded {
+                                    set_caret_timer_active(rt, true);
+                                }
+                                rt.thumb_bitmaps.clear();
+                                rt.preview_bitmaps.clear();
+                                rt.preview_decoder.clear_in_flight();
+                                refresh_list(rt);
+                                refresh_notifications_view(rt);
+                                refresh_shelf_view(rt);
+                                let _ = refresh_pill_live_telemetry(rt);
+                                render_and_present(rt);
+                                sync_window_visibility_and_passthrough(rt);
+                                if rt.trigger_overlay_open {
+                                    sync_trigger_overlay(next_cfg.trigger.clone(), rt.ui.dark_mode);
+                                }
+                            } else {
+                                rt.engine.record_error("CONFIG_SAVE_FAILED");
+                                restore_settings(rt.engine.config());
                             }
-                            rt.trigger.update_config(next_cfg.trigger.clone());
-                            rt.ui.revealed_sensitive.clear();
-                            rt.ui.anim.cue_target = 0.0;
-                            rt.ui.anim.dwell_progress = 0.0;
-                            rt.ui.anim.pill_hover_target = 0.0;
-                            rt.ui.dark_mode = resolve_dark(&next_cfg);
-                            rt.ui.bg_opacity_percent = next_cfg.appearance.bg_opacity_percent;
-                            rt.ui.layout_mode = next_cfg.appearance.layout_mode;
-                            rt.ui.low_power = next_cfg.performance.low_power;
-                            sync_notification_watcher(rt);
-                            let live_cfg = rt.engine.config().clone();
-                            rt.popup_blocker.update_config(&live_cfg.popup_blocker);
-                            refresh_settings_config(&live_cfg);
-                            sync_notes_view_if_open(rt, None);
-                            configure_net_monitor(rt);
-                            synced_cfg = Some(live_cfg);
-                            rt.ui.scroll_offset = 0;
-                            rt.ui.anim.sel_y_initialized = false;
-                            if rt.ui.visibility == IslandVisibility::Expanded {
-                                set_caret_timer_active(rt, true);
-                            }
-                            rt.thumb_bitmaps.clear();
-                            rt.preview_bitmaps.clear();
-                            rt.preview_decoder.clear_in_flight();
-                            refresh_list(rt);
-                            refresh_notifications_view(rt);
-                            refresh_shelf_view(rt);
-                            let _ = refresh_pill_live_telemetry(rt);
-                            render_and_present(rt);
-                            sync_window_visibility_and_passthrough(rt);
-                            if rt.trigger_overlay_open {
-                                sync_trigger_overlay(next_cfg.trigger.clone(), rt.ui.dark_mode);
-                            }
-                        } else {
-                            rt.engine.record_error("CONFIG_SAVE_FAILED");
-                            restore_settings(rt.engine.config());
                         }
                     }
                 });
@@ -5288,6 +5551,14 @@ unsafe extern "system" fn wnd_proc(
                                         Some(rt.ui.file_search_status.clone());
                                     if seq == rt.ui.file_search_seq {
                                         rt.ui.set_file_search_results(hits, elapsed_ms);
+                                        if rt.ui.preview_open && rt.ui.is_files_view() {
+                                            if rt.ui.file_search_hits.is_empty() {
+                                                rt.ui.preview_open = false;
+                                                rt.file_preview_cache = None;
+                                            } else {
+                                                refresh_preview_data(rt);
+                                            }
+                                        }
                                         changed = true;
                                     }
                                 }
@@ -5297,6 +5568,17 @@ unsafe extern "system" fn wnd_proc(
                                     rt.ui.file_search_status = st.clone();
                                     latest_status_for_settings = Some(st);
                                     changed = true;
+                                    if now_running && !rt.file_search_excluded_synced {
+                                        rt.file_search_excluded_synced = true;
+                                        let excluded =
+                                            rt.engine.config().file_search.excluded_drives.clone();
+                                        if !excluded.is_empty() {
+                                            ensure_file_search_client(rt)
+                                                .request_set_excluded_drives(excluded);
+                                        }
+                                    } else if !now_running {
+                                        rt.file_search_excluded_synced = false;
+                                    }
                                     if !was_running
                                         && now_running
                                         && rt.ui.is_files_view()
@@ -5706,6 +5988,11 @@ unsafe extern "system" fn wnd_proc(
                         let _ = KillTimer(hwnd, TIMER_FILE_SEARCH_PROBE);
                         let client = ensure_file_search_client(rt);
                         client.request_status();
+                    } else if id == TIMER_FILE_SEARCH_DEBOUNCE {
+                        let _ = KillTimer(hwnd, TIMER_FILE_SEARCH_DEBOUNCE);
+                        if rt.ui.is_files_view() {
+                            refresh_file_search_view(rt);
+                        }
                     } else if id == TIMER_BACKUP {
                         if rt.backup.as_ref().is_none_or(|task| task.is_finished()) {
                             let layout = StorageLayout::new(rt.engine.config().resolve_data_dir());
@@ -6049,11 +6336,14 @@ unsafe extern "system" fn wnd_proc(
                                 return;
                             }
                             HoverTarget::FilesRow(idx) if idx < rt.ui.file_search_hits.len() => {
+                                let was_previewed =
+                                    rt.ui.preview_open && rt.ui.file_search_selected_index == idx;
                                 rt.ui.file_search_selected_index = idx;
                                 rt.drag_candidate = Some(DragCandidate::FileSearchItem {
                                     sx: px,
                                     sy: y,
                                     idx,
+                                    was_previewed,
                                 });
                                 SetCapture(hwnd);
                                 ensure_anim_timer(rt);
@@ -6074,82 +6364,105 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONDBLCLK => {
             let (x, y) = to_panel_coords(hwnd, lparam);
+            let mut pending_file_search_action: Option<PendingPopupMenu> = None;
             APP.with(|slot| {
-                if let Some(ref mut rt) = *slot.borrow_mut() {
-                    let px = to_island_local_x(rt, x);
-                    if rt.drag_candidate.take().is_some() {
-                        let _ = ReleaseCapture();
-                    }
-                    if rt.preview_pan_drag.take().is_some() {
-                        rt.ui.preview_panning = false;
-                        let _ = ReleaseCapture();
-                    }
-                    if rt.ui.visibility != IslandVisibility::Expanded {
-                        return;
-                    }
-                    match hit_test_hover(rt, px, y) {
-                        HoverTarget::Row(idx)
-                            if idx < rt.ui.items.len()
-                                && !rt.ui.batch_mode
-                                && !is_key_down(VK_CONTROL.0) =>
-                        {
-                            // Double-click on any clipboard row copies/pastes directly!
-                            rt.ui.selected_index = idx;
-                            copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut rt) = *guard {
+                        let px = to_island_local_x(rt, x);
+                        if rt.drag_candidate.take().is_some() {
+                            let _ = ReleaseCapture();
                         }
-                        HoverTarget::NotifRow(idx) => {
-                            if let Some(notif) = rt.ui.notifications.get(idx).cloned() {
-                                rt.ui.notif_selected_index = idx;
-                                if notif.can_activate_source() && !is_key_down(VK_SHIFT.0) {
-                                    rt.notif_feed.mark_read_ids(&notif.effective_ids());
-                                    refresh_notifications_view(rt);
-                                    collapse_to_pill(rt);
-                                    let _ = activate_notification_window(&notif);
-                                } else {
-                                    copy_notification_item(
-                                        rt,
-                                        &notif,
-                                        notif.otp_code.is_some() && !is_key_down(VK_SHIFT.0),
-                                    );
+                        if rt.preview_pan_drag.take().is_some() {
+                            rt.ui.preview_panning = false;
+                            let _ = ReleaseCapture();
+                        }
+                        if rt.ui.visibility != IslandVisibility::Expanded {
+                            return;
+                        }
+                        match hit_test_hover(rt, px, y) {
+                            HoverTarget::Row(idx)
+                                if idx < rt.ui.items.len()
+                                    && !rt.ui.batch_mode
+                                    && !is_key_down(VK_CONTROL.0) =>
+                            {
+                                // Double-click on any clipboard row copies/pastes directly!
+                                rt.ui.selected_index = idx;
+                                copy_selected_item(rt, is_key_down(VK_SHIFT.0));
+                            }
+                            HoverTarget::NotifRow(idx) => {
+                                if let Some(notif) = rt.ui.notifications.get(idx).cloned() {
+                                    rt.ui.notif_selected_index = idx;
+                                    if notif.can_activate_source() && !is_key_down(VK_SHIFT.0) {
+                                        rt.notif_feed.mark_read_ids(&notif.effective_ids());
+                                        refresh_notifications_view(rt);
+                                        collapse_to_pill(rt);
+                                        let _ = activate_notification_window(&notif);
+                                    } else {
+                                        copy_notification_item(
+                                            rt,
+                                            &notif,
+                                            notif.otp_code.is_some() && !is_key_down(VK_SHIFT.0),
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        HoverTarget::PreviewBody
-                            if rt
-                                .ui
-                                .preview_item()
-                                .is_some_and(|i| i.item_type == ItemType::Image && !is_sensitive_locked(rt, i)) =>
-                        {
-                            // Double-click on zoomed/panned image resets smoothly to 100%;
-                            // double-click at 100% zooms into 200% anchored at the cursor!
-                            if (rt.ui.preview_zoom - 1.0).abs() > 0.02
-                                || rt.ui.preview_pan_x.abs() > 0.5
-                                || rt.ui.preview_pan_y.abs() > 0.5
-                            {
-                                rt.ui.reset_zoom_and_pan();
-                            } else if let Some(((img_l, img_t, img_w, img_h), (eff_w, eff_h))) =
-                                preview_image_viewport_and_eff_dims(rt)
-                            {
-                                let rel_x =
-                                    (px - (img_l + img_w * 0.5)).clamp(-img_w * 0.5, img_w * 0.5);
-                                let rel_y =
-                                    (y - (img_t + img_h * 0.5)).clamp(-img_h * 0.5, img_h * 0.5);
-                                rt.ui
-                                    .zoom_preview_around(rel_x, rel_y, 2.0, img_w, img_h, eff_w, eff_h);
+                            HoverTarget::FilesRow(idx) => {
+                                if let Some(hit) = rt.ui.file_search_hits.get(idx).cloned() {
+                                    rt.ui.file_search_selected_index = idx;
+                                    pending_file_search_action =
+                                        Some(PendingPopupMenu::FileSearchOpen {
+                                            path: PathBuf::from(&hit.path),
+                                            reveal: is_key_down(VK_SHIFT.0),
+                                        });
+                                }
                             }
-                            ensure_anim_timer(rt);
-                            render_and_present(rt);
+                            HoverTarget::PreviewBody
+                                if !rt.ui.is_notifications_view()
+                                    && !rt.ui.is_files_view()
+                                    && rt
+                                        .ui
+                                        .preview_item()
+                                        .is_some_and(|i| {
+                                            i.item_type == ItemType::Image
+                                                && !is_sensitive_locked(rt, i)
+                                        }) =>
+                            {
+                                // Double-click on zoomed/panned image resets smoothly to 100%;
+                                // double-click at 100% zooms into 200% anchored at the cursor!
+                                if (rt.ui.preview_zoom - 1.0).abs() > 0.02
+                                    || rt.ui.preview_pan_x.abs() > 0.5
+                                    || rt.ui.preview_pan_y.abs() > 0.5
+                                {
+                                    rt.ui.reset_zoom_and_pan();
+                                } else if let Some(((img_l, img_t, img_w, img_h), (eff_w, eff_h))) =
+                                    preview_image_viewport_and_eff_dims(rt)
+                                {
+                                    let rel_x = (px - (img_l + img_w * 0.5))
+                                        .clamp(-img_w * 0.5, img_w * 0.5);
+                                    let rel_y = (y - (img_t + img_h * 0.5))
+                                        .clamp(-img_h * 0.5, img_h * 0.5);
+                                    rt.ui.zoom_preview_around(
+                                        rel_x, rel_y, 2.0, img_w, img_h, eff_w, eff_h,
+                                    );
+                                }
+                                ensure_anim_timer(rt);
+                                render_and_present(rt);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             });
+            if let Some(menu) = pending_file_search_action {
+                run_pending_popup_menu(menu);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let mut pending_file_search_action: Option<PendingPopupMenu> = None;
             APP.with(|slot| {
-                if let Some(ref mut rt) = *slot.borrow_mut() {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut rt) = *guard {
                     if rt.preview_pan_drag.take().is_some() {
                         rt.ui.preview_panning = false;
                         let _ = ReleaseCapture();
@@ -6192,17 +6505,26 @@ unsafe extern "system" fn wnd_proc(
                                 let paths = rt.shelf.existing_paths();
                                 copy_shelf_paths_to_clipboard(rt, &paths);
                             }
-                            DragCandidate::FileSearchItem { idx, .. } => {
+                            DragCandidate::FileSearchItem {
+                                idx,
+                                was_previewed,
+                                ..
+                            } => {
                                 if let Some(hit) = rt.ui.file_search_hits.get(idx).cloned() {
                                     rt.ui.file_search_selected_index = idx;
-                                    pending_file_search_action =
-                                        Some(PendingPopupMenu::FileSearchOpen {
-                                            path: PathBuf::from(&hit.path),
-                                            reveal: shift,
-                                        });
+                                    if !shift && !rt.ui.is_horizontal() {
+                                        set_preview_open(rt, !was_previewed);
+                                    } else {
+                                        pending_file_search_action =
+                                            Some(PendingPopupMenu::FileSearchOpen {
+                                                path: PathBuf::from(&hit.path),
+                                                reveal: shift,
+                                            });
+                                    }
                                 }
                             }
                         }
+                    }
                     }
                 }
             });
@@ -6783,7 +7105,9 @@ unsafe extern "system" fn wnd_proc(
 
                     if rt.ui.is_files_view() {
                         if vk == VK_ESCAPE.0 {
-                            if !rt.ui.search_query.is_empty() {
+                            if rt.ui.preview_open {
+                                set_preview_open(rt, false);
+                            } else if !rt.ui.search_query.is_empty() {
                                 rt.ui.search_clear();
                                 rt.ui.caret_visible = true;
                                 restart_results(rt);
@@ -6799,10 +7123,16 @@ unsafe extern "system" fn wnd_proc(
                             }
                         } else if vk == VK_DOWN.0 || vk == VK_RIGHT.0 {
                             rt.ui.move_file_search_selection(1);
+                            if rt.ui.preview_open {
+                                refresh_preview_data(rt);
+                            }
                             ensure_anim_timer(rt);
                             render_and_present(rt);
                         } else if vk == VK_UP.0 || vk == VK_LEFT.0 {
                             rt.ui.move_file_search_selection(-1);
+                            if rt.ui.preview_open {
+                                refresh_preview_data(rt);
+                            }
                             ensure_anim_timer(rt);
                             render_and_present(rt);
                         } else if vk == VK_RETURN.0 {
@@ -7588,6 +7918,64 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     }
 
     // 4. Content area: Notifications OR Shelf OR Clipboard (Horizontal 4-Card Shelf OR Vertical List Rows)
+    // Preview popover hit-testing (checked before view-specific content early returns so
+    // Notifications and Files preview popovers always receive hover/click events).
+    let (px, py, pw, ph) = rt.ui.visual_preview_rect_logical();
+    if rt.ui.preview_open && x >= px && x <= px + pw && y >= py && y <= py + ph {
+        let ly = y - py;
+        let lx = x - px;
+        if rt.ui.is_notifications_view() || rt.ui.is_files_view() {
+            if ly < IslandUiModel::HEADER_HEIGHT && lx >= pw - 38.0 {
+                return HoverTarget::PreviewClose;
+            }
+            if ly >= ph - 44.0 {
+                if lx >= pw - 96.0 {
+                    return HoverTarget::PreviewCopyPrimary;
+                }
+                if lx >= 14.0 && lx <= 136.0 {
+                    return HoverTarget::PreviewCopySecondary;
+                }
+            }
+            return HoverTarget::PreviewBody;
+        }
+        if let Some(item) = rt.ui.preview_item() {
+            let locked = is_sensitive_locked(rt, item);
+            if item.item_type == ItemType::Image && !locked {
+                // Floating close pill at top-right (26×26, 8px inset)
+                if lx >= pw - 36.0 && lx <= pw - 6.0 && ly >= 6.0 && ly <= 36.0 {
+                    return HoverTarget::PreviewClose;
+                }
+                // Sleek 38px bottom action bar
+                if ly >= ph - IslandUiModel::PREVIEW_IMG_FOOTER_H {
+                    if lx >= pw - 68.0 {
+                        return HoverTarget::PreviewCopyPrimary;
+                    }
+                    if lx >= pw - 144.0 && lx < pw - 70.0 {
+                        return HoverTarget::PreviewCopySecondary;
+                    }
+                }
+                return HoverTarget::PreviewBody;
+            }
+
+            if ly < IslandUiModel::HEADER_HEIGHT && lx >= pw - 38.0 {
+                return HoverTarget::PreviewClose;
+            }
+            let reveal_top = (ph * 0.45).clamp(140.0, 200.0);
+            if locked && ly >= reveal_top && ly <= reveal_top + 44.0 {
+                return HoverTarget::PreviewReveal;
+            }
+            if ly >= ph - 44.0 {
+                if lx >= pw - 96.0 {
+                    return HoverTarget::PreviewCopyPrimary;
+                }
+                if lx >= 14.0 && lx <= 136.0 {
+                    return HoverTarget::PreviewCopySecondary;
+                }
+            }
+        }
+        return HoverTarget::PreviewBody;
+    }
+
     let list_top = rt.ui.list_top_y(paused, fs);
     let list_bottom = eh - IslandUiModel::FOOTER_HEIGHT;
     if rt.ui.is_shelf_view() {
@@ -7759,63 +8147,6 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
             }
             return HoverTarget::Row(idx);
         }
-    }
-
-    // 5. Preview popover hit-testing (Notifications expand/detail OR Adaptive Image Lightbox OR non-image preview)
-    let (px, py, pw, ph) = rt.ui.visual_preview_rect_logical();
-    if rt.ui.preview_open && x >= px && x <= px + pw && y >= py && y <= py + ph {
-        let ly = y - py;
-        let lx = x - px;
-        if rt.ui.is_notifications_view() {
-            if ly < IslandUiModel::HEADER_HEIGHT && lx >= pw - 38.0 {
-                return HoverTarget::PreviewClose;
-            }
-            if ly >= ph - 44.0 {
-                if lx >= pw - 96.0 {
-                    return HoverTarget::PreviewCopyPrimary;
-                }
-                if lx >= 14.0 && lx <= 136.0 {
-                    return HoverTarget::PreviewCopySecondary;
-                }
-            }
-            return HoverTarget::PreviewBody;
-        }
-        if let Some(item) = rt.ui.preview_item() {
-            let locked = is_sensitive_locked(rt, item);
-            if item.item_type == ItemType::Image && !locked {
-                // Floating close pill at top-right (26×26, 8px inset)
-                if lx >= pw - 36.0 && lx <= pw - 6.0 && ly >= 6.0 && ly <= 36.0 {
-                    return HoverTarget::PreviewClose;
-                }
-                // Sleek 38px bottom action bar
-                if ly >= ph - IslandUiModel::PREVIEW_IMG_FOOTER_H {
-                    if lx >= pw - 68.0 {
-                        return HoverTarget::PreviewCopyPrimary;
-                    }
-                    if lx >= pw - 144.0 && lx < pw - 70.0 {
-                        return HoverTarget::PreviewCopySecondary;
-                    }
-                }
-                return HoverTarget::PreviewBody;
-            }
-
-            if ly < IslandUiModel::HEADER_HEIGHT && lx >= pw - 38.0 {
-                return HoverTarget::PreviewClose;
-            }
-            let reveal_top = (ph * 0.45).clamp(140.0, 200.0);
-            if locked && ly >= reveal_top && ly <= reveal_top + 44.0 {
-                return HoverTarget::PreviewReveal;
-            }
-            if ly >= ph - 44.0 {
-                if lx >= pw - 96.0 {
-                    return HoverTarget::PreviewCopyPrimary;
-                }
-                if lx >= 14.0 && lx <= 136.0 {
-                    return HoverTarget::PreviewCopySecondary;
-                }
-            }
-        }
-        return HoverTarget::PreviewBody;
     }
 
     HoverTarget::None
@@ -8138,7 +8469,99 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         return None;
     }
 
-    // 3. Content area: Shelf OR Notifications OR Clipboard (Horizontal cards OR Vertical list rows)
+    // Preview Popover (checked before view-specific content early returns so Notifications and
+    // Files preview popovers always handle Close / Reveal / Open clicks).
+    let (px, py, pw, ph) = rt.ui.visual_preview_rect_logical();
+    if rt.ui.preview_open && x >= px && x <= px + pw && y >= py && y <= py + ph {
+        let target = hit_test_hover(rt, x, y);
+        if target == HoverTarget::PreviewClose {
+            set_preview_open(rt, false);
+            return None;
+        }
+
+        if rt.ui.is_notifications_view() {
+            if let Some(notif) = rt.ui.selected_notification().cloned() {
+                match target {
+                    HoverTarget::PreviewCopyPrimary => {
+                        return trigger_notification_primary_action(rt, &notif, false, false);
+                    }
+                    HoverTarget::PreviewCopySecondary => {
+                        copy_notification_item(rt, &notif, notif.otp_code.is_some());
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+
+        if rt.ui.is_files_view() {
+            if let Some(hit) = rt.ui.selected_file_hit().cloned() {
+                let path = PathBuf::from(&hit.path);
+                match target {
+                    HoverTarget::PreviewCopyPrimary => {
+                        return Some(PendingPopupMenu::FileSearchOpen {
+                            path,
+                            reveal: false,
+                        });
+                    }
+                    HoverTarget::PreviewCopySecondary => {
+                        return Some(PendingPopupMenu::FileSearchOpen { path, reveal: true });
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+
+        if let Some(item) = rt.ui.preview_item().cloned() {
+            match target {
+                HoverTarget::PreviewReveal if is_sensitive_locked(rt, &item) => {
+                    rt.ui.revealed_sensitive.insert(item.id);
+                    refresh_preview_data(rt);
+                    render_and_present(rt);
+                }
+                HoverTarget::PreviewCopyPrimary => {
+                    copy_item(rt, item, false);
+                }
+                HoverTarget::PreviewCopySecondary => match item.item_type {
+                    ItemType::Image => {
+                        if let Some(ocr) = extract_ocr_text(&item.metadata_json) {
+                            if write_plain_text(rt.hwnd, &rt.formats, &ocr) {
+                                collapse_to_pill(rt);
+                                trigger_pill_toast(rt, "已复制文字");
+                            }
+                        } else if rt.engine.save_image_to_exports(&item.id).is_ok() {
+                            trigger_pill_toast(rt, "已保存 PNG");
+                        }
+                    }
+                    ItemType::Link => {
+                        let url = item.link_url.clone().unwrap_or(item.preview.clone());
+                        if open_url_in_browser(&url) {
+                            collapse_to_pill(rt);
+                            trigger_pill_toast(rt, "已打开");
+                        }
+                    }
+                    _ => copy_item(rt, item, true),
+                },
+                HoverTarget::PreviewBody
+                    if item.item_type == ItemType::Image
+                        && y >= py + ph - IslandUiModel::PREVIEW_IMG_FOOTER_H
+                        && ((rt.ui.preview_zoom - 1.0).abs() > 0.02
+                            || rt.ui.preview_pan_x.abs() > 0.5
+                            || rt.ui.preview_pan_y.abs() > 0.5) =>
+                {
+                    // Clicking the bottom-left zoom percentage pill resets smoothly back to 100%
+                    rt.ui.reset_zoom_and_pan();
+                    ensure_anim_timer(rt);
+                    render_and_present(rt);
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+
+    // 3. Content area: Shelf OR Files OR Notifications OR Clipboard (Horizontal cards OR Vertical list rows)
     if rt.ui.is_shelf_view() {
         match hit_test_hover(rt, x, y) {
             HoverTarget::ShelfRemove(idx) => {
@@ -8172,11 +8595,17 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             HoverTarget::FilesEnableBtn => return Some(PendingPopupMenu::FileSearchEnable),
             HoverTarget::FilesRow(idx) => {
                 if let Some(hit) = rt.ui.file_search_hits.get(idx).cloned() {
+                    let same = rt.ui.preview_open && rt.ui.file_search_selected_index == idx;
                     rt.ui.file_search_selected_index = idx;
-                    return Some(PendingPopupMenu::FileSearchOpen {
-                        path: PathBuf::from(&hit.path),
-                        reveal: is_key_down(VK_SHIFT.0),
-                    });
+                    let shift = is_key_down(VK_SHIFT.0);
+                    if !shift && !rt.ui.is_horizontal() {
+                        set_preview_open(rt, !same);
+                    } else {
+                        return Some(PendingPopupMenu::FileSearchOpen {
+                            path: PathBuf::from(&hit.path),
+                            reveal: shift,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -8363,76 +8792,6 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         return None;
     }
 
-    // 5. Preview Popover (Adaptive Image Lightbox vs minimal non-image preview)
-    let (px, py, pw, ph) = rt.ui.visual_preview_rect_logical();
-    if rt.ui.preview_open && x >= px && x <= px + pw && y >= py && y <= py + ph {
-        let target = hit_test_hover(rt, x, y);
-        if target == HoverTarget::PreviewClose {
-            set_preview_open(rt, false);
-            return None;
-        }
-
-        if rt.ui.is_notifications_view() {
-            if let Some(notif) = rt.ui.selected_notification().cloned() {
-                match target {
-                    HoverTarget::PreviewCopyPrimary => {
-                        return trigger_notification_primary_action(rt, &notif, false, false);
-                    }
-                    HoverTarget::PreviewCopySecondary => {
-                        copy_notification_item(rt, &notif, notif.otp_code.is_some());
-                    }
-                    _ => {}
-                }
-            }
-            return None;
-        }
-
-        if let Some(item) = rt.ui.preview_item().cloned() {
-            match target {
-                HoverTarget::PreviewReveal if is_sensitive_locked(rt, &item) => {
-                    rt.ui.revealed_sensitive.insert(item.id);
-                    refresh_preview_data(rt);
-                    render_and_present(rt);
-                }
-                HoverTarget::PreviewCopyPrimary => {
-                    copy_item(rt, item, false);
-                }
-                HoverTarget::PreviewCopySecondary => match item.item_type {
-                    ItemType::Image => {
-                        if let Some(ocr) = extract_ocr_text(&item.metadata_json) {
-                            if write_plain_text(rt.hwnd, &rt.formats, &ocr) {
-                                collapse_to_pill(rt);
-                                trigger_pill_toast(rt, "已复制文字");
-                            }
-                        } else if rt.engine.save_image_to_exports(&item.id).is_ok() {
-                            trigger_pill_toast(rt, "已保存 PNG");
-                        }
-                    }
-                    ItemType::Link => {
-                        let url = item.link_url.clone().unwrap_or(item.preview.clone());
-                        if open_url_in_browser(&url) {
-                            collapse_to_pill(rt);
-                            trigger_pill_toast(rt, "已打开");
-                        }
-                    }
-                    _ => copy_item(rt, item, true),
-                },
-                HoverTarget::PreviewBody
-                    if item.item_type == ItemType::Image
-                        && y >= py + ph - IslandUiModel::PREVIEW_IMG_FOOTER_H
-                        && ((rt.ui.preview_zoom - 1.0).abs() > 0.02
-                            || rt.ui.preview_pan_x.abs() > 0.5
-                            || rt.ui.preview_pan_y.abs() > 0.5) =>
-                {
-                    // Clicking the bottom-left zoom percentage pill resets smoothly back to 100%
-                    rt.ui.reset_zoom_and_pan();
-                    ensure_anim_timer(rt);
-                    render_and_present(rt);
-                }
-                _ => {}
-            }
-        }
-    }
     None
 }
 
@@ -12645,6 +13004,8 @@ fn render_and_present(app: &mut AppRuntime) {
             } else if app.ui.is_files_view() {
                 let hint = if !app.ui.file_search_status.running {
                     "点击「开启」授权一次即可毫秒级全盘搜索".to_string()
+                } else if !horiz {
+                    "单击右侧预览 · 双击打开 · Enter 打开 · 拖拽直出".to_string()
                 } else if compact_footer {
                     "Enter 打开 · Shift+Enter 定位 · 拖拽直出".to_string()
                 } else {
@@ -12881,12 +13242,8 @@ fn render_and_present(app: &mut AppRuntime) {
             }
         }
 
-        // 6. Preview Popover: Notifications detail/group expand OR Adaptive Image Lightbox OR text/link/file viewer
-        let has_preview_target = if app.ui.is_notifications_view() {
-            app.ui.selected_notification().is_some()
-        } else {
-            app.ui.preview_item().is_some()
-        };
+        // 6. Preview Popover: Notifications detail/group expand OR Files preview OR Adaptive Image Lightbox OR text/link/file viewer
+        let has_preview_target = app.ui.has_preview_target();
         if prev_e > 0.01 && expand_e > 0.5 && has_preview_target {
             let px = prev_draw_x;
             let py = prev_draw_y;
@@ -13154,6 +13511,326 @@ fn render_and_present(app: &mut AppRuntime) {
                             } else {
                                 "复制"
                             },
+                            pri_r,
+                            if app.ui.hover == HoverTarget::PreviewCopyPrimary {
+                                &b_white
+                            } else {
+                                &b_accent
+                            },
+                        );
+                    }
+                } else if app.ui.is_files_view() {
+                    if let Some(hit) = app.ui.selected_file_hit().cloned() {
+                        // Header bar: filename + close button
+                        draw_text(
+                            &rt,
+                            &d2d.font_bold,
+                            &hit.name,
+                            D2D_RECT_F {
+                                left: px + 14.0,
+                                top: py + 12.0,
+                                right: px + pw - 42.0,
+                                bottom: py + 34.0,
+                            },
+                            &b_ink1,
+                        );
+                        if app.ui.hover == HoverTarget::PreviewClose {
+                            draw_icon_hover_pill(
+                                &rt,
+                                px + pw - 34.0,
+                                py + 9.0,
+                                26.0,
+                                &b_btn_hov,
+                            );
+                        }
+                        draw_close(&rt, px + pw - 29.0, py + 14.0, &b_ink2, stroke);
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: px + 12.0, y: py + IslandUiModel::HEADER_HEIGHT },
+                            D2D_POINT_2F { x: px + pw - 12.0, y: py + IslandUiModel::HEADER_HEIGHT },
+                            &b_hair,
+                            0.8,
+                            None,
+                        );
+
+                        let info = app
+                            .file_preview_cache
+                            .as_ref()
+                            .filter(|c| c.path == hit.path)
+                            .cloned();
+
+                        let mut cur_y = py + IslandUiModel::HEADER_HEIGHT + 10.0;
+                        let body_bot = py + ph - 50.0;
+
+                        // Metadata line: drive · type · size · modified
+                        let mut meta_parts: Vec<String> = Vec::with_capacity(4);
+                        meta_parts.push(format!("{}:", hit.drive));
+                        let is_dir = info.as_ref().map(|i| i.is_dir).unwrap_or(hit.is_dir);
+                        if is_dir {
+                            meta_parts.push("文件夹".to_string());
+                        } else {
+                            let ext = PathBuf::from(&hit.name)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|s| s.to_ascii_uppercase())
+                                .unwrap_or_else(|| "文件".to_string());
+                            meta_parts.push(ext);
+                        }
+                        if let Some(sz) = info.as_ref().and_then(|i| i.size_bytes) {
+                            meta_parts.push(format_bytes(sz.min(usize::MAX as u64) as usize));
+                        }
+                        if let Some(ref mtime) = info.as_ref().and_then(|i| i.modified_label.clone()) {
+                            meta_parts.push(mtime.clone());
+                        }
+                        let meta_line = meta_parts.join(" · ");
+                        draw_text(
+                            &rt,
+                            &d2d.font_small,
+                            &meta_line,
+                            D2D_RECT_F {
+                                left: px + 14.0,
+                                top: cur_y,
+                                right: px + pw - 14.0,
+                                bottom: cur_y + 18.0,
+                            },
+                            &b_accent,
+                        );
+                        cur_y += 20.0;
+
+                        // Full path (wrapped cleanly across up to 2 lines)
+                        draw_text(
+                            &rt,
+                            &d2d.font_card_wrap,
+                            &hit.path,
+                            D2D_RECT_F {
+                                left: px + 14.0,
+                                top: cur_y,
+                                right: px + pw - 14.0,
+                                bottom: (cur_y + 34.0).min(body_bot),
+                            },
+                            &b_ink3,
+                        );
+                        cur_y += 38.0;
+
+                        // Body preview card (Image / Directory listing / Text snippet / Summary)
+                        if cur_y + 24.0 < body_bot {
+                            let content_rect = D2D_RECT_F {
+                                left: px + 14.0,
+                                top: cur_y,
+                                right: px + pw - 14.0,
+                                bottom: body_bot,
+                            };
+                            let card_rr = D2D1_ROUNDED_RECT {
+                                rect: content_rect,
+                                radiusX: UiRadius::CARD,
+                                radiusY: UiRadius::CARD,
+                            };
+                            rt.FillRoundedRectangle(&card_rr, &b_cached_card_bg);
+                            rt.DrawRoundedRectangle(&card_rr, &b_cached_card_border, 0.8, None);
+
+                            let inner_l = content_rect.left + 10.0;
+                            let inner_t = content_rect.top + 8.0;
+                            let inner_r = content_rect.right - 10.0;
+                            let inner_b = content_rect.bottom - 8.0;
+
+                            if let Some(ref err) = info.as_ref().and_then(|i| i.error.clone()) {
+                                draw_text(
+                                    &rt,
+                                    &d2d.font_small,
+                                    err,
+                                    D2D_RECT_F {
+                                        left: inner_l,
+                                        top: inner_t + 4.0,
+                                        right: inner_r,
+                                        bottom: inner_b,
+                                    },
+                                    &b_ink3,
+                                );
+                            } else if info.as_ref().is_some_and(|i| i.is_image) {
+                                let bmp_key = file_preview_bmp_key(&hit.path);
+                                if let Some((bmp, bw, bh)) = app
+                                    .preview_bitmaps
+                                    .get_cached(&bmp_key)
+                                    .map(|(b, w, h)| (b.clone(), w, h))
+                                {
+                                    let avail_w = (inner_r - inner_l).max(16.0);
+                                    let avail_h = (inner_b - inner_t).max(16.0);
+                                    let fit = (avail_w / bw.max(1) as f32)
+                                        .min(avail_h / bh.max(1) as f32)
+                                        .min(1.0);
+                                    let dw = bw as f32 * fit;
+                                    let dh = bh as f32 * fit;
+                                    let dl = inner_l + (avail_w - dw) * 0.5;
+                                    let dt = inner_t + (avail_h - dh) * 0.5;
+                                    let dest = D2D_RECT_F {
+                                        left: dl,
+                                        top: dt,
+                                        right: dl + dw,
+                                        bottom: dt + dh,
+                                    };
+                                    rt.DrawBitmap(
+                                        &bmp,
+                                        Some(&dest),
+                                        1.0,
+                                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                        None,
+                                    );
+                                } else {
+                                    draw_text(
+                                        &rt,
+                                        &d2d.font_small,
+                                        "正在加载图片预览…",
+                                        D2D_RECT_F {
+                                            left: inner_l,
+                                            top: inner_t + 4.0,
+                                            right: inner_r,
+                                            bottom: inner_b,
+                                        },
+                                        &b_ink3,
+                                    );
+                                }
+                            } else if is_dir {
+                                let entries = info
+                                    .as_ref()
+                                    .map(|i| i.dir_entries.as_slice())
+                                    .unwrap_or(&[]);
+                                if entries.is_empty() {
+                                    draw_text(
+                                        &rt,
+                                        &d2d.font_small,
+                                        "（空文件夹）",
+                                        D2D_RECT_F {
+                                            left: inner_l,
+                                            top: inner_t + 4.0,
+                                            right: inner_r,
+                                            bottom: inner_b,
+                                        },
+                                        &b_ink3,
+                                    );
+                                } else {
+                                    let mut ey = inner_t;
+                                    for (name, child_dir) in entries {
+                                        if ey + 20.0 > inner_b {
+                                            break;
+                                        }
+                                        let prefix = if *child_dir { "📁 " } else { "📄 " };
+                                        let line = format!("{prefix}{name}");
+                                        draw_text(
+                                            &rt,
+                                            &d2d.font_small,
+                                            &line,
+                                            D2D_RECT_F {
+                                                left: inner_l,
+                                                top: ey,
+                                                right: inner_r,
+                                                bottom: ey + 19.0,
+                                            },
+                                            if *child_dir { &b_ink1 } else { &b_ink2 },
+                                        );
+                                        ey += 20.0;
+                                    }
+                                    if info.as_ref().is_some_and(|i| i.dir_has_more)
+                                        && ey + 18.0 <= inner_b
+                                    {
+                                        draw_text(
+                                            &rt,
+                                            &d2d.font_small,
+                                            "… 更多项目请点击「打开」查看",
+                                            D2D_RECT_F {
+                                                left: inner_l,
+                                                top: ey + 2.0,
+                                                right: inner_r,
+                                                bottom: inner_b,
+                                            },
+                                            &b_ink3,
+                                        );
+                                    }
+                                }
+                            } else if let Some(ref snippet) =
+                                info.as_ref().and_then(|i| i.text_snippet.clone())
+                            {
+                                draw_text(
+                                    &rt,
+                                    &d2d.font_mono,
+                                    snippet,
+                                    D2D_RECT_F {
+                                        left: inner_l,
+                                        top: inner_t,
+                                        right: inner_r,
+                                        bottom: inner_b,
+                                    },
+                                    &b_ink2,
+                                );
+                            } else {
+                                draw_text(
+                                    &rt,
+                                    &d2d.font_card_wrap,
+                                    "双击列表项或点击下方「打开」使用系统默认程序打开；按住拖拽可直接拖入其他应用。",
+                                    D2D_RECT_F {
+                                        left: inner_l,
+                                        top: inner_t + 4.0,
+                                        right: inner_r,
+                                        bottom: inner_b,
+                                    },
+                                    &b_ink3,
+                                );
+                            }
+                        }
+
+                        // Bottom action bar: 定位目录 + 打开
+                        let foot_y = py + ph - 44.0;
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: px + 12.0, y: foot_y },
+                            D2D_POINT_2F { x: px + pw - 12.0, y: foot_y },
+                            &b_hair,
+                            0.8,
+                            None,
+                        );
+                        let sec_r = D2D_RECT_F {
+                            left: px + 14.0,
+                            top: foot_y + 8.0,
+                            right: px + 124.0,
+                            bottom: foot_y + 34.0,
+                        };
+                        if app.ui.hover == HoverTarget::PreviewCopySecondary {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: sec_r,
+                                    radiusX: UiRadius::CONTROL,
+                                    radiusY: UiRadius::CONTROL,
+                                },
+                                &b_hover,
+                            );
+                        }
+                        draw_text(
+                            &rt,
+                            &d2d.font_small_center,
+                            "定位目录",
+                            sec_r,
+                            &b_ink2,
+                        );
+
+                        let pri_r = D2D_RECT_F {
+                            left: px + pw - 96.0,
+                            top: foot_y + 8.0,
+                            right: px + pw - 14.0,
+                            bottom: foot_y + 34.0,
+                        };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: pri_r,
+                                radiusX: UiRadius::CONTROL,
+                                radiusY: UiRadius::CONTROL,
+                            },
+                            if app.ui.hover == HoverTarget::PreviewCopyPrimary {
+                                &b_accent
+                            } else {
+                                &b_accent_soft
+                            },
+                        );
+                        draw_text(
+                            &rt,
+                            &d2d.font_small_center,
+                            "打开",
                             pri_r,
                             if app.ui.hover == HoverTarget::PreviewCopyPrimary {
                                 &b_white

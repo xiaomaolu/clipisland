@@ -13,11 +13,11 @@ use clipisland_core::file_search::{
     CompactFileIndex, FileSearchHit, FileSearchRequest, FileSearchResponse, FileSearchStatus,
     VolumeIndex, SEARCH_PIPE_NAME, SEARCH_SERVICE_DISPLAY_NAME, SEARCH_SERVICE_NAME,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -387,22 +387,102 @@ fn run_windows_service() {
 // NTFS MFT Enumeration + Blocking USN Journal Sync + Named Pipe Server
 // ============================================================================
 
+#[derive(Clone)]
+struct ServiceRuntime {
+    index: Arc<RwLock<CompactFileIndex>>,
+    stop: Arc<AtomicBool>,
+    rebuild_epoch: Arc<AtomicU64>,
+    excluded_drives: Arc<RwLock<Vec<char>>>,
+    active_watchers: Arc<Mutex<HashSet<char>>>,
+    active_scans: Arc<Mutex<HashSet<char>>>,
+}
+
+impl ServiceRuntime {
+    fn is_drive_excluded(&self, drive: char) -> bool {
+        let up = drive.to_ascii_uppercase();
+        self.excluded_drives
+            .read()
+            .map(|g| g.contains(&up))
+            .unwrap_or(false)
+    }
+
+    fn set_excluded_drives(&self, drives: Vec<char>) -> Vec<char> {
+        let mut norm: Vec<char> = drives
+            .into_iter()
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        norm.sort_unstable();
+        norm.dedup();
+        if let Ok(mut g) = self.excluded_drives.write() {
+            *g = norm.clone();
+        }
+        norm
+    }
+
+    fn refresh_indexing_flag(&self) {
+        let any_scanning = self
+            .active_scans
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+        if let Ok(mut guard) = self.index.write() {
+            guard.indexing = any_scanning;
+        }
+    }
+}
+
+struct WatcherSlotGuard {
+    drive: char,
+    active_watchers: Arc<Mutex<HashSet<char>>>,
+}
+
+impl Drop for WatcherSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.active_watchers.lock() {
+            g.remove(&self.drive);
+        }
+    }
+}
+
+struct ScanSlotGuard {
+    drive: char,
+    rt: ServiceRuntime,
+}
+
+impl Drop for ScanSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.rt.active_scans.lock() {
+            g.remove(&self.drive);
+        }
+        self.rt.refresh_indexing_flag();
+    }
+}
+
 fn run_service_core(stop: Arc<AtomicBool>) {
-    let index = Arc::new(RwLock::new(CompactFileIndex::new()));
-    let rebuild_flag = Arc::new(AtomicBool::new(false));
+    let rt = ServiceRuntime {
+        index: Arc::new(RwLock::new(CompactFileIndex::new())),
+        stop,
+        rebuild_epoch: Arc::new(AtomicU64::new(0)),
+        excluded_drives: Arc::new(RwLock::new(Vec::new())),
+        active_watchers: Arc::new(Mutex::new(HashSet::new())),
+        active_scans: Arc::new(Mutex::new(HashSet::new())),
+    };
 
     // Initial MFT scan on a background thread so the Named Pipe responds immediately (with
     // `indexing: true` status) instead of timing out the Service Control Manager.
-    let scan_idx = index.clone();
-    let scan_stop = stop.clone();
-    let scan_rebuild = rebuild_flag.clone();
+    let scan_rt = rt.clone();
     let _ = thread::Builder::new()
         .name("clipisland-ntfs-index".into())
         .spawn(move || {
-            run_ntfs_index_and_usn(scan_idx, scan_stop, scan_rebuild);
+            let drives = discover_searchable_drives();
+            if let Ok(mut guard) = scan_rt.index.write() {
+                guard.set_available_volumes(drives.iter().map(|(d, _)| *d).collect());
+            }
+            scan_and_watch_drives(&scan_rt, drives);
         });
 
-    run_named_pipe_server(index, stop, rebuild_flag);
+    run_named_pipe_server(rt);
 }
 
 fn discover_searchable_drives() -> Vec<(char, bool)> {
@@ -453,7 +533,7 @@ fn discover_searchable_drives() -> Vec<(char, bool)> {
 
 /// Fallback iterative directory walk for non-NTFS drives (exFAT, FAT32, ReFS) or removable
 /// NTFS volumes without an active USN Journal.
-fn scan_non_ntfs_volume(drive: char, stop: &AtomicBool) -> Option<VolumeIndex> {
+fn scan_non_ntfs_volume(drive: char, rt: &ServiceRuntime) -> Option<VolumeIndex> {
     let root_path = std::path::PathBuf::from(format!("{drive}:\\"));
     if !root_path.exists() {
         return None;
@@ -465,14 +545,20 @@ fn scan_non_ntfs_volume(drive: char, stop: &AtomicBool) -> Option<VolumeIndex> {
     let mut scanned = 0usize;
 
     while let Some((dir_path, parent_frn)) = stack.pop() {
-        if stop.load(Ordering::Acquire) || scanned >= NON_NTFS_SCAN_CAP {
+        if rt.stop.load(Ordering::Acquire)
+            || rt.is_drive_excluded(drive)
+            || scanned >= NON_NTFS_SCAN_CAP
+        {
             break;
         }
         let Ok(entries) = std::fs::read_dir(&dir_path) else {
             continue;
         };
         for entry in entries.flatten() {
-            if stop.load(Ordering::Acquire) || scanned >= NON_NTFS_SCAN_CAP {
+            if rt.stop.load(Ordering::Acquire)
+                || rt.is_drive_excluded(drive)
+                || scanned >= NON_NTFS_SCAN_CAP
+            {
                 break;
             }
             let name_os = entry.file_name();
@@ -502,6 +588,9 @@ fn scan_non_ntfs_volume(drive: char, stop: &AtomicBool) -> Option<VolumeIndex> {
                 stack.push((entry.path(), frn));
             }
         }
+    }
+    if rt.stop.load(Ordering::Acquire) || rt.is_drive_excluded(drive) {
+        return None;
     }
     Some(vol)
 }
@@ -548,7 +637,10 @@ fn query_root_frn(drive: char) -> u64 {
     }
 }
 
-fn scan_ntfs_volume(drive: char, stop: &AtomicBool) -> Option<VolumeIndex> {
+fn scan_ntfs_volume(drive: char, rt: &ServiceRuntime) -> Option<VolumeIndex> {
+    if rt.stop.load(Ordering::Acquire) || rt.is_drive_excluded(drive) {
+        return None;
+    }
     let hvol = open_volume_handle(drive)?;
     let mut jdata = USN_JOURNAL_DATA_V0::default();
     let mut returned = 0u32;
@@ -585,7 +677,7 @@ fn scan_ntfs_volume(drive: char, stop: &AtomicBool) -> Option<VolumeIndex> {
     let mut buf = vec![0u8; 64 * 1024];
 
     loop {
-        if stop.load(Ordering::Acquire) {
+        if rt.stop.load(Ordering::Acquire) || rt.is_drive_excluded(drive) {
             break;
         }
         let mut bytes_ret = 0u32;
@@ -648,33 +740,47 @@ fn scan_ntfs_volume(drive: char, stop: &AtomicBool) -> Option<VolumeIndex> {
     unsafe {
         let _ = CloseHandle(hvol);
     }
+    if rt.stop.load(Ordering::Acquire) || rt.is_drive_excluded(drive) {
+        return None;
+    }
     Some(vol)
 }
 
-fn watch_volume_usn(
-    drive: char,
-    mut journal_id: u64,
-    mut next_usn: i64,
-    index: Arc<RwLock<CompactFileIndex>>,
-    stop: Arc<AtomicBool>,
-    rebuild: Arc<AtomicBool>,
-) {
+fn watch_volume_usn(drive: char, mut journal_id: u64, mut next_usn: i64, rt: ServiceRuntime) {
+    let _slot_guard = WatcherSlotGuard {
+        drive,
+        active_watchers: rt.active_watchers.clone(),
+    };
     let reason_mask =
         USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME | USN_REASON_CLOSE;
     let mut buf = vec![0u8; 64 * 1024];
+    let mut seen_epoch = rt.rebuild_epoch.load(Ordering::Acquire);
+    let mut local_rebuild = false;
 
-    while !stop.load(Ordering::Acquire) {
-        if rebuild.swap(false, Ordering::AcqRel) {
-            if let Ok(mut guard) = index.write() {
+    while !rt.stop.load(Ordering::Acquire) && !rt.is_drive_excluded(drive) {
+        let cur_epoch = rt.rebuild_epoch.load(Ordering::Acquire);
+        if cur_epoch != seen_epoch || local_rebuild {
+            seen_epoch = cur_epoch;
+            local_rebuild = false;
+            if let Ok(mut guard) = rt.index.write() {
                 guard.indexing = true;
             }
-            if let Some(fresh) = scan_ntfs_volume(drive, &stop) {
+            if let Some(fresh) = scan_ntfs_volume(drive, &rt) {
                 journal_id = fresh.journal_id;
                 next_usn = fresh.next_usn;
-                if let Ok(mut guard) = index.write() {
-                    guard.replace_volume(fresh);
+                if !rt.is_drive_excluded(drive) {
+                    if let Ok(mut guard) = rt.index.write() {
+                        guard.replace_volume(fresh);
+                        guard.indexing = false;
+                    }
+                } else if let Ok(mut guard) = rt.index.write() {
                     guard.indexing = false;
                 }
+            } else if let Ok(mut guard) = rt.index.write() {
+                guard.indexing = false;
+            }
+            if rt.is_drive_excluded(drive) {
+                break;
             }
         }
 
@@ -684,14 +790,17 @@ fn watch_volume_usn(
         };
 
         loop {
-            if stop.load(Ordering::Acquire) || rebuild.load(Ordering::Acquire) {
+            if rt.stop.load(Ordering::Acquire)
+                || rt.is_drive_excluded(drive)
+                || rt.rebuild_epoch.load(Ordering::Acquire) != seen_epoch
+            {
                 break;
             }
             let rujd = READ_USN_JOURNAL_DATA_V0 {
                 StartUsn: next_usn,
                 ReasonMask: reason_mask,
                 ReturnOnlyOnClose: 0,
-                Timeout: 2_000_000, // 200ms kernel wait slice so stop/rebuild stays responsive
+                Timeout: 2_000_000, // 200ms kernel wait slice so stop/rebuild/exclude stays responsive
                 BytesToWaitFor: 1,
                 UsnJournalID: journal_id,
             };
@@ -714,7 +823,7 @@ fn watch_volume_usn(
                 if code == ERROR_JOURNAL_ENTRY_DELETED_CODE || code == ERROR_JOURNAL_NOT_ACTIVE_CODE
                 {
                     // Journal wrapped or recreated — trigger clean volume rescan.
-                    rebuild.store(true, Ordering::Release);
+                    local_rebuild = true;
                 }
                 break;
             }
@@ -726,8 +835,11 @@ fn watch_volume_usn(
             if total == 8 {
                 continue;
             }
+            if rt.is_drive_excluded(drive) {
+                break;
+            }
             let mut offset = 8usize;
-            if let Ok(mut guard) = index.write() {
+            if let Ok(mut guard) = rt.index.write() {
                 while offset + std::mem::size_of::<USN_RECORD_V2>() <= total {
                     let rec = unsafe { &*(buf.as_ptr().add(offset) as *const USN_RECORD_V2) };
                     let rec_len = rec.RecordLength as usize;
@@ -772,59 +884,78 @@ fn watch_volume_usn(
     }
 }
 
-fn run_ntfs_index_and_usn(
-    index: Arc<RwLock<CompactFileIndex>>,
-    stop: Arc<AtomicBool>,
-    rebuild: Arc<AtomicBool>,
-) {
-    if let Ok(mut guard) = index.write() {
-        guard.indexing = true;
+fn spawn_usn_watcher_if_needed(drive: char, jid: u64, nusn: i64, rt: &ServiceRuntime) {
+    let up = drive.to_ascii_uppercase();
+    let should_spawn = rt
+        .active_watchers
+        .lock()
+        .map(|mut g| g.insert(up))
+        .unwrap_or(false);
+    if !should_spawn {
+        return;
     }
-    let drives = discover_searchable_drives();
-    let mut watchers = Vec::new();
+    let rt_c = rt.clone();
+    if thread::Builder::new()
+        .name(format!("clipisland-usn-{up}"))
+        .spawn(move || watch_volume_usn(up, jid, nusn, rt_c))
+        .is_err()
+    {
+        if let Ok(mut g) = rt.active_watchers.lock() {
+            g.remove(&up);
+        }
+    }
+}
+
+fn scan_and_watch_drives(rt: &ServiceRuntime, drives: Vec<(char, bool)>) {
     for (drive, is_ntfs) in drives {
-        if stop.load(Ordering::Acquire) {
+        if rt.stop.load(Ordering::Acquire) {
             break;
         }
+        let up = drive.to_ascii_uppercase();
+        if rt.is_drive_excluded(up) {
+            continue;
+        }
+        let acquired = rt
+            .active_scans
+            .lock()
+            .map(|mut g| g.insert(up))
+            .unwrap_or(false);
+        if !acquired {
+            continue;
+        }
+        rt.refresh_indexing_flag();
+        let _scan_guard = ScanSlotGuard {
+            drive: up,
+            rt: rt.clone(),
+        };
+
         if is_ntfs {
-            if let Some(vol) = scan_ntfs_volume(drive, &stop) {
+            if let Some(vol) = scan_ntfs_volume(up, rt) {
+                if rt.is_drive_excluded(up) {
+                    continue;
+                }
                 let jid = vol.journal_id;
                 let nusn = vol.next_usn;
-                if let Ok(mut guard) = index.write() {
+                if let Ok(mut guard) = rt.index.write() {
                     guard.replace_volume(vol);
                 }
-                let idx_c = index.clone();
-                let stop_c = stop.clone();
-                let reb_c = rebuild.clone();
-                if let Ok(h) = thread::Builder::new()
-                    .name(format!("clipisland-usn-{drive}"))
-                    .spawn(move || watch_volume_usn(drive, jid, nusn, idx_c, stop_c, reb_c))
-                {
-                    watchers.push(h);
-                }
+                spawn_usn_watcher_if_needed(up, jid, nusn, rt);
                 continue;
             }
         }
         // Non-NTFS (exFAT/FAT32/ReFS) or removable NTFS without USN Journal: directory-walk fallback.
-        if let Some(vol) = scan_non_ntfs_volume(drive, &stop) {
-            if let Ok(mut guard) = index.write() {
-                guard.replace_volume(vol);
+        if let Some(vol) = scan_non_ntfs_volume(up, rt) {
+            if !rt.is_drive_excluded(up) {
+                if let Ok(mut guard) = rt.index.write() {
+                    guard.replace_volume(vol);
+                }
             }
         }
     }
-    if let Ok(mut guard) = index.write() {
-        guard.indexing = false;
-    }
-    for h in watchers {
-        let _ = h.join();
-    }
+    rt.refresh_indexing_flag();
 }
 
-fn run_named_pipe_server(
-    index: Arc<RwLock<CompactFileIndex>>,
-    stop: Arc<AtomicBool>,
-    rebuild: Arc<AtomicBool>,
-) {
+fn run_named_pipe_server(rt: ServiceRuntime) {
     let pipe_w = to_wide_null(SEARCH_PIPE_NAME);
     // Allow authenticated local users (non-admin ClipIsland UI) to read/write the pipe.
     let sddl_w = to_wide_null("D:(A;;GRGW;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)");
@@ -844,7 +975,7 @@ fn run_named_pipe_server(
         bInheritHandle: false.into(),
     };
 
-    while !stop.load(Ordering::Acquire) {
+    while !rt.stop.load(Ordering::Acquire) {
         let hpipe = unsafe {
             CreateNamedPipeW(
                 PCWSTR(pipe_w.as_ptr()),
@@ -867,7 +998,7 @@ fn run_named_pipe_server(
                 Err(_) => GetLastError() == ERROR_PIPE_CONNECTED,
             }
         };
-        if !connected || stop.load(Ordering::Acquire) {
+        if !connected || rt.stop.load(Ordering::Acquire) {
             unsafe {
                 let _ = DisconnectNamedPipe(hpipe);
                 let _ = CloseHandle(hpipe);
@@ -875,7 +1006,7 @@ fn run_named_pipe_server(
             continue;
         }
 
-        handle_pipe_client(hpipe, &index, &rebuild);
+        handle_pipe_client(hpipe, &rt);
         unsafe {
             let _ = FlushFileBuffers(hpipe);
             let _ = DisconnectNamedPipe(hpipe);
@@ -890,11 +1021,7 @@ fn run_named_pipe_server(
     }
 }
 
-fn handle_pipe_client(
-    hpipe: HANDLE,
-    index: &Arc<RwLock<CompactFileIndex>>,
-    rebuild: &Arc<AtomicBool>,
-) {
+fn handle_pipe_client(hpipe: HANDLE, rt: &ServiceRuntime) {
     let mut req_buf = vec![0u8; 8192];
     let mut read_bytes = 0u32;
     let ok = unsafe { ReadFile(hpipe, Some(&mut req_buf), Some(&mut read_bytes), None).is_ok() };
@@ -909,7 +1036,7 @@ fn handle_pipe_client(
             limit,
             filter_noise,
         }) => {
-            if let Ok(guard) = index.read() {
+            if let Ok(guard) = rt.index.read() {
                 let (hits, elapsed_ms) = guard.search(&query, limit, filter_noise);
                 FileSearchResponse::Hits {
                     hits,
@@ -924,18 +1051,73 @@ fn handle_pipe_client(
             }
         }
         Ok(FileSearchRequest::Status) => {
-            if let Ok(guard) = index.read() {
+            if let Ok(guard) = rt.index.read() {
                 FileSearchResponse::Status(guard.status())
             } else {
                 FileSearchResponse::Status(FileSearchStatus::default())
             }
         }
         Ok(FileSearchRequest::Rebuild) => {
-            rebuild.store(true, Ordering::Release);
+            rt.rebuild_epoch.fetch_add(1, Ordering::AcqRel);
+            // Also pick up any enabled non-NTFS or newly plugged-in removable drives.
+            let drives = discover_searchable_drives();
+            if let Ok(mut guard) = rt.index.write() {
+                guard.set_available_volumes(drives.iter().map(|(d, _)| *d).collect());
+            }
+            let watched: HashSet<char> = rt
+                .active_watchers
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let unwatched: Vec<(char, bool)> = drives
+                .into_iter()
+                .filter(|(d, _)| !rt.is_drive_excluded(*d) && !watched.contains(d))
+                .collect();
+            if !unwatched.is_empty() {
+                let rt_c = rt.clone();
+                let _ = thread::Builder::new()
+                    .name("clipisland-rescan".into())
+                    .spawn(move || scan_and_watch_drives(&rt_c, unwatched));
+            }
             FileSearchResponse::Ack {
                 ok: true,
                 message: "rebuild scheduled".into(),
             }
+        }
+        Ok(FileSearchRequest::SetExcludedDrives { excluded_drives }) => {
+            let norm = rt.set_excluded_drives(excluded_drives);
+            let drives = discover_searchable_drives();
+            let scanning: HashSet<char> = rt
+                .active_scans
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let (status, missing_drives) = if let Ok(mut guard) = rt.index.write() {
+                guard.set_available_volumes(drives.iter().map(|(d, _)| *d).collect());
+                for &d in &norm {
+                    guard.remove_volume(d);
+                }
+                let currently_indexed = guard.indexed_drives();
+                let missing: Vec<(char, bool)> = drives
+                    .into_iter()
+                    .filter(|(d, _)| {
+                        !norm.contains(d) && !currently_indexed.contains(d) && !scanning.contains(d)
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    guard.indexing = true;
+                }
+                (guard.status(), missing)
+            } else {
+                (FileSearchStatus::default(), Vec::new())
+            };
+            if !missing_drives.is_empty() {
+                let rt_c = rt.clone();
+                let _ = thread::Builder::new()
+                    .name("clipisland-drive-enable".into())
+                    .spawn(move || scan_and_watch_drives(&rt_c, missing_drives));
+            }
+            FileSearchResponse::Status(status)
         }
         Err(e) => FileSearchResponse::Ack {
             ok: false,
@@ -1012,6 +1194,7 @@ enum ClientJob {
     },
     Status,
     Rebuild,
+    SetExcludedDrives(Vec<char>),
 }
 
 struct ClientShared {
@@ -1047,10 +1230,14 @@ impl FileSearchClient {
                         if guard.1 {
                             break;
                         }
-                        // Coalesce stale queued queries: keep only the latest Query if multiple piled up.
+                        // Coalesce stale queued queries or excluded-drive updates.
                         let mut next = guard.0.pop_front();
                         if matches!(next, Some(ClientJob::Query { .. })) {
                             while matches!(guard.0.front(), Some(ClientJob::Query { .. })) {
+                                next = guard.0.pop_front();
+                            }
+                        } else if matches!(next, Some(ClientJob::SetExcludedDrives(_))) {
+                            while matches!(guard.0.front(), Some(ClientJob::SetExcludedDrives(_))) {
                                 next = guard.0.pop_front();
                             }
                         }
@@ -1101,6 +1288,12 @@ impl FileSearchClient {
                                 _ => FileSearchEvent::Status(FileSearchStatus::default()),
                             }
                         }
+                        ClientJob::SetExcludedDrives(excluded_drives) => match send_pipe_request(
+                            &FileSearchRequest::SetExcludedDrives { excluded_drives },
+                        ) {
+                            Some(FileSearchResponse::Status(st)) => FileSearchEvent::Status(st),
+                            _ => FileSearchEvent::Status(FileSearchStatus::default()),
+                        },
                     };
                     if let Ok(mut out) = s.results.lock() {
                         out.push_back(ev);
@@ -1152,6 +1345,16 @@ impl FileSearchClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.0.push_back(ClientJob::Rebuild);
+        self.shared.cv.notify_one();
+    }
+
+    pub fn request_set_excluded_drives(&self, excluded_drives: Vec<char>) {
+        let mut guard = self
+            .shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.0.push_back(ClientJob::SetExcludedDrives(excluded_drives));
         self.shared.cv.notify_one();
     }
 
