@@ -191,6 +191,7 @@ const IDLE_TRIM_DELAY_MS: u32 = 45_000;
 const TIMER_FILE_SEARCH_PROBE: usize = 15;
 const TIMER_FILE_SEARCH_DEBOUNCE: usize = 16;
 const FILE_SEARCH_DEBOUNCE_MS: u32 = 45;
+const FILE_SEARCH_HISTORY_LIMIT: usize = 5;
 
 /// Deferred Win32 modal popup menus and cross-window focus transfers executed AFTER dropping the
 /// `APP` `RefCell` borrow so nested messages can never cause a `BorrowMutError`.
@@ -382,6 +383,7 @@ struct AppRuntime {
     shelf_icons: HashMap<PathBuf, ID2D1Bitmap>,
     file_search: Option<FileSearchClient>,
     file_search_excluded_synced: bool,
+    file_search_history: Vec<String>,
     file_preview_cache: Option<FilePreviewInfo>,
     hotkey_status: HotkeyRegistrationStatus,
     backup: Option<std::thread::JoinHandle<()>>,
@@ -523,6 +525,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         let notif_feed = NotificationFeed::new(config.notifications.max_items);
 
         let popup_blocker = PopupBlockerWorker::start(hwnd, config.popup_blocker.clone());
+        let file_search_history = load_file_search_history(&engine);
 
         let mut runtime = AppRuntime {
             hwnd,
@@ -545,6 +548,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             shelf_icons: HashMap::new(),
             file_search: None,
             file_search_excluded_synced: false,
+            file_search_history,
             file_preview_cache: None,
             hotkey_status: hk,
             backup: None,
@@ -1459,6 +1463,128 @@ fn ensure_file_search_client(rt: &mut AppRuntime) -> &FileSearchClient {
         .get_or_insert_with(|| FileSearchClient::start(hwnd))
 }
 
+fn file_search_history_path(engine: &ClipIslandEngine) -> PathBuf {
+    engine
+        .config()
+        .resolve_data_dir()
+        .join("file_search_history.json")
+}
+
+fn push_file_search_history(history: &mut Vec<String>, query: &str) {
+    let q = query.trim();
+    if q.is_empty() {
+        return;
+    }
+    history.retain(|item| !item.eq_ignore_ascii_case(q));
+    history.insert(0, q.to_string());
+    history.truncate(FILE_SEARCH_HISTORY_LIMIT);
+}
+
+fn normalize_file_search_history(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let q = item.trim();
+        if q.is_empty() || out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(q)) {
+            continue;
+        }
+        out.push(q.to_string());
+        if out.len() >= FILE_SEARCH_HISTORY_LIMIT {
+            break;
+        }
+    }
+    out
+}
+
+fn load_file_search_history(engine: &ClipIslandEngine) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(file_search_history_path(engine)) else {
+        return Vec::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<String>>(&text) else {
+        return Vec::new();
+    };
+    normalize_file_search_history(items)
+}
+
+fn remember_file_search_query(rt: &mut AppRuntime, query: &str) {
+    let before = rt.file_search_history.clone();
+    push_file_search_history(&mut rt.file_search_history, query);
+    if rt.file_search_history == before {
+        return;
+    }
+    let path = file_search_history_path(&rt.engine);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&rt.file_search_history) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn apply_file_search_history(rt: &mut AppRuntime, idx: usize) {
+    let Some(query) = rt.file_search_history.get(idx).cloned() else {
+        return;
+    };
+    rt.ui.search_query = query.clone();
+    rt.ui.search_cursor = rt.ui.search_query.len();
+    rt.ui.search_select_all = false;
+    rt.ui.caret_visible = true;
+    rt.ui.file_search_hits.clear();
+    rt.ui.file_search_selected_index = 0;
+    rt.ui.file_search_scroll_offset = 0;
+    rt.ui.file_search_elapsed_ms = 0;
+    remember_file_search_query(rt, &query);
+    refresh_file_search_view(rt);
+    render_and_present(rt);
+}
+
+fn d2d_rect_contains(rect: &D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+}
+
+fn file_search_history_rows(
+    ui: &IslandUiModel,
+    history: &[String],
+    paused: bool,
+    fs: bool,
+) -> Option<(D2D_RECT_F, Vec<D2D_RECT_F>)> {
+    if !ui.is_files_view()
+        || !ui.file_search_status.running
+        || !ui.search_query.trim().is_empty()
+        || history.is_empty()
+    {
+        return None;
+    }
+    let (ew, _) = ui.expanded_size();
+    let (left, right, top) = if ui.is_horizontal() {
+        (314.0, 634.0, 40.0)
+    } else {
+        let tb = ui.toolbar_top_y(paused, fs);
+        (12.0, ew - 72.0, tb + 38.0)
+    };
+    let count = history.len().min(FILE_SEARCH_HISTORY_LIMIT);
+    let pad_y = 6.0;
+    let header_h = 18.0;
+    let row_h = 30.0;
+    let bottom = top + pad_y + header_h + count as f32 * row_h + pad_y;
+    let panel = D2D_RECT_F {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let mut rows = Vec::with_capacity(count);
+    for i in 0..count {
+        let row_top = top + pad_y + header_h + i as f32 * row_h;
+        rows.push(D2D_RECT_F {
+            left: left + 6.0,
+            top: row_top,
+            right: right - 6.0,
+            bottom: row_top + row_h,
+        });
+    }
+    Some((panel, rows))
+}
+
 fn refresh_file_search_view(rt: &mut AppRuntime) {
     let cfg = rt.engine.config().file_search.clone();
     let query = rt.ui.search_query.trim().to_string();
@@ -2322,6 +2448,10 @@ fn release_idle_memory(rt: &mut AppRuntime) {
 }
 
 fn collapse_to_pill(rt: &mut AppRuntime) {
+    if rt.ui.is_files_view() && !rt.ui.search_query.trim().is_empty() {
+        let query = rt.ui.search_query.clone();
+        remember_file_search_query(rt, &query);
+    }
     set_trigger_timer_active(rt, false);
     set_caret_timer_active(rt, false);
     rt.drag_candidate = None;
@@ -6613,6 +6743,8 @@ unsafe extern "system" fn wnd_proc(
                             HoverTarget::FilesRow(idx) => {
                                 if let Some(hit) = rt.ui.file_search_hits.get(idx).cloned() {
                                     rt.ui.file_search_selected_index = idx;
+                                    let query = rt.ui.search_query.clone();
+                                    remember_file_search_query(rt, &query);
                                     pending_file_search_action =
                                         Some(PendingPopupMenu::FileSearchOpen {
                                             path: PathBuf::from(&hit.path),
@@ -6716,6 +6848,8 @@ unsafe extern "system" fn wnd_proc(
                             } => {
                                 if let Some(hit) = rt.ui.file_search_hits.get(idx).cloned() {
                                     rt.ui.file_search_selected_index = idx;
+                                    let query = rt.ui.search_query.clone();
+                                    remember_file_search_query(rt, &query);
                                     if !shift && !rt.ui.is_horizontal() {
                                         set_preview_open(rt, !was_previewed);
                                     } else {
@@ -7312,6 +7446,8 @@ unsafe extern "system" fn wnd_proc(
                             if rt.ui.preview_open {
                                 set_preview_open(rt, false);
                             } else if !rt.ui.search_query.is_empty() {
+                                let query = rt.ui.search_query.clone();
+                                remember_file_search_query(rt, &query);
                                 rt.ui.search_clear();
                                 rt.ui.caret_visible = true;
                                 restart_results(rt);
@@ -7340,6 +7476,10 @@ unsafe extern "system" fn wnd_proc(
                             ensure_anim_timer(rt);
                             render_and_present(rt);
                         } else if vk == VK_RETURN.0 {
+                            if !rt.ui.search_query.trim().is_empty() {
+                                let query = rt.ui.search_query.clone();
+                                remember_file_search_query(rt, &query);
+                            }
                             if let Some(hit) = rt
                                 .ui
                                 .file_search_hits
@@ -7918,6 +8058,16 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     let fs = rt.engine.runtime_state().fullscreen_detected;
     let has_banner = rt.ui.has_status_banner(paused, fs);
 
+    // Recent-search dropdown overlays the result area, so it must win hit testing before the
+    // banner/list rows beneath it.
+    if let Some((_, rows)) = file_search_history_rows(&rt.ui, &rt.file_search_history, paused, fs) {
+        for (idx, row) in rows.iter().enumerate() {
+            if d2d_rect_contains(row, x, y) {
+                return HoverTarget::FileSearchHistory(idx);
+            }
+        }
+    }
+
     // 1. Primary Navigation Bar (Row 1: [ Clipboard | Calendar | Shelf | Notifications ] + global Settings / Collapse;
     //    in Horizontal mode the middle also hosts the search field)
     if x >= 0.0 && x < ew && y >= 0.0 && y < IslandUiModel::HEADER_HEIGHT {
@@ -8375,6 +8525,11 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         return None;
     }
 
+    if let HoverTarget::FileSearchHistory(idx) = hit_test_hover(rt, x, y) {
+        apply_file_search_history(rt, idx);
+        return None;
+    }
+
     let (ew, eh) = rt.ui.expanded_size();
     let horiz = rt.ui.is_horizontal();
     let paused = rt.engine.is_paused();
@@ -8453,6 +8608,10 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         let switch_view = |rt: &mut AppRuntime, target: IslandView| {
             if rt.ui.active_view == target {
                 return;
+            }
+            if rt.ui.is_files_view() && !rt.ui.search_query.trim().is_empty() {
+                let query = rt.ui.search_query.clone();
+                remember_file_search_query(rt, &query);
             }
             set_preview_open(rt, false);
             rt.ui.clear_batch();
@@ -8544,6 +8703,10 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                 render_and_present(rt);
             }
             HoverTarget::SearchClear => {
+                if rt.ui.is_files_view() && !rt.ui.search_query.trim().is_empty() {
+                    let query = rt.ui.search_query.clone();
+                    remember_file_search_query(rt, &query);
+                }
                 rt.ui.search_clear();
                 rt.ui.caret_visible = true;
                 restart_results(rt);
@@ -8699,6 +8862,10 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         }
 
         if rt.ui.is_files_view() {
+            if !rt.ui.search_query.trim().is_empty() {
+                let query = rt.ui.search_query.clone();
+                remember_file_search_query(rt, &query);
+            }
             if let Some(hit) = rt.ui.selected_file_hit().cloned() {
                 let path = PathBuf::from(&hit.path);
                 match target {
@@ -8801,6 +8968,8 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                 if let Some(hit) = rt.ui.file_search_hits.get(idx).cloned() {
                     let same = rt.ui.preview_open && rt.ui.file_search_selected_index == idx;
                     rt.ui.file_search_selected_index = idx;
+                    let query = rt.ui.search_query.clone();
+                    remember_file_search_query(rt, &query);
                     let shift = is_key_down(VK_SHIFT.0);
                     if !shift && !rt.ui.is_horizontal() {
                         set_preview_open(rt, !same);
@@ -13167,6 +13336,81 @@ fn render_and_present(app: &mut AppRuntime) {
             }
             rt.PopAxisAlignedClip();
 
+            // Recent file-search queries: shown while the search box is empty and the index
+            // service is running. Drawn after the result clip so it overlays the list like a
+            // dropdown, and hit-tested before the rows beneath it.
+            if let Some((panel, rows)) =
+                file_search_history_rows(&app.ui, &app.file_search_history, paused, fs)
+            {
+                let p = D2D_RECT_F {
+                    left: panel.left + ox,
+                    top: panel.top + oy,
+                    right: panel.right + ox,
+                    bottom: panel.bottom + oy,
+                };
+                let panel_rr = D2D1_ROUNDED_RECT {
+                    rect: p,
+                    radiusX: UiRadius::CARD,
+                    radiusY: UiRadius::CARD,
+                };
+                if let Some(panel_bg) = make_brush(&rt, pal.island_bg) {
+                    rt.FillRoundedRectangle(&panel_rr, &panel_bg);
+                }
+                rt.DrawRoundedRectangle(&panel_rr, &b_card_border, 1.0, None);
+                draw_text(
+                    &rt,
+                    &d2d.font_small,
+                    "最近搜索",
+                    D2D_RECT_F {
+                        left: p.left + 12.0,
+                        top: p.top + 4.0,
+                        right: p.right - 12.0,
+                        bottom: p.top + 22.0,
+                    },
+                    &b_c_ink3,
+                );
+                for (idx, row) in rows.iter().enumerate() {
+                    let r = D2D_RECT_F {
+                        left: row.left + ox,
+                        top: row.top + oy,
+                        right: row.right + ox,
+                        bottom: row.bottom + oy,
+                    };
+                    let hovered = app.ui.hover == HoverTarget::FileSearchHistory(idx);
+                    if hovered {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: r,
+                                radiusX: UiRadius::CONTROL,
+                                radiusY: UiRadius::CONTROL,
+                            },
+                            &b_accent_soft,
+                        );
+                    }
+                    draw_search(
+                        &rt,
+                        r.left + 10.0,
+                        (r.top + r.bottom) * 0.5 - 7.5,
+                        if hovered { &b_accent } else { &b_c_ink3 },
+                        stroke,
+                    );
+                    if let Some(query) = app.file_search_history.get(idx) {
+                        draw_text(
+                            &rt,
+                            &d2d.font_body,
+                            query,
+                            D2D_RECT_F {
+                                left: r.left + 32.0,
+                                top: r.top + 4.0,
+                                right: r.right - 10.0,
+                                bottom: r.bottom - 2.0,
+                            },
+                            if hovered { &b_c_ink1 } else { &b_c_ink2 },
+                        );
+                    }
+                }
+            }
+
             // 5. Footer
             let fy = oy + eh - IslandUiModel::FOOTER_HEIGHT;
             rt.DrawLine(
@@ -14597,5 +14841,29 @@ mod file_empty_card_tests {
         assert!(layout.icon_size < 48.0);
         assert!(layout.show_desc);
         assert!(layout.cta_rect.is_some());
+    }
+
+    #[test]
+    fn file_search_history_keeps_latest_five_unique_queries() {
+        let mut history = Vec::new();
+        for query in ["合同", "PDF", "合同", "  d:\\ ", "", "截图", "发票", "报表", "总结"] {
+            push_file_search_history(&mut history, query);
+        }
+        assert_eq!(history, vec!["总结", "报表", "发票", "截图", "d:\\"]);
+    }
+
+    #[test]
+    fn file_search_history_load_preserves_newest_first_order() {
+        let items = vec![
+            "总结".to_string(),
+            "报表".to_string(),
+            "总结".to_string(),
+            String::new(),
+            " 发票 ".to_string(),
+        ];
+        assert_eq!(
+            normalize_file_search_history(items),
+            vec!["总结", "报表", "发票"]
+        );
     }
 }
