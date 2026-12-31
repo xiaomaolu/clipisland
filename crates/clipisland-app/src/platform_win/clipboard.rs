@@ -31,6 +31,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
 };
 
+pub(super) fn last_write_sequence() -> u32 {
+    LAST_SELF_SEQ.load(Ordering::Relaxed)
+}
+
 static LAST_SELF_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Cached PNG payload backing Win32 delayed-rendering `CF_DIB` (`SetClipboardData(CF_DIB, NULL)`).
 /// Modern apps (WeChat, Chrome, Feishu, Office, VS Code) consume `PNG` immediately in <1ms without

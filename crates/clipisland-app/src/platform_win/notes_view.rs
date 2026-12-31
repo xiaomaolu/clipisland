@@ -135,6 +135,7 @@ pub struct NotesSnapshot {
     pub counts: NoteCounts,
     pub items: Vec<NoteListItem>,
     pub todos: Vec<TodoAggregateItem>,
+    pub desktop_note_ids: std::collections::HashSet<String>,
     pub feedback: Option<String>,
 }
 
@@ -442,6 +443,7 @@ struct TodoRowRects {
     card: BoxD,
     check_hit: BoxD,
     prio_btn: BoxD,
+    desktop_btn: BoxD,
     open_btn: BoxD,
     text_left: f32,
     text_right: f32,
@@ -454,11 +456,13 @@ fn todo_row_rects(layout: &NotesLayout, idx: usize) -> TodoRowRects {
     let bt = top + 15.0;
     let bb = bt + 26.0;
     let open_btn = BoxD::new(card.r - 12.0 - 46.0, bt, card.r - 12.0, bb);
-    let prio_btn = BoxD::new(open_btn.l - 6.0 - 28.0, bt, open_btn.l - 6.0, bb);
+    let desktop_btn = BoxD::new(open_btn.l - 102.0, bt, open_btn.l - 6.0, bb);
+    let prio_btn = BoxD::new(desktop_btn.l - 34.0, bt, desktop_btn.l - 6.0, bb);
     TodoRowRects {
         card,
         check_hit,
         prio_btn,
+        desktop_btn,
         open_btn,
         text_left: check_hit.r + 4.0,
         text_right: (prio_btn.l - 10.0).max(check_hit.r + 40.0),
@@ -539,6 +543,7 @@ enum NotesHit {
     // Todos filter
     TodoCheck(usize),
     TodoPriority(usize),
+    TodoDesktop(usize),
     TodoOpenNote(usize),
     // Versions overlay
     VersionBack,
@@ -623,6 +628,9 @@ fn hit_test(
                     }
                     if r.prio_btn.contains(x, list_y) {
                         return NotesHit::TodoPriority(idx);
+                    }
+                    if r.desktop_btn.contains(x, list_y) {
+                        return NotesHit::TodoDesktop(idx);
                     }
                     return NotesHit::TodoOpenNote(idx);
                 }
@@ -830,16 +838,6 @@ pub fn drain_commands() -> Vec<NotesCommand> {
 
 pub fn current_query_state() -> (NoteFilter, String) {
     LAST_QUERY_STATE.with(|s| s.borrow().clone())
-}
-
-pub(super) fn request_new_note(owner_hwnd: HWND) {
-    if let Some(hwnd) = NOTES_HWND.with(|s| *s.borrow()) {
-        unsafe {
-            if IsWindow(hwnd).as_bool() && save_body_edit(hwnd, true) {
-                push_command(owner_hwnd, NotesCommand::CreateNote);
-            }
-        }
-    }
 }
 
 fn push_command(owner_hwnd: HWND, cmd: NotesCommand) {
@@ -1063,6 +1061,10 @@ pub fn set_dark(dark: bool) {
 /// Selects `note_id` in the right pane and immediately enters in-place edit mode (used after
 /// clicking `+ 新建便签`).
 pub fn select_and_edit_note(note_id: &str) {
+    select_note(note_id, true);
+}
+
+pub fn select_note(note_id: &str, edit: bool) {
     let Some(hwnd) = NOTES_HWND.with(|s| *s.borrow()) else {
         return;
     };
@@ -1085,7 +1087,7 @@ pub fn select_and_edit_note(note_id: &str) {
             st.search_focused = false;
         }
         position_child_edits(hwnd);
-        enter_body_edit(hwnd);
+        if edit { enter_body_edit(hwnd); }
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -1108,6 +1110,7 @@ pub fn update_snapshot(snap: NotesSnapshot) {
             st.snap.counts = snap.counts;
             st.snap.items = snap.items;
             st.snap.todos = snap.todos;
+            st.snap.desktop_note_ids = snap.desktop_note_ids;
             st.snap.feedback = if keep_feedback {
                 snap.feedback
             } else {
@@ -2221,6 +2224,7 @@ fn paint_notes_view(st: &mut NotesViewState) -> bool {
                             st.hover,
                             NotesHit::TodoCheck(i)
                                 | NotesHit::TodoPriority(i)
+                                | NotesHit::TodoDesktop(i)
                                 | NotesHit::TodoOpenNote(i)
                                 if i == idx
                         );
@@ -2349,6 +2353,20 @@ fn paint_notes_view(st: &mut NotesViewState) -> bool {
                             pal.ink_secondary
                         };
                         draw_btn(rt, &d2d.font_btn_center, r.prio_btn, "!", p_bg, p_fg, None);
+                        let on_desktop = st.snap.desktop_note_ids.contains(&todo.note_id);
+                        draw_btn(
+                            rt,
+                            &d2d.font_btn_center,
+                            r.desktop_btn,
+                            if on_desktop { "已在桌面" } else { "便签贴到桌面" },
+                            if st.hover == NotesHit::TodoDesktop(idx) {
+                                soft_btn_hov
+                            } else {
+                                soft_btn_bg
+                            },
+                            if on_desktop { pal.accent } else { pal.ink_secondary },
+                            None,
+                        );
                         draw_btn(
                             rt,
                             &d2d.font_btn_center,
@@ -3273,6 +3291,7 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
             }
         }
         NotesHit::DetailPin => {
+            if !save_body_edit(hwnd, true) { return; }
             if let Some(note_id) = state(hwnd).and_then(|st| st.selected_note_id.clone()) {
                 push_command(owner, NotesCommand::PinToDesktop { note_id });
             }
@@ -3358,6 +3377,13 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
                     owner,
                     NotesCommand::ToggleTodoPriority { note_id, line_idx },
                 );
+            }
+        }
+        NotesHit::TodoDesktop(idx) => {
+            if let Some(note_id) = state(hwnd)
+                .and_then(|st| st.snap.todos.get(idx).map(|t| t.note_id.clone()))
+            {
+                push_command(owner, NotesCommand::PinToDesktop { note_id });
             }
         }
         NotesHit::TodoOpenNote(idx) => {
@@ -3846,7 +3872,8 @@ mod tests {
             let tor = todo_row_rects(&l, 0);
             assert!(tor.check_hit.r < tor.text_left);
             assert!(tor.text_right <= tor.prio_btn.l);
-            assert!(tor.prio_btn.r <= tor.open_btn.l);
+            assert!(tor.prio_btn.r <= tor.desktop_btn.l);
+            assert!(tor.desktop_btn.r <= tor.open_btn.l);
             assert!(tor.open_btn.r <= tor.card.r);
 
             let tr = trash_row_rects(&l, 0);
@@ -3968,6 +3995,14 @@ mod tests {
                 &empty_md, 0.0, x, y
             ),
             NotesHit::TodoCheck(0)
+        );
+        let (x, y) = mid(tor.desktop_btn);
+        assert_eq!(
+            hit_test(
+                &l, false, 0, NoteFilter::OpenTodos, false, 0, 0, 2, false, false, false,
+                &empty_md, 0.0, x, y
+            ),
+            NotesHit::TodoDesktop(0)
         );
         let (x, y) = mid(tor.open_btn);
         assert_eq!(

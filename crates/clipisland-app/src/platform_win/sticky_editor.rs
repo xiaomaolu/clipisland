@@ -196,7 +196,13 @@ pub fn discard_for_card(card: HWND) {
     }
 }
 
-/// Discards any open card editor targeting `note_id` without saving so trashing, restoring a
+pub fn is_editing_note(note_id: &str) -> bool {
+    EDITOR.with(|cell| cell.try_borrow().map_or(true, |editor| {
+        editor.as_ref().is_some_and(|s| s.note_id == note_id)
+    }))
+}
+
+/// Discards any open card editor targeting `note_id` without saving so restoring a
 /// version, or toggling a todo from Settings is never overwritten by a stale close commit.
 pub fn discard_for_note(note_id: &str) {
     if note_id.is_empty() {

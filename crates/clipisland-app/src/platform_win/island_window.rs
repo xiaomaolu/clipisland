@@ -158,7 +158,7 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_A, VK_BACK, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN,
+    GetKeyState, ReleaseCapture, SetCapture, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN,
     VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_J, VK_K, VK_LBUTTON, VK_LEFT, VK_MENU, VK_N, VK_O,
     VK_OEM_COMMA, VK_P, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_Z,
 };
@@ -190,8 +190,11 @@ const TIMER_IDLE_TRIM: usize = 14;
 const IDLE_TRIM_DELAY_MS: u32 = 45_000;
 const TIMER_FILE_SEARCH_PROBE: usize = 15;
 const TIMER_FILE_SEARCH_DEBOUNCE: usize = 16;
+const TIMER_LOCAL_SEARCH: usize = 17;
 #[path = "unified.rs"]
 mod unified;
+#[path = "capture.rs"]
+mod capture;
 const FILE_SEARCH_DEBOUNCE_MS: u32 = 45;
 const FILE_SEARCH_HISTORY_LIMIT: usize = 5;
 
@@ -199,6 +202,7 @@ const FILE_SEARCH_HISTORY_LIMIT: usize = 5;
 /// `APP` `RefCell` borrow so nested messages can never cause a `BorrowMutError`.
 enum PendingPopupMenu {
     SearchAll,
+    ReadNote(String),
     QuickNote,
     ClipboardClear,
     ClipboardContext {
@@ -384,9 +388,13 @@ struct AppRuntime {
     notif_status: NotificationListenerStatus,
     shell_hook_msg: Option<u32>,
     shelf: FileShelf,
+    shelf_undo: Option<FileShelf>,
+    shelf_feedback: bool,
     shelf_icons: HashMap<PathBuf, ID2D1Bitmap>,
     file_search: Option<FileSearchClient>,
     unified_files_for: Option<String>,
+    search_page: Option<unified::State>,
+    resume_search: Option<(String, usize, usize, usize)>,
     file_search_excluded_synced: bool,
     file_search_history: Vec<String>,
     file_preview_cache: Option<FilePreviewInfo>,
@@ -404,6 +412,7 @@ struct AppRuntime {
     panel_scale: f32,
     pointer_monitor: RECT,
     prev_foreground: HWND,
+    pending_paste: Option<(HWND, u32)>,
     boot_instant: Instant,
     last_anim_instant: Instant,
     last_explicit_expand: Instant,
@@ -552,9 +561,13 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             notif_status,
             shell_hook_msg,
             shelf: FileShelf::new(),
+            shelf_undo: None,
+            shelf_feedback: false,
             shelf_icons: HashMap::new(),
             file_search: None,
             unified_files_for: None,
+            search_page: None,
+            resume_search: None,
             file_search_excluded_synced: false,
             file_search_history,
             file_preview_cache: None,
@@ -572,6 +585,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             panel_scale: dpi_scale(hwnd),
             pointer_monitor: active_monitor,
             prev_foreground: HWND::default(),
+            pending_paste: None,
             boot_instant: now,
             last_anim_instant: now,
             last_explicit_expand: now,
@@ -628,9 +642,8 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                     DropEvent::Drop(paths) => {
                         rt.ui.drop_hover_active = false;
                         let now_ms = chrono::Utc::now().timestamp_millis();
-                        let added = rt.shelf.add_paths(paths, now_ms);
                         rt.ui.active_view = IslandView::Shelf;
-                        refresh_shelf_view(rt);
+                        let added = stage_files(rt, paths, now_ms);
                         if added > 0 {
                             rt.ui.toast_message = Some(format!("已暂存 {added} 个文件"));
                         }
@@ -1440,7 +1453,51 @@ fn send_test_notification_from_runtime(rt: &mut AppRuntime) {
     }
 }
 
+fn shelf_transfer_label(ui: &IslandUiModel) -> String {
+    let count = ui.shelf_scope().filter(|it| it.exists).count();
+    format!("复制/拖出 {count}")
+}
+
+fn stage_files(rt: &mut AppRuntime, paths: Vec<PathBuf>, now_ms: i64) -> usize {
+    let added = rt.shelf.add_paths(paths, now_ms);
+    if added > 0 {
+        rt.shelf_undo = None;
+        rt.shelf_feedback = true;
+        if rt.ui.is_shelf_view() {
+            rt.ui.search_clear();
+            restart_results(rt);
+        }
+    }
+    added
+}
+
+fn remove_shelf_paths(rt: &mut AppRuntime, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    rt.shelf_undo = Some(rt.shelf.clone());
+    rt.shelf.remove_paths(paths);
+    rt.ui.anim.clear_refill();
+    refresh_shelf_view(rt);
+}
+
+fn undo_shelf_removal(rt: &mut AppRuntime) {
+    if let Some(previous) = rt.shelf_undo.take() {
+        rt.shelf = previous;
+        rt.ui.anim.clear_refill();
+        refresh_shelf_view(rt);
+        render_and_present(rt);
+    }
+}
+
 fn refresh_shelf_view(rt: &mut AppRuntime) {
+    // A filter change while the mouse is down invalidates the original row/selection.
+    if matches!(rt.drag_candidate, Some(DragCandidate::ShelfItem { .. } | DragCandidate::ShelfAll { .. })) {
+        rt.drag_candidate = None;
+        unsafe { let _ = ReleaseCapture(); }
+    }
+    rt.ui.reset_shelf_marks();
+    rt.shelf_feedback = false;
     rt.shelf.refresh_existence();
     rt.ui.shelf_items = rt.shelf.filtered(&rt.ui.search_query);
     rt.ui.clamp_shelf_selection();
@@ -1920,11 +1977,12 @@ fn run_file_search_open_deferred(path: &std::path::Path, reveal: bool) {
 
 fn restart_results(rt: &mut AppRuntime) {
     rt.unified_files_for = None;
+    unified::schedule(rt);
     rt.ui.file_search_seq = rt.ui.file_search_seq.wrapping_add(1);
     if unified::can_search_files(rt) {
         schedule_file_search_debounced(rt);
     }
-    rt.trigger.set_interaction_locks(rt.ui.preview_pinned, !rt.ui.search_query.is_empty());
+    rt.trigger.set_interaction_locks(rt.ui.preview_pinned, unified::active(rt) || !rt.ui.search_query.is_empty());
     rt.ui.anim.scroll_visual_initialized = false;
     rt.ui.anim.sel_x_initialized = false;
     rt.ui.anim.clear_refill();
@@ -2121,10 +2179,10 @@ fn copy_selected_item(rt: &mut AppRuntime, plain_alt: bool) {
     let Some(item) = rt.ui.selected_item().cloned() else {
         return;
     };
-    copy_item(rt, item, plain_alt);
+    copy_with_policy(rt, item, plain_alt, !rt.ui.is_calendar_view());
 }
 
-fn copy_item(rt: &mut AppRuntime, item: ClipboardItem, plain_alt: bool) {
+fn copy_with_policy(rt: &mut AppRuntime, item: ClipboardItem, plain_alt: bool, allow_paste: bool) {
     let mut color_converted = false;
     let ok = match item.item_type {
         ItemType::Image => rt
@@ -2182,43 +2240,14 @@ fn copy_item(rt: &mut AppRuntime, item: ClipboardItem, plain_alt: bool) {
             .unwrap_or(false),
     };
 
-    if ok {
-        let _ = rt.engine.mark_used(&item.id);
-        let should_paste = !rt.ui.preview_pinned
-            && rt.engine.config().hotkey.auto_paste
-            && !rt.prev_foreground.0.is_null();
-        let msg = if color_converted {
-            if should_paste { "已转换并粘贴" } else { "已转换色值" }
-        } else if should_paste {
-            match (item.item_type, plain_alt) {
-                (ItemType::File, true) => "已粘贴路径",
-                (ItemType::Link, true) => "已粘贴 Markdown",
-                (ItemType::Rich, true) => "已粘贴纯文本",
-                _ => "已粘贴",
-            }
-        } else {
-            match (item.item_type, plain_alt) {
-                (ItemType::File, true) => "已复制路径",
-                (ItemType::Link, true) => "已复制 Markdown",
-                (ItemType::Rich, true) => "已复制纯文本",
-                _ => "已复制",
-            }
-        };
-        if !rt.ui.preview_pinned {
-            collapse_to_pill(rt);
-            if should_paste {
-                unsafe {
-                    let _ = SetTimer(rt.hwnd, TIMER_AUTO_PASTE, 40, None);
-                }
-            }
-            trigger_pill_toast(rt, msg);
-        } else {
-            rt.ui.toast_message = Some(msg.into());
-            render_and_present(rt);
-        }
-    } else {
-        rt.engine.record_error("CLIPBOARD_WRITE_BUSY");
-    }
+    let msg = match (item.item_type, plain_alt) {
+        _ if color_converted => "已转换色值",
+        (ItemType::File, true) => "已复制路径",
+        (ItemType::Link, true) => "已复制 Markdown",
+        (ItemType::Rich, true) => "已复制纯文本",
+        _ => "已复制",
+    };
+    finish_copy(rt, &item.id, ok, msg, allow_paste);
 }
 
 fn build_drag_payload(rt: &AppRuntime, item: &ClipboardItem) -> Option<DragPayload> {
@@ -2425,6 +2454,14 @@ fn sync_monitor_work_area(rt: &mut AppRuntime) -> f32 {
     scale
 }
 
+/// Explicit destinations (file hotkey, drag target, calendar) bypass this preference.
+fn open_home(rt: &mut AppRuntime, acquire_focus: bool) {
+    if !rt.engine.config().hotkey.remember_view || rt.resume_search.is_some() {
+        rt.ui.active_view = IslandView::Clipboard;
+    }
+    expand_island(rt, acquire_focus);
+}
+
 fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
     let started = Instant::now();
     unsafe {
@@ -2435,6 +2472,7 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
         let _ = KillTimer(rt.hwnd, TIMER_TOAST_HIDE);
         let _ = KillTimer(rt.hwnd, TIMER_NOTIF_BANNER_HIDE);
         let _ = KillTimer(rt.hwnd, TIMER_AUTO_PASTE);
+        rt.pending_paste = None;
         let _ = KillTimer(rt.hwnd, TIMER_IDLE_TRIM);
     }
     sync_monitor_work_area(rt);
@@ -2458,7 +2496,7 @@ fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
     if acquire_focus {
         rt.last_explicit_expand = Instant::now();
     }
-    restart_results(rt);
+    if !unified::resume(rt) { restart_results(rt); }
     set_caret_timer_active(rt, true);
     ensure_anim_timer(rt);
     // The VSync handler presents the first moving frame. Instant mode already rendered.
@@ -2484,6 +2522,9 @@ fn release_idle_memory(rt: &mut AppRuntime) {
 }
 
 fn collapse_to_pill(rt: &mut AppRuntime) {
+    rt.search_page = None;
+    unsafe { let _ = KillTimer(rt.hwnd, TIMER_LOCAL_SEARCH); }
+    rt.shelf_feedback = false;
     if rt.ui.is_files_view() && !rt.ui.search_query.trim().is_empty() {
         let query = rt.ui.search_query.clone();
         remember_file_search_query(rt, &query);
@@ -2694,7 +2735,8 @@ fn run_pending_popup_menu(menu: PendingPopupMenu) {
     });
     match menu {
         PendingPopupMenu::SearchAll => unified::show(),
-        PendingPopupMenu::QuickNote => unified::edit_note(None),
+        PendingPopupMenu::ReadNote(id) => unified::open_note(&id, false),
+        PendingPopupMenu::QuickNote => capture::show(),
         PendingPopupMenu::ClipboardClear => run_clipboard_clear_menu_deferred(),
         PendingPopupMenu::ClipboardContext { idx, anchor } => {
             run_clipboard_context_menu_deferred(idx, anchor)
@@ -2907,15 +2949,7 @@ fn compute_item_menu_anchor(rt: &AppRuntime, idx: usize) -> Option<POINT> {
     })
 }
 
-/// Finalizes a Paste As clipboard write: marks the history item used, respects `auto_paste` / `preview_pinned`,
-/// collapses to pill when appropriate, and triggers feedback toast.
-fn finish_paste_as_copy(
-    rt: &mut AppRuntime,
-    item_id: &str,
-    ok: bool,
-    toast_copy: &str,
-    toast_paste: &str,
-) {
+fn finish_copy(rt: &mut AppRuntime, item_id: &str, ok: bool, toast_copy: &str, allow_paste: bool) {
     if !ok {
         rt.engine.record_error("CLIPBOARD_WRITE_BUSY");
         rt.ui.toast_message = Some("剪贴板正忙，请重试".into());
@@ -2923,20 +2957,22 @@ fn finish_paste_as_copy(
         return;
     }
     let _ = rt.engine.mark_used(item_id);
-    let should_paste = !rt.ui.preview_pinned
-        && rt.engine.config().hotkey.auto_paste
-        && !rt.prev_foreground.0.is_null();
-    let msg = if should_paste { toast_paste } else { toast_copy };
     if !rt.ui.preview_pinned {
+        let target = rt.prev_foreground;
+        let seq = super::clipboard::last_write_sequence();
+        let foreground = unsafe { GetForegroundWindow() };
+        let focus_ok = foreground == target || foreground == rt.hwnd;
         collapse_to_pill(rt);
-        if should_paste {
-            unsafe {
-                let _ = SetTimer(rt.hwnd, TIMER_AUTO_PASTE, 40, None);
+        if allow_paste && focus_ok && rt.engine.config().hotkey.auto_paste && !target.0.is_null() && seq != 0 {
+            rt.pending_paste = Some((target, seq));
+            if unsafe { SetTimer(rt.hwnd, TIMER_AUTO_PASTE, 40, None) } != 0 {
+                return;
             }
+            rt.pending_paste = None;
         }
-        trigger_pill_toast(rt, msg);
+        trigger_pill_toast(rt, toast_copy);
     } else {
-        rt.ui.toast_message = Some(msg.into());
+        rt.ui.toast_message = Some(toast_copy.into());
         render_and_present(rt);
     }
 }
@@ -2944,6 +2980,7 @@ fn finish_paste_as_copy(
 /// Direct2D "智能复制为 (Paste As)" context menu for any clipboard item (Right-Click or `Ctrl+Enter`).
 /// Zero `RefCell` borrows are held while `show_popup_menu` runs its modal loop.
 fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
+    const CMD_COPY_ONLY: usize = 0x72A;
     const CMD_COPY_PRIMARY: usize = 0x701;
     const CMD_COPY_PLAIN: usize = 0x702;
     const CMD_TEXT_CLEAN_WS: usize = 0x703;
@@ -2972,6 +3009,8 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
     const CMD_NOTE_NEW: usize = 0x71A;
     const CMD_NOTE_APPEND: usize = 0x71B;
     const CMD_NOTE_TODO: usize = 0x71C;
+    const CMD_NOTE_DESKTOP: usize = 0x729;
+    const CMD_NOTE_PICK: usize = 0x728;
 
     let snapshot = APP.with(|slot| {
         let borrow = slot.borrow();
@@ -2994,18 +3033,9 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         } else {
             None
         };
-        let latest_note = rt
-            .engine
-            .latest_note_id()
-            .ok()
-            .flatten()
-            .and_then(|id| {
-                rt.engine
-                    .get_note(&id)
-                    .ok()
-                    .flatten()
-                    .map(|n| (n.id.clone(), n.display_title()))
-            });
+        let latest_note = (!locked)
+            .then(|| capture::append_target(&rt.engine))
+            .flatten();
         let auto_paste = !rt.ui.preview_pinned
             && rt.engine.config().hotkey.auto_paste
             && !rt.prev_foreground.0.is_null();
@@ -3013,6 +3043,7 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
             rt.hwnd,
             rt.ui.dark_mode,
             auto_paste,
+            rt.prev_foreground,
             locked,
             item,
             plain_opt,
@@ -3021,20 +3052,23 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         ))
     });
 
-    let Some((hwnd, dark_mode, auto_paste, locked, item, plain_opt, html_opt, latest_note)) =
+    let Some((hwnd, dark_mode, auto_paste, target, locked, item, plain_opt, html_opt, latest_note)) =
         snapshot
     else {
         return;
     };
 
     let verb = if auto_paste { "粘贴" } else { "复制" };
-    let primary_lbl = match item.item_type {
+    let target_name = if auto_paste { super::paste::target_name(target) } else { String::new() };
+    let primary_lbl = if !target_name.is_empty() {
+        format!("粘贴到 {target_name}")
+    } else { match item.item_type {
         ItemType::Rich => format!("{verb}原富文本"),
         ItemType::Image => format!("{verb}原图"),
         ItemType::File => format!("{verb}文件引用"),
         ItemType::Link => format!("{verb}链接"),
         ItemType::Text => format!("{verb}原文"),
-    };
+    }};
     let plain_str = plain_opt.as_deref().unwrap_or("");
     let can_table = !locked
         && matches!(item.item_type, ItemType::Text | ItemType::Rich)
@@ -3079,6 +3113,11 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
             .with_enabled(!(item.item_type == ItemType::File && broken_all)),
     );
 
+    if auto_paste {
+        entries.push(MenuEntry::action(CMD_COPY_ONLY, "仅复制")
+            .with_icon(KubaiIcon::Clipboard)
+            .with_enabled(!(item.item_type == ItemType::File && broken_all)));
+    }
     if matches!(item.item_type, ItemType::Rich | ItemType::File) {
         let plain_lbl = if item.item_type == ItemType::File {
             "复制为纯路径文本"
@@ -3088,7 +3127,7 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         entries.push(
             MenuEntry::action(CMD_COPY_PLAIN, plain_lbl)
                 .with_icon(KubaiIcon::AlignLeft)
-                .with_meta("Shift+Enter"),
+                .with_meta(if auto_paste { "" } else { "Shift+Enter" }),
         );
     }
 
@@ -3096,7 +3135,7 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         entries.push(
             MenuEntry::action(CMD_LINK_MD, "复制为 Markdown 链接")
                 .with_icon(KubaiIcon::Code)
-                .with_meta("Shift+Enter"),
+                .with_meta(if auto_paste { "" } else { "Shift+Enter" }),
         );
         entries.push(
             MenuEntry::action(CMD_LINK_OPEN, "在浏览器打开")
@@ -3105,6 +3144,23 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         );
     }
 
+    entries.push(MenuEntry::Separator);
+    entries.push(
+        MenuEntry::action(
+            CMD_TOGGLE_PIN,
+            if item.pinned { "取消置顶" } else { "置顶" },
+        )
+        .with_icon(KubaiIcon::Pin)
+        .with_meta("Ctrl+P"),
+    );
+    entries.push(
+        MenuEntry::action(
+            CMD_TOGGLE_FAV,
+            if item.favorite { "取消收藏" } else { "收藏" },
+        )
+        .with_icon(KubaiIcon::Star)
+        .with_meta("Ctrl+D"),
+    );
     if !locked && matches!(item.item_type, ItemType::Text | ItemType::Rich) && !plain_str.is_empty() {
         entries.push(MenuEntry::Separator);
         entries.push(
@@ -3172,7 +3228,7 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
                     .with_enabled(has_any_existing_file),
             );
             entries.push(
-                MenuEntry::action(CMD_STAGE_SHELF, "放入顶部文件中转站")
+                MenuEntry::action(CMD_STAGE_SHELF, "放入中转站")
                     .with_icon(KubaiIcon::Inbox)
                     .with_enabled(has_any_existing_file),
             );
@@ -3201,7 +3257,7 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
                 .with_icon(KubaiIcon::HardDrive),
         );
         entries.push(
-            MenuEntry::action(CMD_STAGE_SHELF, "暂存到顶部文件中转站")
+            MenuEntry::action(CMD_STAGE_SHELF, "放入中转站")
                 .with_icon(KubaiIcon::Inbox),
         );
     }
@@ -3220,9 +3276,9 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         }
         .filter(|s| !s.trim().is_empty())
     };
-    let latest_note_meta = latest_note
+    let append_label = latest_note
         .as_ref()
-        .map(|(_, t)| t.chars().take(12).collect::<String>())
+        .map(|(_, t)| format!("追加到「{}」", t.chars().take(12).collect::<String>()))
         .unwrap_or_default();
     let todo_converted = note_source_text
         .as_deref()
@@ -3238,13 +3294,16 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
     if note_source_text.is_some() {
         entries.push(MenuEntry::Separator);
         entries.push(
-            MenuEntry::action(CMD_NOTE_NEW, "发到便签").with_icon(KubaiIcon::FileText),
+            MenuEntry::action(CMD_NOTE_NEW, "新建便签").with_icon(KubaiIcon::FileText),
         );
         if latest_note.is_some() {
             entries.push(
-                MenuEntry::action(CMD_NOTE_APPEND, "追加到便签")
-                    .with_icon(KubaiIcon::FileText)
-                    .with_meta(&latest_note_meta),
+                MenuEntry::action(CMD_NOTE_APPEND, &append_label)
+                    .with_icon(KubaiIcon::FileText),
+            );
+            entries.push(
+                MenuEntry::action(CMD_NOTE_PICK, "追加到其他便签…")
+                    .with_icon(KubaiIcon::FileText),
             );
         }
         if !todo_converted.is_empty() {
@@ -3254,25 +3313,17 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
                     .with_meta(&todo_meta),
             );
         }
+        if !item.sensitive {
+            let label = if item.item_type == ItemType::Image { "识别文字贴到桌面" } else { "贴到桌面" };
+            entries.push(
+                MenuEntry::action(CMD_NOTE_DESKTOP, label)
+                    .with_icon(KubaiIcon::Pin)
+                    .with_meta("便签"),
+            );
+        }
     }
 
     entries.push(MenuEntry::Separator);
-    entries.push(
-        MenuEntry::action(
-            CMD_TOGGLE_PIN,
-            if item.pinned { "取消置顶" } else { "置顶" },
-        )
-        .with_icon(KubaiIcon::Pin)
-        .with_meta("Ctrl+P"),
-    );
-    entries.push(
-        MenuEntry::action(
-            CMD_TOGGLE_FAV,
-            if item.favorite { "取消收藏" } else { "收藏" },
-        )
-        .with_icon(KubaiIcon::Star)
-        .with_meta("Ctrl+D"),
-    );
     entries.push(
         MenuEntry::action(CMD_COPY_DIAG, "格式与来源诊断")
             .with_icon(KubaiIcon::Activity)
@@ -3291,6 +3342,12 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         return;
     }
 
+    let append_target = if selected_cmd == CMD_NOTE_PICK {
+        let Some(target) = capture::pick_target() else { return };
+        Some(target)
+    } else {
+        latest_note.map(|(id, _)| id)
+    };
     if selected_cmd == CMD_NOTE_TODO && todo_lines >= 2 {
         use windows::Win32::UI::WindowsAndMessaging::{
             MessageBoxW, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST,
@@ -3318,8 +3375,9 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
             return;
         };
         match selected_cmd {
-            CMD_COPY_PRIMARY => copy_item(rt, item, false),
-            CMD_COPY_PLAIN | CMD_LINK_MD => copy_item(rt, item, true),
+            CMD_COPY_PRIMARY => copy_with_policy(rt, item, false, auto_paste && target == rt.prev_foreground),
+            CMD_COPY_ONLY => copy_with_policy(rt, item, false, false),
+            CMD_COPY_PLAIN | CMD_LINK_MD => copy_with_policy(rt, item, true, false),
             CMD_LINK_OPEN => {
                 let url = item.link_url.unwrap_or(item.preview);
                 if open_url_in_browser(&url) {
@@ -3330,71 +3388,71 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
             CMD_TEXT_CLEAN_WS => {
                 let cleaned = clean_text_whitespace(plain_str);
                 let ok = write_plain_text(rt.hwnd, &rt.formats, &cleaned);
-                finish_paste_as_copy(rt, &item.id, ok, "已复制净空文本", "已粘贴净空文本");
+                finish_copy(rt, &item.id, ok, "已复制净空文本", false);
             }
             CMD_TEXT_HALFWIDTH => {
                 let norm = normalize_fullwidth_and_quotes(plain_str);
                 let ok = write_plain_text(rt.hwnd, &rt.formats, &norm);
-                finish_paste_as_copy(rt, &item.id, ok, "已复制规范化文本", "已粘贴规范化文本");
+                finish_copy(rt, &item.id, ok, "已复制规范化文本", false);
             }
             CMD_TEXT_MD_TABLE => {
                 if let Some(md) = convert_to_markdown_table(plain_str, html_opt.as_deref()) {
                     let ok = write_plain_text(rt.hwnd, &rt.formats, &md);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制 Markdown 表格", "已粘贴 Markdown 表格");
+                    finish_copy(rt, &item.id, ok, "已复制 Markdown 表格", false);
                 }
             }
             CMD_JSON_PRETTY => {
                 if let Some(pretty) = try_pretty_json(plain_str) {
                     let ok = write_plain_text(rt.hwnd, &rt.formats, &pretty);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制格式化 JSON", "已粘贴格式化 JSON");
+                    finish_copy(rt, &item.id, ok, "已复制格式化 JSON", false);
                 }
             }
             CMD_JSON_MINIFY => {
                 if let Some(mini) = try_minify_json(plain_str) {
                     let ok = write_plain_text(rt.hwnd, &rt.formats, &mini);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制单行 JSON", "已粘贴单行 JSON");
+                    finish_copy(rt, &item.id, ok, "已复制单行 JSON", false);
                 }
             }
             CMD_COLOR_HEX => {
                 if let Some(c) = parsed_col {
                     let s = c.to_hex();
                     let ok = write_plain_text(rt.hwnd, &rt.formats, &s);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制 HEX", "已粘贴 HEX");
+                    finish_copy(rt, &item.id, ok, "已复制 HEX", false);
                 }
             }
             CMD_COLOR_RGB => {
                 if let Some(c) = parsed_col {
                     let s = c.to_rgb_string();
                     let ok = write_plain_text(rt.hwnd, &rt.formats, &s);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制 RGB", "已粘贴 RGB");
+                    finish_copy(rt, &item.id, ok, "已复制 RGB", false);
                 }
             }
             CMD_COLOR_HSL => {
                 if let Some(c) = parsed_col {
                     let s = c.to_hsl_string();
                     let ok = write_plain_text(rt.hwnd, &rt.formats, &s);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制 HSL", "已粘贴 HSL");
+                    finish_copy(rt, &item.id, ok, "已复制 HSL", false);
                 }
             }
             CMD_PATH_POSIX => {
                 if let Some(ref src) = path_source {
                     let converted = convert_path_style(src, PathStyle::PosixSlash);
                     let ok = write_plain_text(rt.hwnd, &rt.formats, &converted);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制正斜杠路径", "已粘贴正斜杠路径");
+                    finish_copy(rt, &item.id, ok, "已复制正斜杠路径", false);
                 }
             }
             CMD_PATH_WSL => {
                 if let Some(ref src) = path_source {
                     let converted = convert_path_style(src, PathStyle::WslMount);
                     let ok = write_plain_text(rt.hwnd, &rt.formats, &converted);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制 WSL 路径", "已粘贴 WSL 路径");
+                    finish_copy(rt, &item.id, ok, "已复制 WSL 路径", false);
                 }
             }
             CMD_PATH_WIN => {
                 if let Some(ref src) = path_source {
                     let converted = convert_path_style(src, PathStyle::WindowsBackslash);
                     let ok = write_plain_text(rt.hwnd, &rt.formats, &converted);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制 Windows 路径", "已粘贴 Windows 路径");
+                    finish_copy(rt, &item.id, ok, "已复制 Windows 路径", false);
                 }
             }
             CMD_FILE_REVEAL => {
@@ -3420,9 +3478,7 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
                         }
                     }
                 }
-                let added = rt.shelf.add_paths(paths, now_ms);
-                if added > 0 {
-                    rt.ui.toast_message = Some(format!("已放入中转站 ({added})"));
+                if stage_files(rt, paths, now_ms) > 0 {
                     render_and_present(rt);
                 }
             }
@@ -3433,14 +3489,14 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
                     .and_then(|png| flatten_png_onto_white_png(&png, None))
                     .map(|white_png| write_image_png(rt.hwnd, &rt.formats, &white_png))
                     .unwrap_or(false);
-                finish_paste_as_copy(rt, &item.id, ok, "已复制白底图像", "已粘贴白底图像");
+                finish_copy(rt, &item.id, ok, "已复制白底图像", false);
             }
             CMD_IMG_JPEG_FILE => {
                 if let Ok(jpg_path) = rt.engine.save_image_jpeg_to_exports(&item.id, 86, Some(2560))
                 {
                     let path_str = jpg_path.to_string_lossy().to_string();
                     let ok = write_file_drop(rt.hwnd, &rt.formats, &[path_str]);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制压缩 JPG", "已粘贴压缩 JPG");
+                    finish_copy(rt, &item.id, ok, "已复制压缩 JPG", false);
                 } else {
                     rt.ui.toast_message = Some("JPG 压缩失败".into());
                     render_and_present(rt);
@@ -3449,7 +3505,7 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
             CMD_IMG_OCR_TEXT => {
                 if let Some(ocr) = extract_ocr_text(&item.metadata_json) {
                     let ok = write_plain_text(rt.hwnd, &rt.formats, &ocr);
-                    finish_paste_as_copy(rt, &item.id, ok, "已复制 OCR 文字", "已粘贴 OCR 文字");
+                    finish_copy(rt, &item.id, ok, "已复制 OCR 文字", false);
                 }
             }
             CMD_IMG_EXPORT_PNG => {
@@ -3495,6 +3551,18 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
             CMD_DELETE => {
                 delete_item_with_undo(rt, &item.id);
             }
+            CMD_NOTE_DESKTOP if !item.sensitive => {
+                if let Some(text) = note_source_text.as_deref() {
+                    match pin_clip_in_rt(rt, &item.id, text) {
+                        Ok(cfg) => {
+                            synced_widget_cfg = Some(cfg);
+                            trigger_pill_toast(rt, "已贴到桌面");
+                        }
+                        Err(msg) => trigger_pill_toast(rt, &msg),
+                    }
+                    sync_notes_view_if_open(rt, None);
+                }
+            }
             CMD_NOTE_NEW => {
                 if let Some(ref text) = note_source_text {
                     match rt.engine.create_note("", text, Some(&item.id)) {
@@ -3508,11 +3576,12 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
                     }
                 }
             }
-            CMD_NOTE_APPEND => {
-                if let (Some(ref text), Some((ref target_id, _))) = (&note_source_text, &latest_note)
+            CMD_NOTE_APPEND | CMD_NOTE_PICK => {
+                if let (Some(ref text), Some(ref target_id)) = (&note_source_text, &append_target)
                 {
                     match rt.engine.append_to_note(target_id, text) {
                         Ok(updated) => {
+                            capture::remember_target(&rt.engine, target_id);
                             synced_widget_cfg =
                                 sync_note_to_desktop_cards_in_rt(rt, &updated.id, None, &updated.body);
                             sync_notes_view_if_open(rt, None);
@@ -3943,6 +4012,11 @@ fn build_notes_snapshot(
     feedback: Option<String>,
 ) -> notes_view::NotesSnapshot {
     let counts = rt.engine.note_counts().unwrap_or_default();
+    let cards = &rt.engine.config().desktop_widgets;
+    let desktop_note_ids: std::collections::HashSet<String> = cards.widgets.iter()
+        .filter(|w| cards.enabled && w.kind.is_sticky_note() && w.visible && !w.note_id.is_empty())
+        .map(|w| w.note_id.clone())
+        .collect();
     if filter == NoteFilter::OpenTodos {
         let todos = rt.engine.list_open_todos(query).unwrap_or_default();
         return notes_view::NotesSnapshot {
@@ -3951,18 +4025,10 @@ fn build_notes_snapshot(
             counts,
             items: Vec::new(),
             todos,
+            desktop_note_ids,
             feedback,
         };
     }
-    let on_desktop: std::collections::HashSet<&str> = rt
-        .engine
-        .config()
-        .desktop_widgets
-        .widgets
-        .iter()
-        .filter(|w| w.kind.is_sticky_note() && w.visible && !w.note_id.is_empty())
-        .map(|w| w.note_id.as_str())
-        .collect();
     let items = rt
         .engine
         .list_notes(filter, query)
@@ -3973,7 +4039,7 @@ fn build_notes_snapshot(
             let preview = n.preview(120);
             let (todo_done, todo_total) = n.todo_counts();
             let high_priority_todos = n.high_priority_open_todos();
-            let on_desk = on_desktop.contains(n.id.as_str());
+            let on_desk = desktop_note_ids.contains(n.id.as_str());
             notes_view::NoteListItem {
                 id: n.id,
                 display_title,
@@ -3996,6 +4062,7 @@ fn build_notes_snapshot(
         counts,
         items,
         todos: Vec::new(),
+        desktop_note_ids,
         feedback,
     }
 }
@@ -4278,6 +4345,63 @@ pub(super) fn save_notes_editor(
     Ok(())
 }
 
+fn pin_clip_in_rt(rt: &mut AppRuntime, clip_id: &str, text: &str) -> Result<AppConfig, String> {
+    // Only consider linked cards. A changed note is independent user data; never replace it.
+    let body = DesktopWidgetConfig::normalize_body_newlines(text);
+    let cards = &rt.engine.config().desktop_widgets.widgets;
+    for card in cards.iter().filter(|w| w.kind.is_sticky_note() && w.body == body) {
+        if let Ok(Some(note)) = rt.engine.get_note(&card.note_id) {
+            if note.source_clipboard_id.as_deref() == Some(clip_id)
+                && note.deleted_at.is_none() && note.body == body
+            {
+                return pin_note_in_rt(rt, &note);
+            }
+        }
+    }
+    if cards.len() >= MAX_DESKTOP_WIDGETS {
+        return Err(format!("桌面卡已达上限 ({MAX_DESKTOP_WIDGETS})"));
+    }
+    let note = rt.engine.create_note("", &body, Some(clip_id)).map_err(|err| match err {
+        clipisland_core::model::CoreError::InvalidArgument(msg) => msg,
+        _ => "创建便签失败".to_owned(),
+    })?;
+    pin_note_in_rt(rt, &note).map_err(|_| "已保存到便签，未能显示到桌面".to_owned())
+}
+
+fn pin_note_in_rt(rt: &mut AppRuntime, note: &notes::Note) -> Result<AppConfig, String> {
+    let mut cfg = rt.engine.config().clone();
+    let dark = resolve_dark(&cfg);
+    note.show_on_desktop(&mut cfg.desktop_widgets, dark).map_err(|err| match err {
+        clipisland_core::model::CoreError::InvalidArgument(msg) => msg,
+        _ => "无法显示便签".to_owned(),
+    })?;
+    rt.engine.update_config(cfg, &WindowsDpapiProtector).map_err(|_| {
+        rt.engine.record_error("CONFIG_SAVE_FAILED");
+        "保存桌面卡失败".to_owned()
+    })?;
+    let live = rt.engine.config().clone();
+    refresh_settings_config(&live);
+    Ok(live)
+}
+
+pub(super) fn pin_note_to_desktop(note_id: &str) -> Result<(), String> {
+    let cfg = APP.with(|slot| -> Result<AppConfig, String> {
+        let mut borrow = slot.try_borrow_mut().map_err(|_| "正在处理，请重试")?;
+        let rt = borrow.as_mut().ok_or("便签不可用")?;
+        let result = rt.engine.get_note(note_id).map_err(|_| "读取便签失败".to_owned())
+            .and_then(|note| note.ok_or_else(|| "便签已移除".to_owned()))
+            .and_then(|note| pin_note_in_rt(rt, &note));
+        let feedback = match &result {
+            Ok(_) => "已将整张便签贴到桌面".to_owned(),
+            Err(msg) => msg.clone(),
+        };
+        sync_notes_view_if_open(rt, Some(feedback));
+        result
+    })?;
+    desktop_widgets::sync(&cfg);
+    Ok(())
+}
+
 fn handle_notes_commands() {
     for cmd in notes_view::drain_commands() {
         match cmd {
@@ -4341,98 +4465,28 @@ fn handle_notes_commands() {
                 }
             }
             notes_view::NotesCommand::PinToDesktop { note_id } => {
-                let synced_cfg = APP.with(|slot| {
-                    let Ok(mut borrow) = slot.try_borrow_mut() else {
-                        return None;
-                    };
-                    let rt = borrow.as_mut()?;
-                    let Some(note) = rt.engine.get_note(&note_id).ok().flatten() else {
-                        return None;
-                    };
-                    if note.deleted_at.is_some() {
-                        return None;
-                    }
-                    let mut cfg = rt.engine.config().clone();
-                    let feedback: String;
-                    let mut need_save = false;
-                    if let Some(existing) = cfg
-                        .desktop_widgets
-                        .widgets
-                        .iter_mut()
-                        .find(|w| w.kind.is_sticky_note() && w.note_id == note_id)
-                    {
-                        cfg.desktop_widgets.enabled = true;
-                        existing.visible = true;
-                        existing.title = note.title.clone();
-                        existing.body = note.body.clone();
-                        feedback = "已在桌面显示该便签卡".to_string();
-                        need_save = true;
-                    } else if cfg.desktop_widgets.widgets.len() >= MAX_DESKTOP_WIDGETS {
-                        feedback = format!("桌面卡已达上限 ({MAX_DESKTOP_WIDGETS})");
-                    } else {
-                        let idx = cfg.desktop_widgets.widgets.len();
-                        let dark = resolve_dark(&cfg);
-                        let mut card = DesktopWidgetConfig::for_kind_with_theme(
-                            WidgetKind::StickyNote,
-                            idx,
-                            dark,
-                        );
-                        card.note_id = note.id.clone();
-                        card.title = note.title.clone();
-                        card.body = note.body.clone();
-                        cfg.desktop_widgets.widgets.push(card);
-                        cfg.desktop_widgets.enabled = true;
-                        feedback = "已放到桌面".to_string();
-                        need_save = true;
-                    }
-                    let mut out_cfg = None;
-                    if need_save {
-                        let protector = WindowsDpapiProtector;
-                        if rt.engine.update_config(cfg, &protector).is_ok() {
-                            let live = rt.engine.config().clone();
-                            refresh_settings_config(&live);
-                            out_cfg = Some(live);
-                        } else {
-                            rt.engine.record_error("CONFIG_SAVE_FAILED");
-                        }
-                    }
-                    sync_notes_view_if_open(rt, Some(feedback));
-                    out_cfg
-                });
-                if let Some(cfg) = synced_cfg {
-                    desktop_widgets::sync(&cfg);
-                }
+                let _ = pin_note_to_desktop(&note_id);
             }
             notes_view::NotesCommand::TrashNote { note_id } => {
-                sticky_editor::discard_for_note(&note_id);
                 let synced_cfg = APP.with(|slot| {
-                    let Ok(mut borrow) = slot.try_borrow_mut() else {
-                        return None;
-                    };
+                    let mut borrow = slot.try_borrow_mut().ok()?;
                     let rt = borrow.as_mut()?;
-                    let _ = rt.engine.trash_note(&note_id);
-                    let had_card = rt
-                        .engine
-                        .config()
-                        .desktop_widgets
-                        .widgets
-                        .iter()
-                        .any(|w| w.kind.is_sticky_note() && w.note_id == note_id);
-                    let mut out_cfg = None;
-                    if had_card {
-                        let mut cfg = rt.engine.config().clone();
-                        cfg.desktop_widgets
-                            .widgets
-                            .retain(|w| !(w.kind.is_sticky_note() && w.note_id == note_id));
-                        let protector = WindowsDpapiProtector;
-                        if rt.engine.update_config(cfg, &protector).is_ok() {
-                            let live = rt.engine.config().clone();
-                            refresh_settings_config(&live);
-                            out_cfg = Some(live);
-                        }
+                    if sticky_editor::is_editing_note(&note_id) {
+                        sync_notes_view_if_open(rt, Some("请先完成桌面编辑".to_owned()));
+                        return None;
                     }
-                    sync_notes_view_if_open(rt, Some("已移入回收站（保留 30 天）".to_string()));
-                    out_cfg
+                    let before = rt.engine.config().desktop_widgets.clone();
+                    let message = match rt.engine.trash_note_and_detach(&note_id, &WindowsDpapiProtector) {
+                        Ok(true) => "已移入回收站（保留 30 天）",
+                        _ => "移入回收站失败，请重试",
+                    };
+                    sync_notes_view_if_open(rt, Some(message.to_owned()));
+                    if rt.engine.config().desktop_widgets == before {
+                        return None;
+                    }
+                    let live = rt.engine.config().clone();
+                    refresh_settings_config(&live);
+                    Some(live)
                 });
                 if let Some(cfg) = synced_cfg {
                     desktop_widgets::sync(&cfg);
@@ -5005,56 +5059,63 @@ fn run_shelf_context_menu_deferred(idx: usize) {
     let prepared = APP.with(|slot| {
         let borrow = slot.borrow();
         let rt = borrow.as_ref()?;
-        let item = rt.ui.shelf_items.get(idx)?.clone();
-        Some((rt.hwnd, rt.ui.dark_mode, item))
+        let item = rt.ui.shelf_items.get(idx)?;
+        let paths = if rt.ui.shelf_marked.contains(&item.path) {
+            rt.ui.shelf_scope().map(|it| it.path.clone()).collect()
+        } else {
+            vec![item.path.clone()]
+        };
+        Some((rt.hwnd, rt.ui.dark_mode, paths))
     });
-    let Some((hwnd, dark_mode, item)) = prepared else {
+    let Some((hwnd, dark_mode, paths)) = prepared else {
         return;
     };
+    let Some(first) = paths.first() else { return };
+    let multi = paths.len() > 1;
+    let meta = if multi { format!("{} 项", paths.len()) } else { String::new() };
 
     const CMD_OPEN: usize = 0x501;
     const CMD_REVEAL: usize = 0x502;
     const CMD_COPY_FILE: usize = 0x503;
     const CMD_COPY_PATH: usize = 0x504;
     const CMD_REMOVE: usize = 0x505;
-    let entries = [
-        MenuEntry::action(CMD_OPEN, "打开").with_icon(KubaiIcon::Eye),
-        MenuEntry::action(CMD_REVEAL, "定位文件").with_icon(KubaiIcon::Folder),
-        MenuEntry::Separator,
-        MenuEntry::action(CMD_COPY_FILE, "复制文件").with_icon(KubaiIcon::Clipboard),
-        MenuEntry::action(CMD_COPY_PATH, "复制路径").with_icon(KubaiIcon::Link),
+    let mut entries = Vec::new();
+    if !multi {
+        entries.push(MenuEntry::action(CMD_OPEN, "打开").with_icon(KubaiIcon::Eye));
+        entries.push(MenuEntry::action(CMD_REVEAL, "定位文件").with_icon(KubaiIcon::Folder));
+        entries.push(MenuEntry::Separator);
+    }
+    entries.extend([
+        MenuEntry::action(CMD_COPY_FILE, "复制文件").with_icon(KubaiIcon::Clipboard).with_meta(&meta),
+        MenuEntry::action(CMD_COPY_PATH, "复制路径").with_icon(KubaiIcon::Link).with_meta(&meta),
         MenuEntry::Separator,
         MenuEntry::action(CMD_REMOVE, "从中转站移除")
             .with_icon(KubaiIcon::Trash)
+            .with_meta(&meta)
             .danger(),
-    ];
+    ]);
     let selected_cmd = show_popup_menu(hwnd, None, dark_mode, false, &entries);
-
     if selected_cmd == 0 {
+        return;
+    }
+    if matches!(selected_cmd, CMD_OPEN | CMD_REVEAL) {
+        run_file_search_open_deferred(first, selected_cmd == CMD_REVEAL);
         return;
     }
 
     APP.with(|slot| {
         if let Some(ref mut rt) = *slot.borrow_mut() {
             match selected_cmd {
-                CMD_OPEN => {
-                    let _ = open_shell_path(&item.path);
-                    collapse_to_pill(rt);
-                }
-                CMD_REVEAL => {
-                    let _ = reveal_in_explorer(&item.path);
-                }
-                CMD_COPY_FILE => copy_shelf_paths_to_clipboard(rt, &[item.path]),
+                CMD_COPY_FILE => copy_shelf_paths_to_clipboard(rt, &paths),
                 CMD_COPY_PATH => {
-                    let p = item.path.to_string_lossy().to_string();
+                    let p = paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\r\n");
                     if write_plain_text(rt.hwnd, &rt.formats, &p) {
                         collapse_to_pill(rt);
                         trigger_pill_toast(rt, "已复制路径");
                     }
                 }
                 CMD_REMOVE => {
-                    rt.shelf.remove_by_path(&item.path);
-                    refresh_shelf_view(rt);
+                    remove_shelf_paths(rt, &paths);
                     render_and_present(rt);
                 }
                 _ => {}
@@ -5081,12 +5142,12 @@ fn run_file_search_context_menu_deferred(idx: usize) {
     const CMD_ADD_SHELF: usize = 0x525;
     let entries = [
         MenuEntry::action(CMD_OPEN, "打开").with_icon(KubaiIcon::Eye),
-        MenuEntry::action(CMD_REVEAL, "定位目录").with_icon(KubaiIcon::Folder),
+        MenuEntry::action(CMD_REVEAL, "定位文件").with_icon(KubaiIcon::Folder),
         MenuEntry::Separator,
         MenuEntry::action(CMD_COPY_FILE, "复制文件").with_icon(KubaiIcon::Clipboard),
         MenuEntry::action(CMD_COPY_PATH, "复制路径").with_icon(KubaiIcon::Link),
         MenuEntry::Separator,
-        MenuEntry::action(CMD_ADD_SHELF, "放入中转站").with_icon(KubaiIcon::Folder),
+        MenuEntry::action(CMD_ADD_SHELF, "放入中转站").with_icon(KubaiIcon::Inbox),
     ];
     let selected_cmd = show_popup_menu(hwnd, None, dark_mode, false, &entries);
     if selected_cmd == 0 {
@@ -5122,10 +5183,7 @@ fn run_file_search_context_menu_deferred(idx: usize) {
                 }
                 CMD_ADD_SHELF => {
                     let now_ms = chrono::Utc::now().timestamp_millis();
-                    let added = rt.shelf.add_paths(vec![path], now_ms);
-                    if added > 0 {
-                        rt.ui.toast_message = Some("已放入中转站".to_string());
-                    }
+                    stage_files(rt, vec![path], now_ms);
                     render_and_present(rt);
                 }
                 _ => {}
@@ -5250,12 +5308,12 @@ pub(super) fn add_files_to_shelf_from_external(paths: Vec<PathBuf>) {
             return;
         };
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let added = rt.shelf.add_paths(paths, now_ms);
-        rt.ui.active_view = IslandView::Shelf;
-        refresh_shelf_view(rt);
+        if rt.ui.visibility != IslandVisibility::Expanded {
+            rt.ui.active_view = IslandView::Shelf;
+        }
+        let added = stage_files(rt, paths, now_ms);
         if added > 0 {
             if rt.ui.visibility == IslandVisibility::Expanded {
-                rt.ui.toast_message = Some(format!("已放入中转站 ({added})"));
                 render_and_present(rt);
             } else {
                 trigger_pill_toast(rt, &format!("已暂存 {added} 个文件"));
@@ -5532,7 +5590,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                         TriggerAction::Expand { .. } => {
                             rt.active_monitor = mon_rect;
-                            expand_island(rt, false);
+                            open_home(rt, false);
                         }
                         TriggerAction::CollapseToPill => collapse_to_pill(rt),
                         TriggerAction::None => {
@@ -5937,6 +5995,7 @@ unsafe extern "system" fn wnd_proc(
                                             rt.unified_files_for = Some(rt.ui.search_query.clone());
                                         }
                                         rt.ui.set_file_search_results(hits, elapsed_ms);
+                                        unified::files_ready(rt);
                                         if rt.ui.preview_open && rt.ui.is_files_view() {
                                             if rt.ui.file_search_hits.is_empty() {
                                                 rt.ui.preview_open = false;
@@ -6206,7 +6265,7 @@ unsafe extern "system" fn wnd_proc(
                             let mut pt = POINT::default();
                             let _ = GetCursorPos(&mut pt);
                             rt.active_monitor = monitor_for_point(pt).0;
-                            expand_island(rt, false);
+                            open_home(rt, false);
                             // Consume this VSync rather than waiting another refresh.
                             if !rt.anim_timer_running {
                                 return;
@@ -6326,7 +6385,16 @@ unsafe extern "system" fn wnd_proc(
                         dismiss_notif_banner(rt);
                     } else if id == TIMER_AUTO_PASTE {
                         let _ = KillTimer(hwnd, TIMER_AUTO_PASTE);
-                        send_direct_paste(rt.prev_foreground);
+                        if let Some((target, seq)) = rt.pending_paste.take() {
+                            let msg = if send_direct_paste(target, seq) {
+                                "已发送粘贴快捷键"
+                            } else if windows::Win32::System::DataExchange::GetClipboardSequenceNumber() != seq {
+                                "剪贴板已变化，未粘贴"
+                            } else {
+                                "已复制，未粘贴"
+                            };
+                            trigger_pill_toast(rt, msg);
+                        }
                     } else if id == TIMER_STARTUP_UPDATE_CHECK {
                         let _ = KillTimer(hwnd, TIMER_STARTUP_UPDATE_CHECK);
                         if rt.engine.config().auto_check_updates {
@@ -6346,7 +6414,7 @@ unsafe extern "system" fn wnd_proc(
                                 let mut pt = POINT::default();
                                 let _ = GetCursorPos(&mut pt);
                                 rt.active_monitor = monitor_for_point(pt).0;
-                                expand_island(rt, false);
+                                open_home(rt, false);
                             }
                             TriggerAction::CollapseToPill if !rt.popup_menu_active => {
                                 collapse_to_pill(rt);
@@ -6374,6 +6442,9 @@ unsafe extern "system" fn wnd_proc(
                         let _ = KillTimer(hwnd, TIMER_FILE_SEARCH_PROBE);
                         let client = ensure_file_search_client(rt);
                         client.request_status();
+                    } else if id == TIMER_LOCAL_SEARCH {
+                        unified::refresh(rt);
+                        render_and_present(rt);
                     } else if id == TIMER_FILE_SEARCH_DEBOUNCE {
                         let _ = KillTimer(hwnd, TIMER_FILE_SEARCH_DEBOUNCE);
                         if rt.ui.is_files_view() || unified::can_search_files(rt) {
@@ -6437,7 +6508,7 @@ unsafe extern "system" fn wnd_proc(
         WM_HOTKEY => {
             if wparam.0 as i32 == super::hotkey::HOTKEY_ID_QUICK_NOTE {
                 if APP.with(|slot| slot.try_borrow().is_ok_and(|app| app.as_ref().is_some_and(|rt| !rt.popup_menu_active))) {
-                    unified::edit_note(None);
+                    capture::show();
                 }
                 return LRESULT(0);
             }
@@ -6451,7 +6522,7 @@ unsafe extern "system" fn wnd_proc(
                             let mut pt = POINT::default();
                             let _ = GetCursorPos(&mut pt);
                             rt.active_monitor = monitor_for_point(pt).0;
-                            expand_island(rt, true);
+                            open_home(rt, true);
                         }
                     } else if id == HOTKEY_ID_PAUSE {
                         let next = !rt.engine.is_paused();
@@ -6470,7 +6541,7 @@ unsafe extern "system" fn wnd_proc(
                             let _ = GetCursorPos(&mut pt);
                             rt.active_monitor = monitor_for_point(pt).0;
                             rt.ui.active_view = IslandView::Files;
-                            rt.ui.search_clear();
+                            rt.search_page = None;
                             rt.ui.caret_visible = true;
                             rt.ui.anim.sel_y_initialized = false;
                             rt.ui.anim.sel_x_initialized = false;
@@ -6529,7 +6600,7 @@ unsafe extern "system" fn wnd_proc(
             } else if lparam.0 as u32 == WM_LBUTTONDOWN {
                 APP.with(|slot| {
                     if let Some(ref mut rt) = *slot.borrow_mut() {
-                        expand_island(rt, true);
+                        open_home(rt, true);
                     }
                 });
             }
@@ -6592,7 +6663,7 @@ unsafe extern "system" fn wnd_proc(
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     match cmd {
-                        MENU_ID_OPEN => expand_island(rt, true),
+                        MENU_ID_OPEN => open_home(rt, true),
                         MENU_ID_PAUSE => {
                             let next = !rt.engine.is_paused();
                             rt.engine.set_paused(next);
@@ -6669,6 +6740,10 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     let px = to_island_local_x(rt, x);
                     let hit = hit_test_hover(rt, px, y);
+                    if unified::hit(rt, px, y).is_some() {
+                        pending_popup = unified::click(rt, hit);
+                        return;
+                    }
                     let (_, prev_y, _, prev_h) = rt.ui.visual_preview_rect_logical();
                     // Grab-and-pan inside the Image Preview canvas (never resets zoom on click!)
                     if rt.ui.visibility == IslandVisibility::Expanded
@@ -6686,7 +6761,17 @@ unsafe extern "system" fn wnd_proc(
                         SetCapture(hwnd);
                         return;
                     }
-                    // Allow drag-out from item body or Shelf items / "全部拖出" button
+                    if let HoverTarget::ShelfRow(idx) = hit {
+                        let ctrl = is_key_down(VK_CONTROL.0);
+                        let shift = is_key_down(VK_SHIFT.0);
+                        rt.ui.mark_shelf_row(idx, ctrl, shift);
+                        if ctrl || shift {
+                            ensure_anim_timer(rt);
+                            render_and_present(rt);
+                            return;
+                        }
+                    }
+                    // A drag and a click resolve to the same visible file set.
                     if rt.ui.visibility == IslandVisibility::Expanded
                         && !rt.ui.batch_mode
                         && !is_key_down(VK_CONTROL.0)
@@ -6761,6 +6846,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut guard) = slot.try_borrow_mut() {
                     if let Some(ref mut rt) = *guard {
                         let px = to_island_local_x(rt, x);
+                        if unified::active(rt) { return; }
                         if rt.drag_candidate.take().is_some() {
                             let _ = ReleaseCapture();
                         }
@@ -6886,17 +6972,11 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             }
                             DragCandidate::ShelfItem { idx, .. } => {
-                                if let Some(item) = rt.ui.shelf_items.get(idx).cloned() {
-                                    rt.ui.shelf_selected_index = idx;
-                                    if shift {
-                                        reveal_in_explorer(&item.path);
-                                    } else {
-                                        copy_shelf_paths_to_clipboard(rt, &[item.path]);
-                                    }
-                                }
+                                let paths = rt.ui.shelf_action_paths(Some(idx));
+                                copy_shelf_paths_to_clipboard(rt, &paths);
                             }
                             DragCandidate::ShelfAll { .. } => {
-                                let paths = rt.shelf.existing_paths();
+                                let paths = rt.ui.shelf_action_paths(None);
                                 copy_shelf_paths_to_clipboard(rt, &paths);
                             }
                             DragCandidate::FileSearchItem {
@@ -6991,16 +7071,13 @@ unsafe extern "system" fn wnd_proc(
                                         }
                                     }
                                     DragCandidate::ShelfItem { idx, .. } => {
-                                        if let Some(item) = rt.ui.shelf_items.get(idx) {
-                                            if item.path.exists() {
-                                                drag_to_launch = Some(DragLaunch::Shelf {
-                                                    paths: vec![item.path.clone()],
-                                                });
-                                            }
+                                        let paths = rt.ui.shelf_action_paths(Some(idx));
+                                        if !paths.is_empty() {
+                                            drag_to_launch = Some(DragLaunch::Shelf { paths });
                                         }
                                     }
                                     DragCandidate::ShelfAll { .. } => {
-                                        let paths = rt.shelf.existing_paths();
+                                        let paths = rt.ui.shelf_action_paths(None);
                                         if !paths.is_empty() {
                                             drag_to_launch = Some(DragLaunch::Shelf { paths });
                                         }
@@ -7088,8 +7165,7 @@ unsafe extern "system" fn wnd_proc(
                                     rt.ole_drag_active = false;
                                     if dropped {
                                         if rt.engine.config().shelf.auto_clear_after_drag {
-                                            rt.shelf.remove_paths(&paths);
-                                            refresh_shelf_view(rt);
+                                            remove_shelf_paths(rt, &paths);
                                         }
                                         if !rt.ui.preview_pinned {
                                             collapse_to_pill(rt);
@@ -7197,6 +7273,10 @@ unsafe extern "system" fn wnd_proc(
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     if rt.ui.visibility == IslandVisibility::Expanded {
+                        if unified::active(rt) {
+                            unified::scroll(rt, -(delta.signum() as isize));
+                            return;
+                        }
                         let zooming_preview = rt.ui.preview_open
                             && rt.ui.hover.is_preview()
                             && rt
@@ -7273,6 +7353,12 @@ unsafe extern "system" fn wnd_proc(
                         && (b'1' as u16..=b'9' as u16).contains(&vk)
                     {
                         let offset = (vk - b'1' as u16) as usize;
+                        if unified::active(rt) {
+                            handled = true;
+                            let idx = rt.search_page.as_ref().unwrap().offset + offset;
+                            pending_popup = unified::click(rt, HoverTarget::UnifiedRow(idx));
+                            return;
+                        }
                         if rt.ui.is_notifications_view() {
                             let target = rt.ui.notif_scroll_offset + offset;
                             if let Some(notif) = rt.ui.notifications.get(target).cloned() {
@@ -7326,6 +7412,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     let ctrl = is_key_down(VK_CONTROL.0);
                     let shift = is_key_down(VK_SHIFT.0);
+                    if unified::key(rt, vk, ctrl, shift, &mut pending_popup) { return; }
                     if ctrl {
                         if shift && vk == VK_N.0 {
                             pending_popup = Some(PendingPopupMenu::QuickNote);
@@ -7457,8 +7544,17 @@ unsafe extern "system" fn wnd_proc(
                     }
 
                     if rt.ui.is_shelf_view() {
-                        if vk == VK_ESCAPE.0 {
-                            if !rt.ui.search_query.is_empty() {
+                        if ctrl && vk == VK_C.0 {
+                            let row = rt.ui.shelf_marked.is_empty().then_some(rt.ui.shelf_selected_index);
+                            let paths = rt.ui.shelf_action_paths(row);
+                            copy_shelf_paths_to_clipboard(rt, &paths);
+                        } else if ctrl && vk == VK_Z.0 {
+                            undo_shelf_removal(rt);
+                        } else if vk == VK_ESCAPE.0 {
+                            if !rt.ui.shelf_marked.is_empty() {
+                                rt.ui.reset_shelf_marks();
+                                render_and_present(rt);
+                            } else if !rt.ui.search_query.is_empty() {
                                 rt.ui.search_clear();
                                 rt.ui.caret_visible = true;
                                 restart_results(rt);
@@ -7481,20 +7577,22 @@ unsafe extern "system" fn wnd_proc(
                             ensure_anim_timer(rt);
                             render_and_present(rt);
                         } else if vk == VK_RETURN.0 {
-                            if let Some(item) = rt.ui.selected_shelf_item().cloned() {
-                                if shift {
-                                    reveal_in_explorer(&item.path);
-                                } else {
-                                    open_shell_path(&item.path);
-                                    collapse_to_pill(rt);
-                                }
+                            if let Some(item) = rt.ui.selected_shelf_item() {
+                                pending_popup = Some(PendingPopupMenu::FileSearchOpen {
+                                    path: item.path.clone(),
+                                    reveal: shift,
+                                });
                             }
                         } else if vk == VK_DELETE.0 && rt.ui.search_query.is_empty() {
                             if let Some(item) = rt.ui.selected_shelf_item().cloned() {
                                 let pos = rt.ui.shelf_selected_index;
                                 let prev_scroll = rt.ui.shelf_scroll_offset;
-                                rt.shelf.remove_by_path(&item.path);
-                                refresh_shelf_view(rt);
+                                let paths = if rt.ui.shelf_marked.is_empty() {
+                                    vec![item.path]
+                                } else {
+                                    rt.ui.shelf_scope().map(|it| it.path.clone()).collect()
+                                };
+                                remove_shelf_paths(rt, &paths);
                                 if rt.ui.shelf_scroll_offset == prev_scroll
                                     && pos < rt.ui.shelf_items.len()
                                 {
@@ -8135,6 +8233,7 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     let fs = rt.engine.runtime_state().fullscreen_detected;
     let has_banner = rt.ui.has_status_banner(paused, fs);
 
+    if let Some(hit) = unified::hit(rt, x, y) { return hit; }
     // Recent-search dropdown overlays the result area, so it must win hit testing before the
     // banner/list rows beneath it.
     if let Some((_, rows)) = file_search_history_rows(&rt.ui, &rt.file_search_history, paused, fs) {
@@ -8175,7 +8274,6 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
             return HoverTarget::SearchAll;
         }
         if horiz
-            && !rt.ui.is_shelf_view()
             && !rt.ui.search_query.is_empty()
             && x >= 608.0
             && x <= 632.0
@@ -8222,6 +8320,9 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
                 return HoverTarget::None;
             }
             if rt.ui.is_shelf_view() {
+                if !rt.ui.search_query.is_empty() && (ew - 186.0..ew - 160.0).contains(&x) {
+                    return HoverTarget::SearchClear;
+                }
                 if rt.ui.shelf_items.is_empty() {
                     return HoverTarget::None;
                 }
@@ -8245,6 +8346,11 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
                     return HoverTarget::SearchClear;
                 }
                 return HoverTarget::None;
+            }
+            if unified::active(rt) {
+                return if !rt.ui.search_query.is_empty() && (ew-38.0..ew-12.0).contains(&x) {
+                    HoverTarget::SearchClear
+                } else { HoverTarget::None };
             }
             // Clipboard view toolbar: Search + Pause + Batch + Clear + Sort
             if x >= ew - 72.0 && x <= ew - 10.0 {
@@ -8603,7 +8709,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                     );
                 }
             }
-            expand_island(rt, true);
+            open_home(rt, true);
         }
         return None;
     }
@@ -8618,6 +8724,22 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
     let paused = rt.engine.is_paused();
     let fs = rt.engine.runtime_state().fullscreen_detected;
     let has_banner = rt.ui.has_status_banner(paused, fs);
+
+    if (eh - IslandUiModel::FOOTER_HEIGHT..eh).contains(&y) && (10.0..150.0).contains(&x) {
+        if rt.ui.is_shelf_view() && rt.shelf_undo.is_some() {
+            undo_shelf_removal(rt);
+            return None;
+        }
+        if rt.shelf_feedback {
+            set_preview_open(rt, false);
+            rt.ui.clear_batch();
+            rt.ui.active_view = IslandView::Shelf;
+            rt.ui.search_clear();
+            restart_results(rt);
+            render_and_present(rt);
+            return None;
+        }
+    }
 
     // 1. Banner clicks (Status / Batch / Undo / Paused)
     if has_banner
@@ -8698,8 +8820,10 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             }
             set_preview_open(rt, false);
             rt.ui.clear_batch();
+            if rt.ui.is_calendar_view() || target == IslandView::Calendar {
+                rt.ui.search_clear();
+            }
             rt.ui.active_view = target;
-            rt.ui.search_clear();
             rt.ui.anim.sel_y_initialized = false;
             rt.ui.anim.sel_x_initialized = false;
             rt.ui.anim.clear_refill();
@@ -8707,6 +8831,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             render_and_present(rt);
         };
         match hit_test_hover(rt, x, y) {
+            HoverTarget::HeaderClipboard if unified::active(rt) => return Some(PendingPopupMenu::SearchAll),
             HoverTarget::HeaderClipboard => switch_view(rt, IslandView::Clipboard),
             HoverTarget::SearchAll => return Some(PendingPopupMenu::SearchAll),
             HoverTarget::HeaderCalendar => switch_view(rt, IslandView::Calendar),
@@ -8781,9 +8906,8 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                 render_and_present(rt);
             }
             HoverTarget::ShelfClearAll => {
-                rt.shelf.clear();
-                rt.ui.anim.clear_refill();
-                refresh_shelf_view(rt);
+                let paths: Vec<_> = rt.ui.shelf_scope().map(|it| it.path.clone()).collect();
+                remove_shelf_paths(rt, &paths);
                 render_and_present(rt);
             }
             HoverTarget::SearchClear => {
@@ -8976,7 +9100,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                     render_and_present(rt);
                 }
                 HoverTarget::PreviewCopyPrimary => {
-                    copy_item(rt, item, false);
+                    copy_with_policy(rt, item, false, false);
                 }
                 HoverTarget::PreviewCopySecondary => match item.item_type {
                     ItemType::Image => {
@@ -8996,7 +9120,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                             trigger_pill_toast(rt, "已打开");
                         }
                     }
-                    _ => copy_item(rt, item, true),
+                    _ => copy_with_policy(rt, item, true, false),
                 },
                 HoverTarget::PreviewBody
                     if item.item_type == ItemType::Image
@@ -9022,8 +9146,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
             HoverTarget::ShelfRemove(idx) => {
                 if let Some(item) = rt.ui.shelf_items.get(idx).cloned() {
                     let prev_scroll = rt.ui.shelf_scroll_offset;
-                    rt.shelf.remove_by_path(&item.path);
-                    refresh_shelf_view(rt);
+                    remove_shelf_paths(rt, &[item.path]);
                     if rt.ui.shelf_scroll_offset == prev_scroll && idx < rt.ui.shelf_items.len() {
                         rt.ui.anim.trigger_refill(idx);
                         ensure_anim_timer(rt);
@@ -9032,14 +9155,8 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
                 }
             }
             HoverTarget::ShelfRow(idx) => {
-                if let Some(item) = rt.ui.shelf_items.get(idx).cloned() {
-                    rt.ui.shelf_selected_index = idx;
-                    if is_key_down(VK_SHIFT.0) {
-                        reveal_in_explorer(&item.path);
-                    } else {
-                        copy_shelf_paths_to_clipboard(rt, &[item.path]);
-                    }
-                }
+                let paths = rt.ui.shelf_action_paths(Some(idx));
+                copy_shelf_paths_to_clipboard(rt, &paths);
             }
             _ => {}
         }
@@ -9400,6 +9517,7 @@ fn render_and_present(app: &mut AppRuntime) {
         bottom: sr_bottom,
     };
 
+    let searching = unified::active(app);
     let Some(ref mut d2d) = app.d2d else {
         return;
     };
@@ -9886,7 +10004,7 @@ fn render_and_present(app: &mut AppRuntime) {
                 let mid_y = (box_t + box_b) * 0.5;
                 let unified = app.ui.active_view == IslandView::Clipboard;
                 if unified {
-                    draw_text(&rt, &d2d.font_small_center, "全搜", D2D_RECT_F {
+                    draw_text(&rt, &d2d.font_small_center, if searching { "返回" } else { "全搜" }, D2D_RECT_F {
                         left: box_l, right: box_l + 44.0, top: box_t, bottom: box_b,
                     }, if app.ui.hover == HoverTarget::SearchAll { &b_c_ink1 } else { &b_accent });
                 } else {
@@ -9896,8 +10014,12 @@ fn render_and_present(app: &mut AppRuntime) {
                 let has_query = !app.ui.search_query.is_empty();
                 let search_display = if has_query {
                     app.ui.search_query.as_str()
+                } else if searching {
+                    "搜索剪贴板、便签和文件"
                 } else if app.ui.is_files_view() {
                     "全盘秒搜文件名 (如 合同 .pdf d:)"
+                } else if app.ui.is_shelf_view() {
+                    "筛选文件名或路径"
                 } else {
                     ZH.search_placeholder
                 };
@@ -10016,7 +10138,7 @@ fn render_and_present(app: &mut AppRuntime) {
             let nav_items: [(IslandView, HoverTarget, &str, f32, f32); 5] = [
                 (IslandView::Clipboard, HoverTarget::HeaderClipboard, "剪贴板", 14.0, 76.0),
                 (IslandView::Calendar, HoverTarget::HeaderCalendar, "日历", 76.0, 130.0),
-                (IslandView::Shelf, HoverTarget::HeaderShelf, "中转站", 130.0, 192.0),
+                (IslandView::Shelf, HoverTarget::HeaderShelf, ZH.shelf_title, 130.0, 192.0),
                 (IslandView::Files, HoverTarget::HeaderFiles, "文件", 192.0, 246.0),
                 (IslandView::Notifications, HoverTarget::HeaderNotifications, "通知", 246.0, 304.0),
             ];
@@ -10053,19 +10175,25 @@ fn render_and_present(app: &mut AppRuntime) {
                     &rt,
                     &d2d.font_small_center,
                     label,
-                    cell,
+                    if view == IslandView::Shelf && !app.shelf.is_empty() {
+                        D2D_RECT_F { right: cell.right - 18.0, ..cell }
+                    } else {
+                        cell
+                    },
                     if active { &b_c_ink1 } else { &b_c_ink2 },
                 );
-                // Live indicator dots on Shelf (accent), Files (green when service running), Notifications (red when unread)
                 if view == IslandView::Shelf && !app.shelf.is_empty() {
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: ox + nr - 7.0, y: oy + 17.5 },
-                            radiusX: 2.4,
-                            radiusY: 2.4,
-                        },
+                    let badge = D2D_RECT_F {
+                        left: cell.right - 21.0,
+                        right: cell.right - 2.0,
+                        top: cell.top + 3.0,
+                        bottom: cell.bottom - 3.0,
+                    };
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: badge, radiusX: 8.0, radiusY: 8.0 },
                         &b_accent,
                     );
+                    draw_text(&rt, &d2d.font_small_center, &app.shelf.len().to_string(), badge, &b_white);
                 } else if view == IslandView::Files && app.ui.file_search_status.running {
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
@@ -10088,27 +10216,7 @@ fn render_and_present(app: &mut AppRuntime) {
             }
 
             if horiz {
-                if app.ui.is_shelf_view() {
-                    let shelf_title = if app.shelf.is_empty() {
-                        format!("{} · 拖入暂存", ZH.shelf_title)
-                    } else {
-                        format!("{} · {} 项", ZH.shelf_title, app.shelf.len())
-                    };
-                    draw_text(
-                        &rt,
-                        &d2d.font_small,
-                        &shelf_title,
-                        D2D_RECT_F {
-                            left: ox + 314.0,
-                            top: oy + 14.0,
-                            right: ox + ew - 84.0,
-                            bottom: oy + 32.0,
-                        },
-                        &b_c_ink3,
-                    );
-                } else {
-                    draw_search_field(ox + 314.0, oy + 7.0, ox + 634.0, oy + 37.0);
-                }
+                draw_search_field(ox + 314.0, oy + 7.0, ox + 634.0, oy + 37.0);
             }
 
             // Right: Only 2 global window controls (Settings + Collapse)
@@ -10738,25 +10846,8 @@ fn render_and_present(app: &mut AppRuntime) {
                     }
                     draw_text(&rt, &d2d.font_small_center, ZH.act_clear, clear_r, &b_c_ink3);
                 } else if app.ui.is_shelf_view() {
-                    let has_files = !app.shelf.is_empty();
-                    let shelf_lbl = if has_files {
-                        format!("{} · {} 项", ZH.shelf_title, app.shelf.len())
-                    } else {
-                        "暂无暂存文件".to_string()
-                    };
-                    draw_text(
-                        &rt,
-                        &d2d.font_small,
-                        &shelf_lbl,
-                        D2D_RECT_F {
-                            left: ox + 14.0,
-                            top: tb + 11.0,
-                            right: ox + ew - if has_files { 160.0 } else { 14.0 },
-                            bottom: tb + 31.0,
-                        },
-                        &b_c_ink2,
-                    );
-                    if has_files {
+                    draw_search_field(ox + 12.0, tb + 5.0, ox + ew - 160.0, tb + 35.0);
+                    if !app.ui.shelf_items.is_empty() {
                         let drag_r = D2D_RECT_F {
                             left: ox + ew - 154.0,
                             top: tb + 6.0,
@@ -10771,7 +10862,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         draw_text(
                             &rt,
                             &d2d.font_small_center,
-                            "全部拖出",
+                            &shelf_transfer_label(&app.ui),
                             drag_r,
                             if drag_hov { &b_white } else { &b_accent },
                         );
@@ -10787,7 +10878,7 @@ fn render_and_present(app: &mut AppRuntime) {
                                 &b_hover,
                             );
                         }
-                        draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
+                        draw_text(&rt, &d2d.font_small_center, app.ui.shelf_remove_label(), clear_r, &b_c_ink3);
                     }
                 } else if app.ui.is_files_view() {
                     draw_search_field(ox + 12.0, tb + 5.0, ox + ew - 72.0, tb + 35.0);
@@ -10828,6 +10919,8 @@ fn render_and_present(app: &mut AppRuntime) {
                             &b_c_ink2
                         },
                     );
+                } else if searching {
+                    draw_search_field(ox + 12.0, tb + 5.0, ox + ew - 12.0, tb + 35.0);
                 } else {
                     // Clipboard view toolbar: Search + contextual Pause / Batch / Clear / Sort
                     draw_search_field(ox + 12.0, tb + 5.0, ox + ew - 176.0, tb + 35.0);
@@ -10896,7 +10989,12 @@ fn render_and_present(app: &mut AppRuntime) {
 
             // 4. Filter / Sub-Bar (Vertical Row 3 for Clipboard & Notifications; Horizontal Row 2 for all views)
             let filter_top = oy + app.ui.filter_top_y(paused, fs);
-            if !app.ui.is_calendar_view() && horiz {
+            if searching {
+                unified::draw(app.search_page.as_ref().unwrap(), &app.ui, &rt, d2d,
+                    ox, filter_top, oy + app.ui.list_top_y(paused, fs),
+                    oy + eh - IslandUiModel::FOOTER_HEIGHT, ew,
+                    &b_c_ink1, &b_c_ink2, &b_accent, &b_sel, &b_hover);
+            } else if !app.ui.is_calendar_view() && horiz {
                 if app.ui.is_notifications_view() {
                     let unread_lbl = if app.ui.unread_notifications > 0 {
                         format!("未读 ({})", app.ui.unread_notifications)
@@ -10960,9 +11058,11 @@ fn render_and_present(app: &mut AppRuntime) {
                     }
                     draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
                 } else if app.ui.is_shelf_view() {
-                    let has_files = !app.shelf.is_empty();
+                    let has_files = !app.ui.shelf_items.is_empty();
                     let shelf_hint = if has_files {
-                        "拖出任意文件卡片即可发送到目标应用"
+                        "Ctrl / Shift 多选 · 点击复制，拖出发送"
+                    } else if !app.ui.search_query.is_empty() {
+                        "没有匹配的文件"
                     } else {
                         "暂无暂存文件"
                     };
@@ -10993,7 +11093,7 @@ fn render_and_present(app: &mut AppRuntime) {
                         draw_text(
                             &rt,
                             &d2d.font_small_center,
-                            &format!("全部拖出 ({})", app.shelf.len()),
+                            &shelf_transfer_label(&app.ui),
                             drag_r,
                             if drag_hov { &b_white } else { &b_accent },
                         );
@@ -11009,7 +11109,7 @@ fn render_and_present(app: &mut AppRuntime) {
                                 &b_hover,
                             );
                         }
-                        draw_text(&rt, &d2d.font_small_center, "清空", clear_r, &b_c_ink3);
+                        draw_text(&rt, &d2d.font_small_center, app.ui.shelf_remove_label(), clear_r, &b_c_ink3);
                     }
                 } else if app.ui.is_files_view() {
                     let st = &app.ui.file_search_status;
@@ -11243,7 +11343,9 @@ fn render_and_present(app: &mut AppRuntime) {
             };
             rt.PushAxisAlignedClip(&list_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-            if app.ui.is_shelf_view() {
+            if searching {
+                // Search results share the category strip and are painted above.
+            } else if app.ui.is_shelf_view() {
                 if app.ui.shelf_items.is_empty() {
                     let center_x = ox + ew * 0.5;
                     let center_y = (list_top + list_bot) * 0.5;
@@ -11414,7 +11516,10 @@ fn render_and_present(app: &mut AppRuntime) {
                             radiusX: UiRadius::CARD,
                             radiusY: UiRadius::CARD,
                         };
-                        if !is_sel {
+                        if app.ui.shelf_marked.contains(&item.path) {
+                            rt.FillRoundedRectangle(&card_rr, &b_accent_soft);
+                            rt.DrawRoundedRectangle(&card_rr, &b_accent, 1.4, None);
+                        } else if !is_sel {
                             rt.FillRoundedRectangle(
                                 &card_rr,
                                 if is_hov { &b_hover } else { &b_card_bg },
@@ -11570,7 +11675,8 @@ fn render_and_present(app: &mut AppRuntime) {
                             app.ui.hover,
                             HoverTarget::ShelfRow(i) | HoverTarget::ShelfRemove(i) if i == s_idx
                         );
-                        if is_hov && !is_sel {
+                        let marked = app.ui.shelf_marked.contains(&item.path);
+                        if marked || (is_hov && !is_sel) {
                             let rr = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
                                     left: ox + 8.0,
@@ -11581,7 +11687,12 @@ fn render_and_present(app: &mut AppRuntime) {
                                 radiusX: UiRadius::ITEM,
                                 radiusY: UiRadius::ITEM,
                             };
-                            rt.FillRoundedRectangle(&rr, &b_hover);
+                            if marked {
+                                rt.FillRoundedRectangle(&rr, &b_accent_soft);
+                                rt.DrawRoundedRectangle(&rr, &b_accent, 1.4, None);
+                            } else {
+                                rt.FillRoundedRectangle(&rr, &b_hover);
+                            }
                         }
 
                         if let Some(bmp) = ensure_shelf_icon(&mut app.shelf_icons, &rt, app.hwnd, &item.path) {
@@ -13512,7 +13623,10 @@ fn render_and_present(app: &mut AppRuntime) {
                 None,
             );
             let compact_footer = ew < 500.0;
-            let (footer_hint, quota) = if app.ui.is_calendar_view() {
+            let (footer_hint, quota) = if searching {
+                unified::footer(app.search_page.as_ref().unwrap(), &app.ui,
+                    app.engine.config().file_search.enabled, app.unified_files_for.as_ref() == Some(&app.ui.search_query))
+            } else if app.ui.is_calendar_view() {
                 let hint = if let Some(h) = app.ui.cal_selected_hour {
                     format!("{h:02}:00–{h:02}:59 · Esc 返回全天 · ←/→ 切日 · Enter 复制")
                 } else if compact_footer {
@@ -13534,11 +13648,17 @@ fn render_and_present(app: &mut AppRuntime) {
                 (hint, count)
             } else if app.ui.is_shelf_view() {
                 let hint = if compact_footer {
-                    "拖拽直出 · Enter 打开 · Del 移除".to_string()
+                    "Ctrl / Shift 多选 · 点击复制，拖出发送".to_string()
                 } else {
-                    "拖拽至应用 · Enter 打开 · Shift+Enter 定位 · Del 移除".to_string()
+                    "Enter 打开 · Shift+Enter 定位 · Del 移除".to_string()
                 };
-                let count = format!("{} / 64", app.shelf.len());
+                let count = if !app.ui.shelf_marked.is_empty() {
+                    format!("已选 {}", app.ui.shelf_marked.len())
+                } else if !app.ui.search_query.is_empty() {
+                    format!("{} / {}", app.ui.shelf_items.len(), app.shelf.len())
+                } else {
+                    format!("{} / 64", app.shelf.len())
+                };
                 (hint, count)
             } else if app.ui.is_files_view() {
                 let hint = if !app.ui.file_search_status.running {
@@ -13586,7 +13706,7 @@ fn render_and_present(app: &mut AppRuntime) {
                 };
                 (hint, count)
             } else {
-                let act_verb = if app.engine.config().hotkey.auto_paste {
+                let act_verb = if app.engine.config().hotkey.auto_paste && !app.ui.preview_pinned && !app.prev_foreground.0.is_null() {
                     "粘贴"
                 } else {
                     "复制"
@@ -13624,7 +13744,7 @@ fn render_and_present(app: &mut AppRuntime) {
                 );
                 (hint, count)
             };
-            let right_reserve = if app.ui.is_notifications_view()
+            let right_reserve = if searching || app.ui.is_notifications_view()
                 || app.ui.is_calendar_view()
                 || app.ui.is_files_view()
             {
@@ -13632,17 +13752,24 @@ fn render_and_present(app: &mut AppRuntime) {
             } else {
                 72.0
             };
+            let action = if searching { None } else if app.ui.is_shelf_view() && app.shelf_undo.is_some() {
+                Some("已移除 · 撤销 Ctrl+Z")
+            } else if app.shelf_feedback {
+                Some("已暂存 · 查看中转站")
+            } else {
+                None
+            };
             draw_text(
                 &rt,
                 &d2d.font_small,
-                &footer_hint,
+                action.unwrap_or(&footer_hint),
                 D2D_RECT_F {
                     left: ox + 14.0,
                     top: fy + 10.0,
                     right: ox + ew - right_reserve,
                     bottom: oy + eh - 4.0,
                 },
-                &b_c_ink3,
+                if action.is_some() { &b_accent } else { &b_c_ink3 },
             );
             let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
             draw_text(

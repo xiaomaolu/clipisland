@@ -369,6 +369,7 @@ pub struct HotkeyConfig {
     pub quick_note: String,
     #[serde(default = "default_true")]
     pub auto_paste: bool,
+    pub remember_view: bool,
 }
 
 fn default_file_search_hotkey() -> String {
@@ -383,6 +384,7 @@ impl Default for HotkeyConfig {
             file_search: default_file_search_hotkey(),
             quick_note: "Off".into(),
             auto_paste: true,
+            remember_view: false,
         }
     }
 }
@@ -736,6 +738,7 @@ mod tests {
         assert_eq!(cfg.open, "Alt+Q");
         assert_eq!(cfg.file_search, "Off");
         assert_eq!(cfg.quick_note, "Off");
+        assert!(!cfg.remember_view);
     }
 
     #[test]
