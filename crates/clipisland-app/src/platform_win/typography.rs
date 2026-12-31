@@ -41,6 +41,13 @@ thread_local! {
     static WIDE_SCRATCH: RefCell<Vec<u16>> = RefCell::new(Vec::with_capacity(256));
 }
 
+/// Drops the shared thread-local DirectWrite context on the UI thread before process exit.
+pub fn release_thread_context() {
+    SHARED_TYPOGRAPHY.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+}
+
 /// Encodes `text` into UTF-16 inside a reusable thread-local scratch buffer (zero heap
 /// allocations on steady-state rendering frames).
 pub fn with_wide_scratch<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {

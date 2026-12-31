@@ -662,6 +662,14 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             DispatchMessageW(&msg);
         }
 
+        // Hide the island and remove the tray icon before any slow teardown/backup work so the
+        // user never sees the window lingering during shutdown.
+        APP.with(|slot| {
+            if let Some(rt) = slot.borrow_mut().as_mut() {
+                let _ = ShowWindow(rt.hwnd, SW_HIDE);
+                let _ = rt.tray.take();
+            }
+        });
         sys_monitor::configure(false, HWND::default(), 1_000);
         close_trigger_overlay();
         close_settings_window();
@@ -684,6 +692,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                 if let Some(ref d2d) = rt.d2d {
                     let rt_target: ID2D1RenderTarget = d2d.surface.rt.clone().into();
                     d2d_kit::release_render_target_brushes(&rt_target);
+                    icons::release_factory_cache(&d2d.d2d_factory);
                 }
                 if let Some(task) = rt.backup {
                     let _ = task.join();
@@ -691,6 +700,15 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
                 let _ = rt.engine.create_backup();
             }
         });
+        // Release every thread-local Direct2D/DirectWrite cache on the UI thread before returning
+        // from main. If these survive until `ExitProcess`, their TLS destructors release the last
+        // DXGI/D2D factory while d2d1/dxgi are detaching, raising exception 0x87A (APPCRASH).
+        crate::platform_win::icons::release_thread_caches();
+        crate::platform_win::d2d_kit::release_thread_caches();
+        crate::platform_win::d2d_menu::release_thread_renderer();
+        crate::platform_win::color_picker::release_thread_state();
+        crate::platform_win::popup_blocker::release_thread_picker();
+        crate::platform_win::typography::release_thread_context();
         OleUninitialize();
     }
     Ok(())

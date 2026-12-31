@@ -258,6 +258,14 @@ thread_local! {
     static ACTIVE_MENU: RefCell<Option<ActiveMenu>> = const { RefCell::new(None) };
 }
 
+/// Drops the thread-local menu renderer (factory, surface, stroke and typography) on the UI
+/// thread before process exit, avoiding a late DXGI factory release during `ExitProcess`.
+pub fn release_thread_renderer() {
+    RENDERER.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+}
+
 fn approx_text_w(s: &str, cjk_w: f32, ascii_w: f32) -> f32 {
     s.chars()
         .map(|ch| if ch.is_ascii() { ascii_w } else { cjk_w })
