@@ -1,28 +1,38 @@
-//! Embedded "便签" management view inside the Settings window (v0.5.22 / v0.5.23).
+//! Embedded "便签" management view inside the Settings window (v0.5.31 split-pane Markdown).
 //!
 //! Hosted as a child HWND covering the settings content viewport (mirroring `zone_editor_view.rs`).
 //! Supports:
-//! - `全部` note list with search, quick create, single-layer popup edit, `.md` export, version
-//!   history drawer (last 10 versions + 1-click restore), pin to desktop, and 30-day trash.
+//! - `全部` responsive split-pane view (`cw >= 520` DIP): left scrollable note list + right live
+//!   Direct2D/DirectWrite rendered Markdown preview & true in-place `WS_CHILD` multiline editor
+//!   (direct checkbox toggle, clickable links, 500 ms debounced autosave, formatting toolbar,
+//!   `Ctrl+B` / `Ctrl+I` / `Ctrl+Shift+T`, `Enter` list continuation, zero popup windows).
+//! - Narrow viewports (`cw < 520` DIP) gracefully switch between full-width list and detail pane.
 //! - `待办汇总` cross-note open todo aggregate view (high-priority `!` items sorted first),
-//!   with direct check-off, `!` priority toggle, and jump-to-note edit.
+//!   with direct check-off, `!` priority toggle, and instant jump to the note in the right pane.
 //! - `回收站` with restore, permanent delete, and empty-trash 2-click confirmation.
-//! - Header `导出 ZIP` for full Markdown backup of all active notes.
+//! - Inline 10-slot version history drawer with 1-click restore, single `.md` export, and full
+//!   `.zip` backup.
 
 use crate::kubai_icons::KubaiIcon;
 use crate::platform_win::d2d_kit;
+use crate::platform_win::drag_drop::open_url_in_browser;
 use crate::platform_win::icons;
+use crate::platform_win::markdown_render::{
+    render_markdown_box, MdHitTarget, MdRenderOutcome, MdRenderStyle,
+};
 pub use crate::platform_win::messages::WM_SETTINGS_ACTION_NOTES;
+use crate::platform_win::sticky_editor;
 use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
 use crate::ui_model::{ThemePalette, UiRadius};
 use chrono::{DateTime, Local, Utc};
 use clipisland_core::notes::{NoteCounts, NoteFilter, TodoAggregateItem, NOTE_TRASH_RETENTION_DAYS};
+use clipisland_core::widgets::{DesktopWidgetConfig, WIDGET_MAX_BODY_CHARS};
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -38,40 +48,50 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor,
-    SetTextColor, HBRUSH, HDC, HFONT, PAINTSTRUCT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect,
+    ScreenToClient, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{SetWindowTheme, EM_SETLIMITTEXT, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{SetWindowTheme, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
+    VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, IsWindow, KillTimer, LoadCursorW, MoveWindow,
-    PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND,
-    SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
-    WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_TABSTOP, WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem,
+    GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, KillTimer,
+    LoadCursorW, MoveWindow, PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, CS_DBLCLKS, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDC_ARROW,
+    IDC_HAND, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const NOTES_VIEW_CLASS: PCWSTR = w!("ClipIslandNotesViewClass");
 const ID_SEARCH: i32 = 501;
+const ID_BODY_EDIT: i32 = 502;
 const EN_CHANGE: u32 = 0x0300;
 const EM_SETCUEBANNER: u32 = 0x1501;
 const TIMER_CONFIRM_RESET: usize = 9101;
+const TIMER_BODY_AUTOSAVE: usize = 9102;
+const BODY_AUTOSAVE_MS: u32 = 500;
+const WM_APP_COMMIT_BODY_EDIT: u32 = WM_APP + 0x52;
 const SEARCH_MAX_CHARS: usize = 120;
 
+const SPLIT_MIN_W: f32 = 520.0;
+const COMPACT_ROW_H: f32 = 62.0;
+const COMPACT_ROW_GAP: f32 = 6.0;
+const COMPACT_ROW_STRIDE: f32 = COMPACT_ROW_H + COMPACT_ROW_GAP;
 const ROW_H: f32 = 74.0;
 const ROW_GAP: f32 = 8.0;
 const ROW_STRIDE: f32 = ROW_H + ROW_GAP;
 const TODO_ROW_H: f32 = 56.0;
 const TODO_ROW_GAP: f32 = 6.0;
 const TODO_ROW_STRIDE: f32 = TODO_ROW_H + TODO_ROW_GAP;
-const LIST_TOP: f32 = 136.0;
+const LIST_TOP: f32 = 130.0;
 const VERSION_LIST_TOP: f32 = 62.0;
 const DAY_MS: i64 = 86_400_000;
 
@@ -80,6 +100,7 @@ pub struct NoteListItem {
     pub id: String,
     pub display_title: String,
     pub preview: String,
+    pub body: String,
     pub todo_done: usize,
     pub todo_total: usize,
     pub high_priority_todos: usize,
@@ -120,14 +141,12 @@ pub enum NotesCommand {
         filter: NoteFilter,
         query: String,
     },
-    CreateAndEdit {
-        owner_hwnd_raw: isize,
-        dark: bool,
-    },
-    EditNote {
+    CreateNote,
+    SaveNote {
         note_id: String,
-        owner_hwnd_raw: isize,
-        dark: bool,
+        body: String,
+        record_version: bool,
+        sync_desktop: bool,
     },
     PinToDesktop {
         note_id: String,
@@ -184,6 +203,10 @@ impl BoxD {
         (self.r - self.l).max(0.0)
     }
 
+    fn h(&self) -> f32 {
+        (self.b - self.t).max(0.0)
+    }
+
     fn d2d(&self) -> D2D_RECT_F {
         D2D_RECT_F {
             left: self.l,
@@ -196,6 +219,7 @@ impl BoxD {
 
 #[derive(Clone, Debug)]
 struct NotesLayout {
+    split: bool,
     pad_x: f32,
     right: f32,
     new_btn: BoxD,
@@ -212,32 +236,42 @@ struct NotesLayout {
     list_top: f32,
     version_list_top: f32,
     list_bottom: f32,
+    left_pane: BoxD,
+    split_divider_x: f32,
+    detail_pane: BoxD,
 }
 
 fn compute_layout(cw: f32, ch: f32) -> NotesLayout {
-    let pad_x = if cw < 420.0 { 14.0 } else { 24.0 };
+    let split = cw >= SPLIT_MIN_W;
+    let pad_x = if cw < 420.0 {
+        14.0
+    } else if cw < 560.0 {
+        16.0
+    } else {
+        22.0
+    };
     let right = (cw - pad_x).max(pad_x + 200.0);
-    let new_btn = BoxD::new(right - 90.0, 17.0, right, 43.0);
-    let export_zip_btn = BoxD::new(new_btn.l - 8.0 - 74.0, 17.0, new_btn.l - 8.0, 43.0);
-    let back_btn = BoxD::new(pad_x, 17.0, pad_x + 68.0, 43.0);
-    let search_box = BoxD::new(pad_x, 60.0, right, 92.0);
-    let search_edit = BoxD::new(pad_x + 30.0, 67.0, (right - 30.0).max(pad_x + 80.0), 85.0);
-    let search_clear = BoxD::new(right - 28.0, 62.0, right - 2.0, 90.0);
+    let new_btn = BoxD::new(right - 88.0, 16.0, right, 42.0);
+    let export_zip_btn = BoxD::new(new_btn.l - 8.0 - 74.0, 16.0, new_btn.l - 8.0, 42.0);
+    let back_btn = BoxD::new(pad_x, 16.0, pad_x + 68.0, 42.0);
+    let search_box = BoxD::new(pad_x, 56.0, right, 86.0);
+    let search_edit = BoxD::new(pad_x + 30.0, 62.0, (right - 28.0).max(pad_x + 80.0), 80.0);
+    let search_clear = BoxD::new(right - 26.0, 58.0, right - 2.0, 84.0);
 
     let chip_gap = 6.0;
-    let chip_t = 100.0;
-    let chip_b = 126.0;
-    let chip_all = BoxD::new(pad_x, chip_t, pad_x + 68.0, chip_b);
+    let chip_t = 94.0;
+    let chip_b = 120.0;
+    let chip_all = BoxD::new(pad_x, chip_t, pad_x + 66.0, chip_b);
     let chip_todos = BoxD::new(
         chip_all.r + chip_gap,
         chip_t,
-        chip_all.r + chip_gap + 96.0,
+        chip_all.r + chip_gap + 94.0,
         chip_b,
     );
     let chip_trash = BoxD::new(
         chip_todos.r + chip_gap,
         chip_t,
-        chip_todos.r + chip_gap + 76.0,
+        chip_todos.r + chip_gap + 74.0,
         chip_b,
     );
     let empty_trash_btn = BoxD::new(right - 84.0, chip_t, right, chip_b);
@@ -245,9 +279,22 @@ fn compute_layout(cw: f32, ch: f32) -> NotesLayout {
 
     let list_top = LIST_TOP;
     let version_list_top = VERSION_LIST_TOP;
-    let list_bottom = (ch - 10.0).max(list_top + 40.0);
+    let list_bottom = (ch - 12.0).max(list_top + 60.0);
+
+    let content_w = (right - pad_x).max(200.0);
+    let (left_pane, split_divider_x, detail_pane) = if split {
+        let left_w = (content_w * 0.37).clamp(192.0, 260.0);
+        let lp = BoxD::new(pad_x, list_top, pad_x + left_w, list_bottom);
+        let div_x = lp.r + 7.0;
+        let dp = BoxD::new(lp.r + 14.0, list_top, right, list_bottom);
+        (lp, div_x, dp)
+    } else {
+        let full = BoxD::new(pad_x, list_top, right, list_bottom);
+        (full, pad_x, full)
+    };
 
     NotesLayout {
+        split,
         pad_x,
         right,
         new_btn,
@@ -264,37 +311,115 @@ fn compute_layout(cw: f32, ch: f32) -> NotesLayout {
         list_top,
         version_list_top,
         list_bottom,
+        left_pane,
+        split_divider_x,
+        detail_pane,
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ActiveRowRects {
-    card: BoxD,
+struct DetailRects {
+    pane: BoxD,
+    back_btn: Option<BoxD>,
+    title_rect: BoxD,
+    meta_rect: Option<BoxD>,
+    // Preview mode buttons
+    edit_btn: BoxD,
+    pin_btn: BoxD,
     history_btn: BoxD,
     export_btn: BoxD,
-    pin_btn: BoxD,
     trash_btn: BoxD,
-    text_right: f32,
+    // Edit mode formatting toolbar buttons
+    fmt_todo_btn: BoxD,
+    fmt_bold_btn: BoxD,
+    fmt_italic_btn: BoxD,
+    fmt_heading_btn: BoxD,
+    autosave_hint_rect: Option<BoxD>,
+    done_btn: BoxD,
+    divider_y: f32,
+    body_rect: BoxD,
 }
 
-fn active_row_rects(layout: &NotesLayout, idx: usize) -> ActiveRowRects {
-    let top = layout.list_top + idx as f32 * ROW_STRIDE;
-    let card = BoxD::new(layout.pad_x, top, layout.right, top + ROW_H);
-    let bt = top + 10.0;
-    let bb = bt + 24.0;
-    let gap = 8.0;
-    let trash_btn = BoxD::new(card.r - 12.0 - 44.0, bt, card.r - 12.0, bb);
-    let pin_btn = BoxD::new(trash_btn.l - gap - 68.0, bt, trash_btn.l - gap, bb);
-    let export_btn = BoxD::new(pin_btn.l - gap - 44.0, bt, pin_btn.l - gap, bb);
-    let history_btn = BoxD::new(export_btn.l - gap - 44.0, bt, export_btn.l - gap, bb);
-    ActiveRowRects {
-        card,
+fn compute_detail_rects(pane: BoxD, show_narrow_back: bool) -> DetailRects {
+    let inner_l = pane.l + 14.0;
+    let inner_r = (pane.r - 14.0).max(inner_l + 120.0);
+    let (back_btn, title_l) = if show_narrow_back {
+        let b = BoxD::new(inner_l, pane.t + 9.0, inner_l + 54.0, pane.t + 33.0);
+        (Some(b), b.r + 8.0)
+    } else {
+        (None, inner_l)
+    };
+    let avail_title_w = (inner_r - title_l).max(60.0);
+    let (title_r, meta_rect) = if avail_title_w >= 210.0 {
+        let mr = BoxD::new(inner_r - 108.0, pane.t + 10.0, inner_r, pane.t + 33.0);
+        (mr.l - 8.0, Some(mr))
+    } else {
+        (inner_r, None)
+    };
+    let title_rect = BoxD::new(title_l, pane.t + 9.0, title_r.max(title_l + 40.0), pane.t + 34.0);
+
+    // Row 2 action toolbar
+    let tb_t = pane.t + 38.0;
+    let tb_b = pane.t + 62.0;
+    let gap = 6.0;
+    let edit_btn = BoxD::new(inner_l, tb_t, inner_l + 46.0, tb_b);
+    let pin_btn = BoxD::new(edit_btn.r + gap, tb_t, edit_btn.r + gap + 64.0, tb_b);
+    let history_btn = BoxD::new(pin_btn.r + gap, tb_t, pin_btn.r + gap + 40.0, tb_b);
+    let export_btn = BoxD::new(history_btn.r + gap, tb_t, history_btn.r + gap + 40.0, tb_b);
+    let trash_btn = BoxD::new((inner_r - 40.0).max(export_btn.r + 4.0), tb_t, inner_r, tb_b);
+
+    // Edit mode formatting bar
+    let fgap = 5.0;
+    let fmt_todo_btn = BoxD::new(inner_l, tb_t, inner_l + 54.0, tb_b);
+    let fmt_bold_btn = BoxD::new(fmt_todo_btn.r + fgap, tb_t, fmt_todo_btn.r + fgap + 28.0, tb_b);
+    let fmt_italic_btn = BoxD::new(
+        fmt_bold_btn.r + fgap,
+        tb_t,
+        fmt_bold_btn.r + fgap + 28.0,
+        tb_b,
+    );
+    let fmt_heading_btn = BoxD::new(
+        fmt_italic_btn.r + fgap,
+        tb_t,
+        fmt_italic_btn.r + fgap + 28.0,
+        tb_b,
+    );
+    let done_btn = BoxD::new((inner_r - 52.0).max(fmt_heading_btn.r + 4.0), tb_t, inner_r, tb_b);
+    let autosave_hint_rect = if done_btn.l - fmt_heading_btn.r >= 64.0 {
+        Some(BoxD::new(fmt_heading_btn.r + 6.0, tb_t, done_btn.l - 6.0, tb_b))
+    } else {
+        None
+    };
+
+    let divider_y = pane.t + 69.0;
+    let body_top = pane.t + 76.0;
+    let body_bot = (pane.b - 12.0).max(body_top + 40.0);
+    let body_rect = BoxD::new(inner_l, body_top, inner_r, body_bot);
+
+    DetailRects {
+        pane,
+        back_btn,
+        title_rect,
+        meta_rect,
+        edit_btn,
+        pin_btn,
         history_btn,
         export_btn,
-        pin_btn,
         trash_btn,
-        text_right: (history_btn.l - 12.0).max(card.l + 70.0),
+        fmt_todo_btn,
+        fmt_bold_btn,
+        fmt_italic_btn,
+        fmt_heading_btn,
+        autosave_hint_rect,
+        done_btn,
+        divider_y,
+        body_rect,
     }
+}
+
+fn compact_note_row_rect(layout: &NotesLayout, idx: usize) -> BoxD {
+    let top = layout.left_pane.t + idx as f32 * COMPACT_ROW_STRIDE;
+    BoxD::new(layout.left_pane.l, top, layout.left_pane.r, top + COMPACT_ROW_H)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -375,17 +500,32 @@ enum NotesHit {
     ClearSearch,
     Filter(NoteFilter),
     EmptyTrash,
-    RowEdit(usize),
-    RowHistory(usize),
-    RowExportMd(usize),
-    RowPin(usize),
-    RowTrash(usize),
+    // Left list (All filter)
+    ListSelect(usize),
+    // Right detail pane (All filter)
+    DetailBack,
+    DetailEdit,
+    DetailDone,
+    DetailPin,
+    DetailHistory,
+    DetailExportMd,
+    DetailTrash,
+    DetailFmtTodo,
+    DetailFmtBold,
+    DetailFmtItalic,
+    DetailFmtHeading,
+    DetailCheckbox(usize),
+    DetailLink,
+    DetailBody,
+    // Trash filter
     RowRestore(usize),
     RowDeleteForever(usize),
     RowCard(usize),
+    // Todos filter
     TodoCheck(usize),
     TodoPriority(usize),
     TodoOpenNote(usize),
+    // Versions overlay
     VersionBack,
     VersionRestore(usize),
     None,
@@ -401,6 +541,10 @@ fn hit_test(
     trash_count: usize,
     items_len: usize,
     todos_len: usize,
+    has_selected: bool,
+    narrow_detail_open: bool,
+    editing_body: bool,
+    detail_md: &MdRenderOutcome,
     scroll_y: f32,
     x: f32,
     y: f32,
@@ -449,9 +593,10 @@ fn hit_test(
     if y < layout.list_top || y > layout.list_bottom {
         return NotesHit::None;
     }
-    let list_y = y + scroll_y;
+
     match filter {
         NoteFilter::OpenTodos => {
+            let list_y = y + scroll_y;
             for idx in 0..todos_len {
                 let r = todo_row_rects(layout, idx);
                 if r.card.contains(x, list_y) {
@@ -461,14 +606,12 @@ fn hit_test(
                     if r.prio_btn.contains(x, list_y) {
                         return NotesHit::TodoPriority(idx);
                     }
-                    if r.open_btn.contains(x, list_y) {
-                        return NotesHit::TodoOpenNote(idx);
-                    }
                     return NotesHit::TodoOpenNote(idx);
                 }
             }
         }
         NoteFilter::Trash => {
+            let list_y = y + scroll_y;
             for idx in 0..items_len {
                 let r = trash_row_rects(layout, idx);
                 if r.card.contains(x, list_y) {
@@ -483,22 +626,71 @@ fn hit_test(
             }
         }
         NoteFilter::All => {
-            for idx in 0..items_len {
-                let r = active_row_rects(layout, idx);
-                if r.card.contains(x, list_y) {
-                    if r.history_btn.contains(x, list_y) {
-                        return NotesHit::RowHistory(idx);
+            let show_detail = layout.split || (narrow_detail_open && has_selected);
+            let show_list = layout.split || !show_detail;
+
+            if show_detail && has_selected && layout.detail_pane.contains(x, y) {
+                let dr = compute_detail_rects(layout.detail_pane, !layout.split);
+                if let Some(bb) = dr.back_btn {
+                    if bb.contains(x, y) {
+                        return NotesHit::DetailBack;
                     }
-                    if r.export_btn.contains(x, list_y) {
-                        return NotesHit::RowExportMd(idx);
+                }
+                if editing_body {
+                    if dr.fmt_todo_btn.contains(x, y) {
+                        return NotesHit::DetailFmtTodo;
                     }
-                    if r.pin_btn.contains(x, list_y) {
-                        return NotesHit::RowPin(idx);
+                    if dr.fmt_bold_btn.contains(x, y) {
+                        return NotesHit::DetailFmtBold;
                     }
-                    if r.trash_btn.contains(x, list_y) {
-                        return NotesHit::RowTrash(idx);
+                    if dr.fmt_italic_btn.contains(x, y) {
+                        return NotesHit::DetailFmtItalic;
                     }
-                    return NotesHit::RowEdit(idx);
+                    if dr.fmt_heading_btn.contains(x, y) {
+                        return NotesHit::DetailFmtHeading;
+                    }
+                    if dr.done_btn.contains(x, y) {
+                        return NotesHit::DetailDone;
+                    }
+                    return NotesHit::None;
+                } else {
+                    if dr.edit_btn.contains(x, y) {
+                        return NotesHit::DetailEdit;
+                    }
+                    if dr.pin_btn.contains(x, y) {
+                        return NotesHit::DetailPin;
+                    }
+                    if dr.history_btn.contains(x, y) {
+                        return NotesHit::DetailHistory;
+                    }
+                    if dr.export_btn.contains(x, y) {
+                        return NotesHit::DetailExportMd;
+                    }
+                    if dr.trash_btn.contains(x, y) {
+                        return NotesHit::DetailTrash;
+                    }
+                    if dr.body_rect.contains(x, y) {
+                        match detail_md.hit_test(x, y) {
+                            Some(MdHitTarget::Checkbox(line_idx)) => {
+                                return NotesHit::DetailCheckbox(*line_idx);
+                            }
+                            Some(MdHitTarget::Link(_)) => {
+                                return NotesHit::DetailLink;
+                            }
+                            None => return NotesHit::DetailBody,
+                        }
+                    }
+                    return NotesHit::None;
+                }
+            }
+
+            if show_list && layout.left_pane.contains(x, y) {
+                let list_y = y + scroll_y;
+                for idx in 0..items_len {
+                    let card = compact_note_row_rect(layout, idx);
+                    if card.contains(x, list_y) {
+                        return NotesHit::ListSelect(idx);
+                    }
                 }
             }
         }
@@ -525,6 +717,11 @@ fn active_list_metrics(st: &NotesViewState, layout: &NotesLayout) -> (f32, f32, 
         let vp_h = (layout.list_bottom - top).max(1.0);
         let total = total_content_height(st.snap.todos.len(), TODO_ROW_STRIDE, TODO_ROW_GAP);
         (top, vp_h, (total - vp_h).max(0.0))
+    } else if st.snap.filter == NoteFilter::All {
+        let top = layout.left_pane.t;
+        let vp_h = layout.left_pane.h().max(1.0);
+        let total = total_content_height(st.snap.items.len(), COMPACT_ROW_STRIDE, COMPACT_ROW_GAP);
+        (top, vp_h, (total - vp_h).max(0.0))
     } else {
         let top = layout.list_top;
         let vp_h = (layout.list_bottom - top).max(1.0);
@@ -544,6 +741,7 @@ struct NotesD2d {
     typo: TypographyContext,
     rt: ID2D1HwndRenderTarget,
     font_title: IDWriteTextFormat,
+    font_detail_title: IDWriteTextFormat,
     font_body: IDWriteTextFormat,
     font_bold: IDWriteTextFormat,
     font_small: IDWriteTextFormat,
@@ -552,18 +750,31 @@ struct NotesD2d {
 }
 
 struct NotesViewState {
-    settings_hwnd: HWND,
     owner_hwnd: HWND,
     dark: bool,
     scale: f32,
     font: HFONT,
+    body_font: HFONT,
     field_brush: HBRUSH,
+    editor_brush: HBRUSH,
+    old_body_edit_proc: isize,
     snap: NotesSnapshot,
     versions: Option<NoteVersionsSnapshot>,
+    selected_note_id: Option<String>,
+    pending_select_note: Option<String>,
+    narrow_detail_open: bool,
+    editing_body: bool,
+    editing_note_id: Option<String>,
+    editing_initial_body: String,
+    editing_last_saved: String,
+    editing_version_recorded: bool,
+    suppress_search_change: bool,
+    suppress_body_change: bool,
     scroll_y: f32,
+    detail_scroll_y: f32,
+    detail_md_outcome: MdRenderOutcome,
     hover: NotesHit,
     tracking_mouse: bool,
-    suppress_search_change: bool,
     confirm: Option<ConfirmAction>,
     d2d: Option<NotesD2d>,
 }
@@ -604,6 +815,14 @@ fn push_command(owner_hwnd: HWND, cmd: NotesCommand) {
     }
 }
 
+fn selected_item(st: &NotesViewState) -> Option<&NoteListItem> {
+    if st.snap.filter != NoteFilter::All {
+        return None;
+    }
+    let id = st.selected_note_id.as_deref()?;
+    st.snap.items.iter().find(|it| it.id == id)
+}
+
 pub fn open(settings_hwnd: HWND, owner_hwnd: HWND, dark: bool, nav_w: f32, top_bar_h: f32) {
     if is_open() {
         sync_bounds(settings_hwnd, nav_w, top_bar_h);
@@ -615,6 +834,7 @@ pub fn open(settings_hwnd: HWND, owner_hwnd: HWND, dark: bool, nav_w: f32, top_b
             return;
         };
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(notes_wnd_proc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -648,42 +868,42 @@ pub fn open(settings_hwnd: HWND, owner_hwnd: HWND, dark: bool, nav_w: f32, top_b
             return;
         };
 
-        let font = CreateFontW(
-            -(13.0 * scale).round() as i32,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
+        let font = create_ui_font(13.0 * scale);
+        let body_font = create_ui_font(13.5 * scale);
         let field_brush = CreateSolidBrush(rgb_to_colorref(search_bg_rgb(dark)));
+        let editor_brush = CreateSolidBrush(rgb_to_colorref(editor_bg_rgb(dark)));
         let (init_filter, init_query) = current_query_state();
 
         let st = Box::new(NotesViewState {
-            settings_hwnd,
             owner_hwnd,
             dark,
             scale,
             font,
+            body_font,
             field_brush,
+            editor_brush,
+            old_body_edit_proc: 0,
             snap: NotesSnapshot {
                 filter: init_filter,
                 query: init_query.clone(),
                 ..Default::default()
             },
             versions: None,
+            selected_note_id: None,
+            pending_select_note: None,
+            narrow_detail_open: false,
+            editing_body: false,
+            editing_note_id: None,
+            editing_initial_body: String::new(),
+            editing_last_saved: String::new(),
+            editing_version_recorded: false,
+            suppress_search_change: true,
+            suppress_body_change: true,
             scroll_y: 0.0,
+            detail_scroll_y: 0.0,
+            detail_md_outcome: MdRenderOutcome::default(),
             hover: NotesHit::None,
             tracking_mouse: false,
-            suppress_search_change: true,
             confirm: None,
             d2d: init_notes_d2d(hwnd).ok(),
         });
@@ -692,8 +912,10 @@ pub fn open(settings_hwnd: HWND, owner_hwnd: HWND, dark: bool, nav_w: f32, top_b
         NOTES_HWND.with(|s| *s.borrow_mut() = Some(hwnd));
 
         create_search_edit(hwnd, &init_query, font, dark);
-        position_search_edit(hwnd);
+        create_body_edit(hwnd, body_font, dark);
+        position_child_edits(hwnd);
         (*ptr).suppress_search_change = false;
+        (*ptr).suppress_body_change = false;
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = InvalidateRect(hwnd, None, false);
@@ -711,8 +933,11 @@ pub fn close(settings_hwnd: HWND) {
     let hwnd = NOTES_HWND.with(|s| s.borrow_mut().take());
     if let Some(hwnd) = hwnd {
         unsafe {
-            let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
             if IsWindow(hwnd).as_bool() {
+                commit_body_edit(hwnd, false);
+                let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
+                let _ = KillTimer(hwnd, TIMER_BODY_AUTOSAVE);
+                restore_body_edit_proc(hwnd);
                 let _ = DestroyWindow(hwnd);
             }
             if !settings_hwnd.0.is_null() && IsWindow(settings_hwnd).as_bool() {
@@ -764,10 +989,15 @@ pub fn set_dark(dark: bool) {
                 false
             } else {
                 st.dark = dark;
-                let old = st.field_brush;
+                let old_f = st.field_brush;
                 st.field_brush = CreateSolidBrush(rgb_to_colorref(search_bg_rgb(dark)));
-                if !old.0.is_null() {
-                    let _ = DeleteObject(old);
+                if !old_f.0.is_null() {
+                    let _ = DeleteObject(old_f);
+                }
+                let old_e = st.editor_brush;
+                st.editor_brush = CreateSolidBrush(rgb_to_colorref(editor_bg_rgb(dark)));
+                if !old_e.0.is_null() {
+                    let _ = DeleteObject(old_e);
                 }
                 true
             }
@@ -775,17 +1005,48 @@ pub fn set_dark(dark: bool) {
             false
         };
         if changed {
-            if let Ok(edit) = GetDlgItem(hwnd, ID_SEARCH) {
-                let theme = if dark {
-                    w!("DarkMode_Explorer")
-                } else {
-                    w!("Explorer")
-                };
-                let _ = SetWindowTheme(edit, theme, PCWSTR::null());
-                let _ = InvalidateRect(edit, None, true);
+            let theme = if dark {
+                w!("DarkMode_Explorer")
+            } else {
+                w!("Explorer")
+            };
+            for id in [ID_SEARCH, ID_BODY_EDIT] {
+                if let Ok(edit) = GetDlgItem(hwnd, id) {
+                    let _ = SetWindowTheme(edit, theme, PCWSTR::null());
+                    let _ = InvalidateRect(edit, None, true);
+                }
             }
             let _ = InvalidateRect(hwnd, None, false);
         }
+    }
+}
+
+/// Selects `note_id` in the right pane and immediately enters in-place edit mode (used after
+/// clicking `+ 新建便签`).
+pub fn select_and_edit_note(note_id: &str) {
+    let Some(hwnd) = NOTES_HWND.with(|s| *s.borrow()) else {
+        return;
+    };
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        commit_body_edit(hwnd, false);
+        if let Some(st) = state_mut(hwnd) {
+            st.versions = None;
+            st.snap.filter = NoteFilter::All;
+            st.snap.query.clear();
+            st.selected_note_id = Some(note_id.to_string());
+            st.narrow_detail_open = true;
+            st.detail_scroll_y = 0.0;
+            LAST_QUERY_STATE.with(|s| *s.borrow_mut() = (NoteFilter::All, String::new()));
+        }
+        set_search_text(hwnd, "");
+        if let Ok(ctl) = GetDlgItem(hwnd, ID_SEARCH) {
+            let _ = ShowWindow(ctl, SW_SHOW);
+        }
+        enter_body_edit(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
     }
 }
 
@@ -799,6 +1060,7 @@ pub fn update_snapshot(snap: NotesSnapshot) {
         }
         let (cw, ch) = content_size_dip(hwnd);
         let layout = compute_layout(cw, ch);
+        let mut need_close_edit = false;
         if let Some(st) = state_mut(hwnd) {
             let keep_feedback = snap.feedback.is_some();
             let prev_feedback = st.snap.feedback.clone();
@@ -811,6 +1073,32 @@ pub fn update_snapshot(snap: NotesSnapshot) {
             } else {
                 prev_feedback
             };
+
+            if st.snap.filter == NoteFilter::All {
+                if let Some(pending) = st.pending_select_note.take() {
+                    if st.snap.items.iter().any(|it| it.id == pending) {
+                        st.selected_note_id = Some(pending);
+                        st.detail_scroll_y = 0.0;
+                    }
+                }
+                let still_exists = st
+                    .selected_note_id
+                    .as_deref()
+                    .is_some_and(|id| st.snap.items.iter().any(|it| it.id == id));
+                if !still_exists {
+                    st.selected_note_id = st.snap.items.first().map(|it| it.id.clone());
+                    st.detail_scroll_y = 0.0;
+                    if st.selected_note_id.is_none() {
+                        st.narrow_detail_open = false;
+                    }
+                    if st.editing_body {
+                        need_close_edit = true;
+                    }
+                }
+            } else if st.editing_body {
+                need_close_edit = true;
+            }
+
             if let Some(ref c) = st.confirm {
                 let still_valid = match c {
                     ConfirmAction::EmptyTrash => {
@@ -829,6 +1117,11 @@ pub fn update_snapshot(snap: NotesSnapshot) {
             let (_, _, max_s) = active_list_metrics(st, &layout);
             st.scroll_y = st.scroll_y.clamp(0.0, max_s);
         }
+        if need_close_edit {
+            discard_body_edit(hwnd);
+        } else if !state(hwnd).is_some_and(|st| st.editing_body) {
+            position_child_edits(hwnd);
+        }
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -842,6 +1135,7 @@ pub fn update_versions(snap: NoteVersionsSnapshot) {
         if !IsWindow(hwnd).as_bool() {
             return;
         }
+        commit_body_edit(hwnd, false);
         if let Some(st) = state_mut(hwnd) {
             st.versions = Some(snap);
             st.scroll_y = 0.0;
@@ -850,6 +1144,9 @@ pub fn update_versions(snap: NoteVersionsSnapshot) {
             let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
         }
         if let Ok(ctl) = GetDlgItem(hwnd, ID_SEARCH) {
+            let _ = ShowWindow(ctl, SW_HIDE);
+        }
+        if let Ok(ctl) = GetDlgItem(hwnd, ID_BODY_EDIT) {
             let _ = ShowWindow(ctl, SW_HIDE);
         }
         let _ = InvalidateRect(hwnd, None, false);
@@ -867,8 +1164,169 @@ fn exit_versions_view(hwnd: HWND) {
         if let Ok(ctl) = GetDlgItem(hwnd, ID_SEARCH) {
             let _ = ShowWindow(ctl, SW_SHOW);
         }
+        position_child_edits(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
     }
+}
+
+unsafe fn enter_body_edit(hwnd: HWND) {
+    let Some(st) = state_mut(hwnd) else {
+        return;
+    };
+    if st.versions.is_some() || st.snap.filter != NoteFilter::All {
+        return;
+    }
+    let Some(item) = selected_item(st).cloned() else {
+        return;
+    };
+    let normalized = DesktopWidgetConfig::normalize_body_newlines(&item.body);
+    let clean = DesktopWidgetConfig::clean_edited_body(&normalized);
+    let crlf: String = normalized
+        .replace('\n', "\r\n")
+        .chars()
+        .take(WIDGET_MAX_BODY_CHARS)
+        .collect();
+    let wide: Vec<u16> = crlf.encode_utf16().chain(Some(0)).collect();
+
+    st.editing_body = true;
+    st.editing_note_id = Some(item.id.clone());
+    st.editing_initial_body = clean.clone();
+    st.editing_last_saved = clean;
+    st.editing_version_recorded = false;
+    st.narrow_detail_open = true;
+    st.suppress_body_change = true;
+
+    if let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) {
+        let _ = SetWindowTextW(edit, PCWSTR(wide.as_ptr()));
+        position_child_edits(hwnd);
+        let _ = ShowWindow(edit, SW_SHOW);
+        let _ = SetFocus(edit);
+        let end_u16 = wide.len().saturating_sub(1);
+        let _ = SendMessageW(edit, EM_SETSEL, WPARAM(end_u16), LPARAM(end_u16 as isize));
+    }
+    if let Some(st) = state_mut(hwnd) {
+        st.suppress_body_change = false;
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
+unsafe fn discard_body_edit(hwnd: HWND) {
+    let _ = KillTimer(hwnd, TIMER_BODY_AUTOSAVE);
+    if let Some(st) = state_mut(hwnd) {
+        st.editing_body = false;
+        st.editing_note_id = None;
+        st.editing_initial_body.clear();
+        st.editing_last_saved.clear();
+        st.editing_version_recorded = false;
+    }
+    if let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) {
+        let _ = ShowWindow(edit, SW_HIDE);
+    }
+}
+
+unsafe fn flush_body_autosave(hwnd: HWND) {
+    let info = state(hwnd).and_then(|st| {
+        if !st.editing_body {
+            return None;
+        }
+        let note_id = st.editing_note_id.clone()?;
+        Some((
+            st.owner_hwnd,
+            note_id,
+            st.editing_last_saved.clone(),
+            st.editing_version_recorded,
+        ))
+    });
+    let Some((owner, note_id, last_saved, version_recorded)) = info else {
+        return;
+    };
+    let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) else {
+        return;
+    };
+    let cleaned = DesktopWidgetConfig::clean_edited_body(&sticky_editor::read_edit_text(edit));
+    if cleaned == last_saved {
+        return;
+    }
+    if let Some(st) = state_mut(hwnd) {
+        st.editing_last_saved = cleaned.clone();
+        st.editing_version_recorded = true;
+    }
+    push_command(
+        owner,
+        NotesCommand::SaveNote {
+            note_id,
+            body: cleaned,
+            record_version: !version_recorded,
+            sync_desktop: false,
+        },
+    );
+}
+
+/// Exits in-place edit mode on the right pane, committing any unsaved changes (and syncing any
+/// linked desktop sticky cards).
+unsafe fn commit_body_edit(hwnd: HWND, repaint: bool) {
+    let _ = KillTimer(hwnd, TIMER_BODY_AUTOSAVE);
+    let info = state_mut(hwnd).and_then(|st| {
+        if !st.editing_body {
+            return None;
+        }
+        st.editing_body = false;
+        let note_id = st.editing_note_id.take()?;
+        let initial = std::mem::take(&mut st.editing_initial_body);
+        let version_recorded = st.editing_version_recorded;
+        st.editing_last_saved.clear();
+        st.editing_version_recorded = false;
+        Some((st.owner_hwnd, note_id, initial, version_recorded))
+    });
+    if let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) {
+        let cleaned = DesktopWidgetConfig::clean_edited_body(&sticky_editor::read_edit_text(edit));
+        let _ = ShowWindow(edit, SW_HIDE);
+        if let Some((owner, note_id, initial, version_recorded)) = info {
+            if cleaned != initial || version_recorded {
+                // Optimistically update local body so returning to Markdown preview renders
+                // immediately with zero flash before the async snapshot arrives.
+                if let Some(st) = state_mut(hwnd) {
+                    if let Some(item) = st.snap.items.iter_mut().find(|it| it.id == note_id) {
+                        item.body = cleaned.clone();
+                        if let Some(h1) = clipisland_core::markdown::extract_h1_title(&cleaned) {
+                            item.display_title = h1;
+                        }
+                    }
+                }
+                push_command(
+                    owner,
+                    NotesCommand::SaveNote {
+                        note_id,
+                        body: cleaned,
+                        record_version: !version_recorded,
+                        sync_desktop: true,
+                    },
+                );
+            }
+        }
+    }
+    if repaint {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+unsafe fn create_ui_font(px_height: f32) -> HFONT {
+    CreateFontW(
+        -(px_height.round().max(11.0) as i32),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        w!("Microsoft YaHei UI"),
+    )
 }
 
 fn search_bg_rgb(dark: bool) -> [f32; 3] {
@@ -876,6 +1334,14 @@ fn search_bg_rgb(dark: bool) -> [f32; 3] {
         [0.116, 0.124, 0.144]
     } else {
         [1.0, 1.0, 1.0]
+    }
+}
+
+fn editor_bg_rgb(dark: bool) -> [f32; 3] {
+    if dark {
+        [0.106, 0.114, 0.133]
+    } else {
+        [0.992, 0.994, 0.998]
     }
 }
 
@@ -962,6 +1428,7 @@ unsafe fn init_notes_d2d(hwnd: HWND) -> windows::core::Result<NotesD2d> {
         Ok(f)
     };
     let font_title = mk(16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+    let font_detail_title = mk(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
     let font_body = mk(12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
     let font_bold = mk(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
     let font_small = mk(11.0, DWRITE_FONT_WEIGHT_NORMAL)?;
@@ -973,6 +1440,7 @@ unsafe fn init_notes_d2d(hwnd: HWND) -> windows::core::Result<NotesD2d> {
         typo,
         rt,
         font_title,
+        font_detail_title,
         font_body,
         font_bold,
         font_small,
@@ -1020,7 +1488,70 @@ unsafe fn create_search_edit(parent: HWND, initial: &str, font: HFONT, dark: boo
     }
 }
 
-unsafe fn position_search_edit(hwnd: HWND) {
+unsafe fn create_body_edit(parent: HWND, font: HFONT, dark: bool) {
+    let style = WINDOW_STYLE(
+        WS_CHILD.0
+            | WS_TABSTOP.0
+            | WS_VSCROLL.0
+            | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL) as u32,
+    );
+    let edit = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        w!("EDIT"),
+        w!(""),
+        style,
+        0,
+        0,
+        10,
+        10,
+        parent,
+        HMENU(ID_BODY_EDIT as isize as *mut core::ffi::c_void),
+        GetModuleHandleW(None).unwrap_or_default(),
+        None,
+    )
+    .unwrap_or_default();
+    if !edit.is_invalid() {
+        let _ = SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as isize as usize), LPARAM(1));
+        let _ = SendMessageW(
+            edit,
+            EM_SETLIMITTEXT,
+            WPARAM(WIDGET_MAX_BODY_CHARS),
+            LPARAM(0),
+        );
+        let theme = if dark {
+            w!("DarkMode_Explorer")
+        } else {
+            w!("Explorer")
+        };
+        let _ = SetWindowTheme(edit, theme, PCWSTR::null());
+        let old = GetWindowLongPtrW(edit, GWLP_WNDPROC);
+        if let Some(st) = state_mut(parent) {
+            st.old_body_edit_proc = old;
+        }
+        let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            body_edit_subclass_proc;
+        let _ = SetWindowLongPtrW(edit, GWLP_WNDPROC, proc as usize as isize);
+    }
+}
+
+unsafe fn restore_body_edit_proc(parent: HWND) {
+    let old = state_mut(parent)
+        .map(|st| {
+            let v = st.old_body_edit_proc;
+            st.old_body_edit_proc = 0;
+            v
+        })
+        .unwrap_or(0);
+    if old != 0 {
+        if let Ok(edit) = GetDlgItem(parent, ID_BODY_EDIT) {
+            if IsWindow(edit).as_bool() {
+                let _ = SetWindowLongPtrW(edit, GWLP_WNDPROC, old);
+            }
+        }
+    }
+}
+
+unsafe fn position_child_edits(hwnd: HWND) {
     let scale = state(hwnd).map(|s| s.scale).unwrap_or(1.0);
     let (cw, ch) = content_size_dip(hwnd);
     let layout = compute_layout(cw, ch);
@@ -1031,9 +1562,88 @@ unsafe fn position_search_edit(hwnd: HWND) {
             (r.l * scale).round() as i32,
             (r.t * scale).round() as i32,
             (r.w().max(24.0) * scale).round() as i32,
-            ((r.b - r.t).max(16.0) * scale).round() as i32,
+            (r.h().max(16.0) * scale).round() as i32,
             true,
         );
+    }
+    let show_body = state(hwnd).is_some_and(|st| {
+        st.editing_body && st.versions.is_none() && st.snap.filter == NoteFilter::All
+    });
+    if let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) {
+        if show_body {
+            let dr = compute_detail_rects(layout.detail_pane, !layout.split);
+            let r = dr.body_rect;
+            let _ = MoveWindow(
+                edit,
+                (r.l * scale).round() as i32,
+                (r.t * scale).round() as i32,
+                (r.w().max(40.0) * scale).round() as i32,
+                (r.h().max(32.0) * scale).round() as i32,
+                true,
+            );
+            let _ = ShowWindow(edit, SW_SHOW);
+        } else {
+            let _ = ShowWindow(edit, SW_HIDE);
+        }
+    }
+}
+
+type WindowsWndProc = Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>;
+
+unsafe extern "system" fn body_edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let parent = GetParent(hwnd).unwrap_or_default();
+    if msg == WM_KEYDOWN {
+        let vk = wparam.0 as u32;
+        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+        if vk == VK_RETURN.0 as u32 {
+            if ctrl {
+                if !parent.0.is_null() {
+                    let _ = PostMessageW(parent, WM_APP_COMMIT_BODY_EDIT, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            if !sticky_editor::ime_composing(hwnd) && sticky_editor::try_continue_markdown_list(hwnd)
+            {
+                return LRESULT(0);
+            }
+        } else if vk == VK_ESCAPE.0 as u32 {
+            if !parent.0.is_null() {
+                let _ = PostMessageW(parent, WM_APP_COMMIT_BODY_EDIT, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        } else if ctrl && !sticky_editor::ime_composing(hwnd) {
+            if vk == b'B' as u32 && !shift {
+                sticky_editor::apply_wrap_shortcut(hwnd, "**");
+                return LRESULT(0);
+            } else if vk == b'I' as u32 && !shift {
+                sticky_editor::apply_wrap_shortcut(hwnd, "*");
+                return LRESULT(0);
+            } else if vk == b'T' as u32 && shift {
+                sticky_editor::apply_toggle_todo_shortcut(hwnd);
+                return LRESULT(0);
+            }
+        }
+    } else if msg == WM_CHAR {
+        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+        if ctrl && matches!(wparam.0, 0x02 | 0x09 | 0x14) {
+            return LRESULT(0);
+        }
+    }
+    let old = state(parent).map(|s| s.old_body_edit_proc).unwrap_or(0);
+    if old != 0 {
+        let proc: WindowsWndProc = Some(std::mem::transmute::<
+            isize,
+            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        >(old));
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 }
 
@@ -1105,10 +1715,10 @@ fn build_meta_line(item: &NoteListItem, now_ms: i64) -> String {
         parts.push(format!("! 高优 {}", item.high_priority_todos));
     }
     if item.on_desktop && item.deleted_at.is_none() {
-        parts.push("桌面已显示".to_string());
+        parts.push("桌面".to_string());
     }
     if item.has_source_clip {
-        parts.push("来自剪贴板".to_string());
+        parts.push("剪贴板".to_string());
     }
     parts.join(" · ")
 }
@@ -1159,7 +1769,7 @@ unsafe fn draw_btn(
     }
 }
 
-fn paint_notes_view(st: &NotesViewState) -> bool {
+fn paint_notes_view(st: &mut NotesViewState) -> bool {
     let Some(ref d2d) = st.d2d else {
         return false;
     };
@@ -1199,9 +1809,14 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
         } else {
             [1.0, 1.0, 1.0, 0.92]
         };
+        let detail_bg = {
+            let [r, g, b] = editor_bg_rgb(st.dark);
+            [r, g, b, 1.0]
+        };
         let Some(b_card) = mk_brush(rt, card_bg) else {
             return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
         };
+        let b_detail_bg = mk_brush(rt, detail_bg);
         let row_border = if st.dark {
             [1.0, 1.0, 1.0, 0.08]
         } else {
@@ -1209,6 +1824,7 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
         };
         let b_border = mk_brush(rt, row_border);
         let b_hov = mk_brush(rt, pal.row_hover);
+        let b_sel = mk_brush(rt, [pal.accent[0], pal.accent[1], pal.accent[2], 0.12]);
         let soft_btn_bg = if st.dark {
             [1.0, 1.0, 1.0, 0.08]
         } else {
@@ -1245,20 +1861,20 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
                 &hdr,
                 D2D_RECT_F {
                     left: layout.back_btn.r + 12.0,
-                    top: 18.0,
+                    top: 16.0,
                     right: layout.right,
-                    bottom: 46.0,
+                    bottom: 44.0,
                 },
                 &b_ink1,
             );
             rt.DrawLine(
                 D2D_POINT_2F {
                     x: layout.pad_x,
-                    y: 50.0,
+                    y: 48.0,
                 },
                 D2D_POINT_2F {
                     x: layout.right,
-                    y: 50.0,
+                    y: 48.0,
                 },
                 &b_hair,
                 1.0,
@@ -1369,13 +1985,12 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
 
             rt.SetTransform(&Matrix3x2::identity());
             rt.PopAxisAlignedClip();
-            draw_scrollbar(rt, st, &layout, cw);
-            let _ = &d2d.typo;
+            draw_list_scrollbar(rt, st, &layout, cw - 6.0);
             return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
         }
 
         // -----------------------------------------------------------------
-        // Mode B: Main Notes / Todo Aggregate / Trash View
+        // Mode B: Header + Search + Filter Chips
         // -----------------------------------------------------------------
         draw_str(
             rt,
@@ -1383,9 +1998,9 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
             "便签",
             D2D_RECT_F {
                 left: layout.pad_x,
-                top: 18.0,
+                top: 16.0,
                 right: (layout.export_zip_btn.l - 12.0).max(layout.pad_x + 48.0),
-                bottom: 46.0,
+                bottom: 44.0,
             },
             &b_ink1,
         );
@@ -1419,18 +2034,18 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
         rt.DrawLine(
             D2D_POINT_2F {
                 x: layout.pad_x,
-                y: 50.0,
+                y: 48.0,
             },
             D2D_POINT_2F {
                 x: layout.right,
-                y: 50.0,
+                y: 48.0,
             },
             &b_hair,
             1.0,
             None,
         );
 
-        // 2. Search box chrome
+        // Search box chrome
         let s_rr = D2D1_ROUNDED_RECT {
             rect: layout.search_box.d2d(),
             radiusX: UiRadius::CONTROL,
@@ -1453,7 +2068,7 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
             &rt_base,
             KubaiIcon::Search,
             layout.search_box.l + 10.0,
-            layout.search_box.t + 9.0,
+            layout.search_box.t + 8.0,
             14.0,
             &b_ink3,
             d2d.round_stroke.as_ref(),
@@ -1468,8 +2083,8 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
             icons::draw_kubai_icon(
                 &rt_base,
                 KubaiIcon::Close,
-                layout.search_clear.l + 6.0,
-                layout.search_clear.t + 7.5,
+                layout.search_clear.l + 5.0,
+                layout.search_clear.t + 6.5,
                 13.0,
                 clr_brush,
                 d2d.round_stroke.as_ref(),
@@ -1477,7 +2092,7 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
             );
         }
 
-        // 3. Filter chips row
+        // Filter chips
         let chips = [
             (
                 NoteFilter::All,
@@ -1553,464 +2168,831 @@ fn paint_notes_view(st: &NotesViewState) -> bool {
             let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
-        // 4. Scrollable content viewport
-        let clip_rect = D2D_RECT_F {
-            left: 0.0,
-            top: layout.list_top,
-            right: cw,
-            bottom: layout.list_bottom,
-        };
-        rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        rt.SetTransform(&Matrix3x2::translation(0.0, -st.scroll_y));
+        // -----------------------------------------------------------------
+        // Mode C: Main Content Area
+        // -----------------------------------------------------------------
+        let mut new_md_outcome: Option<MdRenderOutcome> = None;
+        let mut clamped_detail_scroll: Option<f32> = None;
 
-        if st.snap.filter == NoteFilter::OpenTodos {
-            if st.snap.todos.is_empty() {
-                let msg = if !st.snap.query.trim().is_empty() {
-                    "没有匹配的待办事项"
-                } else {
-                    "暂无未完成待办（在便签中输入「- [ ] ! 任务」可标记高优置顶）"
+        match st.snap.filter {
+            NoteFilter::OpenTodos => {
+                let clip_rect = D2D_RECT_F {
+                    left: 0.0,
+                    top: layout.list_top,
+                    right: cw,
+                    bottom: layout.list_bottom,
                 };
-                let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                draw_str(
-                    rt,
-                    &d2d.font_body,
-                    msg,
-                    D2D_RECT_F {
-                        left: layout.pad_x,
-                        top: layout.list_top + 48.0,
-                        right: layout.right,
-                        bottom: layout.list_top + 88.0,
-                    },
-                    &b_ink3,
-                );
-                let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            } else {
-                let prio_col = pal.status_danger;
-                let prio_soft = [prio_col[0], prio_col[1], prio_col[2], 0.16];
-                let b_prio = mk_brush(rt, prio_col);
-                let b_prio_soft = mk_brush(rt, prio_soft);
+                rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTransform(&Matrix3x2::translation(0.0, -st.scroll_y));
 
-                for (idx, todo) in st.snap.todos.iter().enumerate() {
-                    let r = todo_row_rects(&layout, idx);
-                    if r.card.b < layout.list_top + st.scroll_y - 4.0
-                        || r.card.t > layout.list_bottom + st.scroll_y + 4.0
-                    {
-                        continue;
-                    }
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: r.card.d2d(),
-                        radiusX: UiRadius::CARD,
-                        radiusY: UiRadius::CARD,
-                    };
-                    let is_hov = matches!(
-                        st.hover,
-                        NotesHit::TodoCheck(i)
-                            | NotesHit::TodoPriority(i)
-                            | NotesHit::TodoOpenNote(i)
-                            if i == idx
-                    );
-                    rt.FillRoundedRectangle(&rr, &b_card);
-                    if is_hov {
-                        if let Some(ref bh) = b_hov {
-                            rt.FillRoundedRectangle(&rr, bh);
-                        }
-                    }
-                    if let Some(ref bb) = b_border {
-                        rt.DrawRoundedRectangle(&rr, bb, 1.0, None);
-                    }
-                    // High-priority left bar
-                    if todo.high_priority {
-                        if let Some(ref bp) = b_prio {
-                            let srr = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: r.card.l + 1.0,
-                                    top: r.card.t + 10.0,
-                                    right: r.card.l + 4.0,
-                                    bottom: r.card.b - 10.0,
-                                },
-                                radiusX: 1.5,
-                                radiusY: 1.5,
-                            };
-                            rt.FillRoundedRectangle(&srr, bp);
-                        }
-                    }
-                    // Clickable checkbox circle
-                    let cx = (r.check_hit.l + r.check_hit.r) * 0.5;
-                    let cy = (r.card.t + r.card.b) * 0.5;
-                    let check_hov = st.hover == NotesHit::TodoCheck(idx);
-                    if check_hov {
-                        if let Some(b_ch) = mk_brush(rt, [pal.accent[0], pal.accent[1], pal.accent[2], 0.16]) {
-                            rt.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: D2D_POINT_2F { x: cx, y: cy },
-                                    radiusX: 11.0,
-                                    radiusY: 11.0,
-                                },
-                                &b_ch,
-                            );
-                        }
-                    }
-                    let ring_brush = if check_hov {
-                        &b_accent
-                    } else if todo.high_priority {
-                        b_prio.as_ref().unwrap_or(&b_ink3)
+                if st.snap.todos.is_empty() {
+                    let msg = if !st.snap.query.trim().is_empty() {
+                        "没有匹配的待办事项"
                     } else {
-                        &b_ink3
+                        "暂无未完成待办（在便签中输入「- [ ] ! 任务」可标记高优置顶）"
                     };
-                    rt.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: 7.0,
-                            radiusY: 7.0,
-                        },
-                        ring_brush,
-                        if todo.high_priority || check_hov { 1.7 } else { 1.4 },
-                        None,
-                    );
-
-                    // Title + optional `!` badge
-                    let mut text_x = r.text_left;
-                    if todo.high_priority {
-                        let badge = D2D_RECT_F {
-                            left: text_x,
-                            top: r.card.t + 10.0,
-                            right: text_x + 16.0,
-                            bottom: r.card.t + 26.0,
-                        };
-                        if let Some(ref bs) = b_prio_soft {
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: badge,
-                                    radiusX: 4.0,
-                                    radiusY: 4.0,
-                                },
-                                bs,
-                            );
-                        }
-                        if let Some(ref bp) = b_prio {
-                            draw_str(rt, &d2d.font_btn_center, "!", badge, bp);
-                        }
-                        text_x += 20.0;
-                    }
+                    let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                     draw_str(
                         rt,
-                        &d2d.font_bold,
-                        &todo.text,
+                        &d2d.font_body,
+                        msg,
                         D2D_RECT_F {
-                            left: text_x,
-                            top: r.card.t + 8.0,
-                            right: r.text_right,
-                            bottom: r.card.t + 29.0,
-                        },
-                        &b_ink1,
-                    );
-                    let src_label = format!("来自：{}", todo.note_title);
-                    draw_str(
-                        rt,
-                        &d2d.font_small,
-                        &src_label,
-                        D2D_RECT_F {
-                            left: r.text_left,
-                            top: r.card.t + 30.0,
-                            right: r.text_right,
-                            bottom: r.card.t + 48.0,
+                            left: layout.pad_x,
+                            top: layout.list_top + 48.0,
+                            right: layout.right,
+                            bottom: layout.list_top + 88.0,
                         },
                         &b_ink3,
                     );
+                    let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                } else {
+                    let prio_col = pal.status_danger;
+                    let prio_soft = [prio_col[0], prio_col[1], prio_col[2], 0.16];
+                    let b_prio = mk_brush(rt, prio_col);
+                    let b_prio_soft = mk_brush(rt, prio_soft);
 
-                    // Right action buttons: `!` priority toggle + `打开`
-                    let p_bg = if todo.high_priority {
-                        prio_soft
-                    } else if st.hover == NotesHit::TodoPriority(idx) {
-                        soft_btn_hov
-                    } else {
-                        soft_btn_bg
-                    };
-                    let p_fg = if todo.high_priority {
-                        prio_col
-                    } else {
-                        pal.ink_secondary
-                    };
-                    draw_btn(rt, &d2d.font_btn_center, r.prio_btn, "!", p_bg, p_fg, None);
-                    draw_btn(
-                        rt,
-                        &d2d.font_btn_center,
-                        r.open_btn,
-                        "打开",
-                        if st.hover == NotesHit::TodoOpenNote(idx) {
+                    for (idx, todo) in st.snap.todos.iter().enumerate() {
+                        let r = todo_row_rects(&layout, idx);
+                        if r.card.b < layout.list_top + st.scroll_y - 4.0
+                            || r.card.t > layout.list_bottom + st.scroll_y + 4.0
+                        {
+                            continue;
+                        }
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: r.card.d2d(),
+                            radiusX: UiRadius::CARD,
+                            radiusY: UiRadius::CARD,
+                        };
+                        let is_hov = matches!(
+                            st.hover,
+                            NotesHit::TodoCheck(i)
+                                | NotesHit::TodoPriority(i)
+                                | NotesHit::TodoOpenNote(i)
+                                if i == idx
+                        );
+                        rt.FillRoundedRectangle(&rr, &b_card);
+                        if is_hov {
+                            if let Some(ref bh) = b_hov {
+                                rt.FillRoundedRectangle(&rr, bh);
+                            }
+                        }
+                        if let Some(ref bb) = b_border {
+                            rt.DrawRoundedRectangle(&rr, bb, 1.0, None);
+                        }
+                        if todo.high_priority {
+                            if let Some(ref bp) = b_prio {
+                                let srr = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: r.card.l + 1.0,
+                                        top: r.card.t + 10.0,
+                                        right: r.card.l + 4.0,
+                                        bottom: r.card.b - 10.0,
+                                    },
+                                    radiusX: 1.5,
+                                    radiusY: 1.5,
+                                };
+                                rt.FillRoundedRectangle(&srr, bp);
+                            }
+                        }
+                        let cx = (r.check_hit.l + r.check_hit.r) * 0.5;
+                        let cy = (r.card.t + r.card.b) * 0.5;
+                        let check_hov = st.hover == NotesHit::TodoCheck(idx);
+                        if check_hov {
+                            if let Some(b_ch) =
+                                mk_brush(rt, [pal.accent[0], pal.accent[1], pal.accent[2], 0.16])
+                            {
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F { x: cx, y: cy },
+                                        radiusX: 11.0,
+                                        radiusY: 11.0,
+                                    },
+                                    &b_ch,
+                                );
+                            }
+                        }
+                        let ring_brush = if check_hov {
+                            &b_accent
+                        } else if todo.high_priority {
+                            b_prio.as_ref().unwrap_or(&b_ink3)
+                        } else {
+                            &b_ink3
+                        };
+                        rt.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx, y: cy },
+                                radiusX: 7.0,
+                                radiusY: 7.0,
+                            },
+                            ring_brush,
+                            if todo.high_priority || check_hov {
+                                1.7
+                            } else {
+                                1.4
+                            },
+                            None,
+                        );
+
+                        let mut text_x = r.text_left;
+                        if todo.high_priority {
+                            let badge = D2D_RECT_F {
+                                left: text_x,
+                                top: r.card.t + 10.0,
+                                right: text_x + 16.0,
+                                bottom: r.card.t + 26.0,
+                            };
+                            if let Some(ref bs) = b_prio_soft {
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: badge,
+                                        radiusX: 4.0,
+                                        radiusY: 4.0,
+                                    },
+                                    bs,
+                                );
+                            }
+                            if let Some(ref bp) = b_prio {
+                                draw_str(rt, &d2d.font_btn_center, "!", badge, bp);
+                            }
+                            text_x += 20.0;
+                        }
+                        draw_str(
+                            rt,
+                            &d2d.font_bold,
+                            &todo.text,
+                            D2D_RECT_F {
+                                left: text_x,
+                                top: r.card.t + 8.0,
+                                right: r.text_right,
+                                bottom: r.card.t + 29.0,
+                            },
+                            &b_ink1,
+                        );
+                        let src_label = format!("来自：{}", todo.note_title);
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            &src_label,
+                            D2D_RECT_F {
+                                left: r.text_left,
+                                top: r.card.t + 30.0,
+                                right: r.text_right,
+                                bottom: r.card.t + 48.0,
+                            },
+                            &b_ink3,
+                        );
+
+                        let p_bg = if todo.high_priority {
+                            prio_soft
+                        } else if st.hover == NotesHit::TodoPriority(idx) {
                             soft_btn_hov
                         } else {
                             soft_btn_bg
-                        },
-                        pal.ink_primary,
-                        None,
-                    );
-                }
-            }
-        } else if st.snap.items.is_empty() {
-            let msg = if !st.snap.query.trim().is_empty() {
-                "没有匹配的便签"
-            } else {
-                match st.snap.filter {
-                    NoteFilter::All => "还没有便签，点右上角「+ 新建便签」或在岛内右键发送",
-                    NoteFilter::OpenTodos => "没有未完成的待办便签",
-                    NoteFilter::Trash => "回收站为空（删除的便签会在此保留 30 天）",
-                }
-            };
-            let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_str(
-                rt,
-                &d2d.font_body,
-                msg,
-                D2D_RECT_F {
-                    left: layout.pad_x,
-                    top: layout.list_top + 48.0,
-                    right: layout.right,
-                    bottom: layout.list_top + 88.0,
-                },
-                &b_ink3,
-            );
-            let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        } else {
-            for (idx, item) in st.snap.items.iter().enumerate() {
-                let top = layout.list_top + idx as f32 * ROW_STRIDE;
-                if top + ROW_H < layout.list_top + st.scroll_y - 4.0
-                    || top > layout.list_bottom + st.scroll_y + 4.0
-                {
-                    continue;
-                }
-                let card = BoxD::new(layout.pad_x, top, layout.right, top + ROW_H);
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: card.d2d(),
-                    radiusX: UiRadius::CARD,
-                    radiusY: UiRadius::CARD,
-                };
-                let is_row_hover = matches!(
-                    st.hover,
-                    NotesHit::RowEdit(i)
-                        | NotesHit::RowHistory(i)
-                        | NotesHit::RowExportMd(i)
-                        | NotesHit::RowPin(i)
-                        | NotesHit::RowTrash(i)
-                        | NotesHit::RowRestore(i)
-                        | NotesHit::RowDeleteForever(i)
-                        | NotesHit::RowCard(i)
-                        if i == idx
-                );
-                rt.FillRoundedRectangle(&rr, &b_card);
-                if is_row_hover {
-                    if let Some(ref bh) = b_hov {
-                        rt.FillRoundedRectangle(&rr, bh);
+                        };
+                        let p_fg = if todo.high_priority {
+                            prio_col
+                        } else {
+                            pal.ink_secondary
+                        };
+                        draw_btn(rt, &d2d.font_btn_center, r.prio_btn, "!", p_bg, p_fg, None);
+                        draw_btn(
+                            rt,
+                            &d2d.font_btn_center,
+                            r.open_btn,
+                            "查看",
+                            if st.hover == NotesHit::TodoOpenNote(idx) {
+                                soft_btn_hov
+                            } else {
+                                soft_btn_bg
+                            },
+                            pal.ink_primary,
+                            None,
+                        );
                     }
                 }
-                if let Some(ref bb) = b_border {
-                    rt.DrawRoundedRectangle(&rr, bb, 1.0, None);
-                }
-
-                let text_l = card.l + 14.0;
-                let preview_text = if item.preview.is_empty() {
-                    "（空便签）"
-                } else {
-                    item.preview.as_str()
+                rt.SetTransform(&Matrix3x2::identity());
+                rt.PopAxisAlignedClip();
+                draw_list_scrollbar(rt, st, &layout, cw - 6.0);
+            }
+            NoteFilter::Trash => {
+                let clip_rect = D2D_RECT_F {
+                    left: 0.0,
+                    top: layout.list_top,
+                    right: cw,
+                    bottom: layout.list_bottom,
                 };
-                let meta_text = build_meta_line(item, now_ms);
+                rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTransform(&Matrix3x2::translation(0.0, -st.scroll_y));
 
-                if st.snap.filter == NoteFilter::Trash {
-                    let r = trash_row_rects(&layout, idx);
+                if st.snap.items.is_empty() {
+                    let msg = if !st.snap.query.trim().is_empty() {
+                        "没有匹配的已删除便签"
+                    } else {
+                        "回收站为空（删除的便签会在此保留 30 天）"
+                    };
+                    let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                     draw_str(
                         rt,
-                        &d2d.font_bold,
-                        &item.display_title,
+                        &d2d.font_body,
+                        msg,
                         D2D_RECT_F {
-                            left: text_l,
-                            top: top + 10.0,
-                            right: r.text_right,
-                            bottom: top + 30.0,
+                            left: layout.pad_x,
+                            top: layout.list_top + 48.0,
+                            right: layout.right,
+                            bottom: layout.list_top + 88.0,
                         },
-                        &b_ink1,
+                        &b_ink3,
                     );
-                    draw_btn(
-                        rt,
-                        &d2d.font_btn_center,
-                        r.restore_btn,
-                        "恢复",
-                        if st.hover == NotesHit::RowRestore(idx) {
-                            soft_btn_hov
-                        } else {
-                            soft_btn_bg
-                        },
-                        pal.ink_primary,
-                        None,
-                    );
-                    let confirming = matches!(
-                        &st.confirm,
-                        Some(ConfirmAction::DeleteForever(id)) if id == &item.id
-                    );
-                    let del_bg = if confirming {
-                        pal.status_danger
-                    } else if st.hover == NotesHit::RowDeleteForever(idx) {
-                        [
-                            pal.status_danger[0],
-                            pal.status_danger[1],
-                            pal.status_danger[2],
-                            0.22,
-                        ]
-                    } else {
-                        [
-                            pal.status_danger[0],
-                            pal.status_danger[1],
-                            pal.status_danger[2],
-                            0.12,
-                        ]
-                    };
-                    draw_btn(
-                        rt,
-                        &d2d.font_btn_center,
-                        r.delete_btn,
-                        if confirming { "确认删除" } else { "彻底删除" },
-                        del_bg,
-                        if confirming {
-                            [1.0, 1.0, 1.0, 1.0]
-                        } else {
-                            pal.status_danger
-                        },
-                        None,
-                    );
+                    let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 } else {
-                    let r = active_row_rects(&layout, idx);
-                    draw_str(
-                        rt,
-                        &d2d.font_bold,
-                        &item.display_title,
-                        D2D_RECT_F {
-                            left: text_l,
-                            top: top + 10.0,
-                            right: r.text_right,
-                            bottom: top + 30.0,
-                        },
-                        &b_ink1,
-                    );
-                    let ghost_bg = [0.0, 0.0, 0.0, 0.0];
-                    draw_btn(
-                        rt,
-                        &d2d.font_btn_center,
-                        r.history_btn,
-                        "历史",
-                        if st.hover == NotesHit::RowHistory(idx) {
-                            soft_btn_hov
-                        } else {
-                            ghost_bg
-                        },
-                        if st.hover == NotesHit::RowHistory(idx) {
-                            pal.ink_primary
-                        } else {
-                            pal.ink_muted
-                        },
-                        None,
-                    );
-                    draw_btn(
-                        rt,
-                        &d2d.font_btn_center,
-                        r.export_btn,
-                        "导出",
-                        if st.hover == NotesHit::RowExportMd(idx) {
-                            soft_btn_hov
-                        } else {
-                            ghost_bg
-                        },
-                        if st.hover == NotesHit::RowExportMd(idx) {
-                            pal.ink_primary
-                        } else {
-                            pal.ink_muted
-                        },
-                        None,
-                    );
-                    let pin_bg = if item.on_desktop {
-                        [pal.accent[0], pal.accent[1], pal.accent[2], 0.16]
-                    } else if st.hover == NotesHit::RowPin(idx) {
-                        soft_btn_hov
-                    } else {
-                        soft_btn_bg
-                    };
-                    let pin_fg = if item.on_desktop {
-                        pal.accent
-                    } else {
-                        pal.ink_secondary
-                    };
-                    draw_btn(
-                        rt,
-                        &d2d.font_btn_center,
-                        r.pin_btn,
-                        if item.on_desktop { "已在桌面" } else { "放到桌面" },
-                        pin_bg,
-                        pin_fg,
-                        None,
-                    );
-                    draw_btn(
-                        rt,
-                        &d2d.font_btn_center,
-                        r.trash_btn,
-                        "删除",
-                        if st.hover == NotesHit::RowTrash(idx) {
+                    for (idx, item) in st.snap.items.iter().enumerate() {
+                        let r = trash_row_rects(&layout, idx);
+                        if r.card.b < layout.list_top + st.scroll_y - 4.0
+                            || r.card.t > layout.list_bottom + st.scroll_y + 4.0
+                        {
+                            continue;
+                        }
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: r.card.d2d(),
+                            radiusX: UiRadius::CARD,
+                            radiusY: UiRadius::CARD,
+                        };
+                        let is_hov = matches!(
+                            st.hover,
+                            NotesHit::RowRestore(i)
+                                | NotesHit::RowDeleteForever(i)
+                                | NotesHit::RowCard(i)
+                                if i == idx
+                        );
+                        rt.FillRoundedRectangle(&rr, &b_card);
+                        if is_hov {
+                            if let Some(ref bh) = b_hov {
+                                rt.FillRoundedRectangle(&rr, bh);
+                            }
+                        }
+                        if let Some(ref bb) = b_border {
+                            rt.DrawRoundedRectangle(&rr, bb, 1.0, None);
+                        }
+                        let text_l = r.card.l + 14.0;
+                        draw_str(
+                            rt,
+                            &d2d.font_bold,
+                            &item.display_title,
+                            D2D_RECT_F {
+                                left: text_l,
+                                top: r.card.t + 10.0,
+                                right: r.text_right,
+                                bottom: r.card.t + 30.0,
+                            },
+                            &b_ink1,
+                        );
+                        draw_btn(
+                            rt,
+                            &d2d.font_btn_center,
+                            r.restore_btn,
+                            "恢复",
+                            if st.hover == NotesHit::RowRestore(idx) {
+                                soft_btn_hov
+                            } else {
+                                soft_btn_bg
+                            },
+                            pal.ink_primary,
+                            None,
+                        );
+                        let confirming = matches!(
+                            &st.confirm,
+                            Some(ConfirmAction::DeleteForever(id)) if id == &item.id
+                        );
+                        let del_bg = if confirming {
+                            pal.status_danger
+                        } else if st.hover == NotesHit::RowDeleteForever(idx) {
                             [
                                 pal.status_danger[0],
                                 pal.status_danger[1],
                                 pal.status_danger[2],
-                                0.18,
+                                0.22,
                             ]
                         } else {
-                            ghost_bg
-                        },
-                        if st.hover == NotesHit::RowTrash(idx) {
-                            pal.status_danger
+                            [
+                                pal.status_danger[0],
+                                pal.status_danger[1],
+                                pal.status_danger[2],
+                                0.12,
+                            ]
+                        };
+                        draw_btn(
+                            rt,
+                            &d2d.font_btn_center,
+                            r.delete_btn,
+                            if confirming { "确认删除" } else { "彻底删除" },
+                            del_bg,
+                            if confirming {
+                                [1.0, 1.0, 1.0, 1.0]
+                            } else {
+                                pal.status_danger
+                            },
+                            None,
+                        );
+                        let preview_text = if item.preview.is_empty() {
+                            "（空便签）"
                         } else {
-                            pal.ink_muted
+                            item.preview.as_str()
+                        };
+                        draw_str(
+                            rt,
+                            &d2d.font_body,
+                            preview_text,
+                            D2D_RECT_F {
+                                left: text_l,
+                                top: r.card.t + 33.0,
+                                right: r.card.r - 14.0,
+                                bottom: r.card.t + 51.0,
+                            },
+                            &b_ink2,
+                        );
+                        let meta_text = build_meta_line(item, now_ms);
+                        draw_str(
+                            rt,
+                            &d2d.font_small,
+                            &meta_text,
+                            D2D_RECT_F {
+                                left: text_l,
+                                top: r.card.t + 51.0,
+                                right: r.card.r - 14.0,
+                                bottom: r.card.t + 68.0,
+                            },
+                            &b_ink3,
+                        );
+                    }
+                }
+                rt.SetTransform(&Matrix3x2::identity());
+                rt.PopAxisAlignedClip();
+                draw_list_scrollbar(rt, st, &layout, cw - 6.0);
+            }
+            NoteFilter::All => {
+                let sel_item = selected_item(st).cloned();
+                let show_detail = layout.split || (st.narrow_detail_open && sel_item.is_some());
+                let show_list = layout.split || !show_detail;
+
+                // 1. Left Note List Pane
+                if show_list {
+                    let clip_l = layout.left_pane.d2d();
+                    rt.PushAxisAlignedClip(&clip_l, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    rt.SetTransform(&Matrix3x2::translation(0.0, -st.scroll_y));
+
+                    if st.snap.items.is_empty() {
+                        let msg = if !st.snap.query.trim().is_empty() {
+                            "没有匹配的便签"
+                        } else {
+                            "还没有便签，点右上角「+ 新建便签」"
+                        };
+                        let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        draw_str(
+                            rt,
+                            &d2d.font_body,
+                            msg,
+                            D2D_RECT_F {
+                                left: layout.left_pane.l + 8.0,
+                                top: layout.left_pane.t + 40.0,
+                                right: layout.left_pane.r - 8.0,
+                                bottom: layout.left_pane.t + 80.0,
+                            },
+                            &b_ink3,
+                        );
+                        let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    } else {
+                        for (idx, item) in st.snap.items.iter().enumerate() {
+                            let card = compact_note_row_rect(&layout, idx);
+                            if card.b < layout.left_pane.t + st.scroll_y - 4.0
+                                || card.t > layout.left_pane.b + st.scroll_y + 4.0
+                            {
+                                continue;
+                            }
+                            let is_selected =
+                                st.selected_note_id.as_deref() == Some(item.id.as_str());
+                            let is_hov = st.hover == NotesHit::ListSelect(idx);
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: card.d2d(),
+                                radiusX: UiRadius::CARD,
+                                radiusY: UiRadius::CARD,
+                            };
+                            rt.FillRoundedRectangle(&rr, &b_card);
+                            if is_selected {
+                                if let Some(ref bs) = b_sel {
+                                    rt.FillRoundedRectangle(&rr, bs);
+                                }
+                            } else if is_hov {
+                                if let Some(ref bh) = b_hov {
+                                    rt.FillRoundedRectangle(&rr, bh);
+                                }
+                            }
+                            if is_selected {
+                                rt.DrawRoundedRectangle(&rr, &b_accent, 1.0, None);
+                                let bar = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: card.l + 2.0,
+                                        top: card.t + 10.0,
+                                        right: card.l + 5.0,
+                                        bottom: card.b - 10.0,
+                                    },
+                                    radiusX: 1.5,
+                                    radiusY: 1.5,
+                                };
+                                rt.FillRoundedRectangle(&bar, &b_accent);
+                            } else if let Some(ref bb) = b_border {
+                                rt.DrawRoundedRectangle(&rr, bb, 1.0, None);
+                            }
+
+                            let text_l = card.l + 12.0;
+                            let text_r = card.r - 10.0;
+                            draw_str(
+                                rt,
+                                &d2d.font_bold,
+                                &item.display_title,
+                                D2D_RECT_F {
+                                    left: text_l,
+                                    top: card.t + 7.0,
+                                    right: text_r,
+                                    bottom: card.t + 25.0,
+                                },
+                                &b_ink1,
+                            );
+                            let preview_text = if item.preview.is_empty() {
+                                "（空便签）"
+                            } else {
+                                item.preview.as_str()
+                            };
+                            draw_str(
+                                rt,
+                                &d2d.font_small,
+                                preview_text,
+                                D2D_RECT_F {
+                                    left: text_l,
+                                    top: card.t + 26.0,
+                                    right: text_r,
+                                    bottom: card.t + 42.0,
+                                },
+                                &b_ink2,
+                            );
+                            let meta = build_meta_line(item, now_ms);
+                            draw_str(
+                                rt,
+                                &d2d.font_small,
+                                &meta,
+                                D2D_RECT_F {
+                                    left: text_l,
+                                    top: card.t + 42.0,
+                                    right: text_r,
+                                    bottom: card.t + 57.0,
+                                },
+                                &b_ink3,
+                            );
+                        }
+                    }
+
+                    rt.SetTransform(&Matrix3x2::identity());
+                    rt.PopAxisAlignedClip();
+                    let sb_x = if layout.split {
+                        layout.left_pane.r + 1.5
+                    } else {
+                        cw - 6.0
+                    };
+                    draw_list_scrollbar(rt, st, &layout, sb_x);
+                }
+
+                // Vertical hairline divider in split mode
+                if layout.split {
+                    rt.DrawLine(
+                        D2D_POINT_2F {
+                            x: layout.split_divider_x,
+                            y: layout.list_top + 4.0,
                         },
+                        D2D_POINT_2F {
+                            x: layout.split_divider_x,
+                            y: layout.list_bottom - 4.0,
+                        },
+                        &b_hair,
+                        1.0,
                         None,
                     );
                 }
 
-                draw_str(
-                    rt,
-                    &d2d.font_body,
-                    preview_text,
-                    D2D_RECT_F {
-                        left: text_l,
-                        top: top + 33.0,
-                        right: card.r - 14.0,
-                        bottom: top + 51.0,
-                    },
-                    &b_ink2,
-                );
-                draw_str(
-                    rt,
-                    &d2d.font_small,
-                    &meta_text,
-                    D2D_RECT_F {
-                        left: text_l,
-                        top: top + 51.0,
-                        right: card.r - 14.0,
-                        bottom: top + 68.0,
-                    },
-                    &b_ink3,
-                );
+                // 2. Right Markdown Preview / In-Place Editor Pane
+                if show_detail {
+                    let dr = compute_detail_rects(layout.detail_pane, !layout.split);
+                    let pane_rr = D2D1_ROUNDED_RECT {
+                        rect: dr.pane.d2d(),
+                        radiusX: UiRadius::CARD,
+                        radiusY: UiRadius::CARD,
+                    };
+                    if let Some(ref bdb) = b_detail_bg {
+                        rt.FillRoundedRectangle(&pane_rr, bdb);
+                    }
+                    if st.editing_body {
+                        rt.DrawRoundedRectangle(&pane_rr, &b_accent, 1.2, None);
+                    } else if let Some(ref bb) = b_border {
+                        rt.DrawRoundedRectangle(&pane_rr, bb, 1.0, None);
+                    }
+
+                    if let Some(item) = sel_item {
+                        if let Some(bb) = dr.back_btn {
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                bb,
+                                "← 列表",
+                                if st.hover == NotesHit::DetailBack {
+                                    soft_btn_hov
+                                } else {
+                                    soft_btn_bg
+                                },
+                                pal.ink_primary,
+                                None,
+                            );
+                        }
+
+                        draw_str(
+                            rt,
+                            &d2d.font_detail_title,
+                            &item.display_title,
+                            dr.title_rect.d2d(),
+                            &b_ink1,
+                        );
+                        if let Some(mr) = dr.meta_rect {
+                            let time_str = format_note_time(item.updated_at, now_ms);
+                            let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                            draw_str(rt, &d2d.font_small, &time_str, mr.d2d(), &b_ink3);
+                            let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        }
+
+                        if st.editing_body {
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                dr.fmt_todo_btn,
+                                "+ 待办",
+                                if st.hover == NotesHit::DetailFmtTodo {
+                                    soft_btn_hov
+                                } else {
+                                    soft_btn_bg
+                                },
+                                pal.accent,
+                                None,
+                            );
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                dr.fmt_bold_btn,
+                                "B",
+                                if st.hover == NotesHit::DetailFmtBold {
+                                    soft_btn_hov
+                                } else {
+                                    soft_btn_bg
+                                },
+                                pal.ink_primary,
+                                None,
+                            );
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                dr.fmt_italic_btn,
+                                "I",
+                                if st.hover == NotesHit::DetailFmtItalic {
+                                    soft_btn_hov
+                                } else {
+                                    soft_btn_bg
+                                },
+                                pal.ink_primary,
+                                None,
+                            );
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                dr.fmt_heading_btn,
+                                "H",
+                                if st.hover == NotesHit::DetailFmtHeading {
+                                    soft_btn_hov
+                                } else {
+                                    soft_btn_bg
+                                },
+                                pal.ink_primary,
+                                None,
+                            );
+                            if let Some(hr) = dr.autosave_hint_rect {
+                                let _ =
+                                    d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                                draw_str(rt, &d2d.font_small, "MD · 自动保存", hr.d2d(), &b_ink3);
+                                let _ =
+                                    d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                            }
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                dr.done_btn,
+                                "完成",
+                                if st.hover == NotesHit::DetailDone {
+                                    [pal.accent[0], pal.accent[1], pal.accent[2], 0.88]
+                                } else {
+                                    pal.accent
+                                },
+                                [1.0, 1.0, 1.0, 1.0],
+                                None,
+                            );
+                        } else {
+                            let ghost_bg = [0.0, 0.0, 0.0, 0.0];
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                dr.edit_btn,
+                                "编辑",
+                                if st.hover == NotesHit::DetailEdit {
+                                    pal.accent
+                                } else {
+                                    [pal.accent[0], pal.accent[1], pal.accent[2], 0.14]
+                                },
+                                if st.hover == NotesHit::DetailEdit {
+                                    [1.0, 1.0, 1.0, 1.0]
+                                } else {
+                                    pal.accent
+                                },
+                                None,
+                            );
+                            let pin_bg = if item.on_desktop {
+                                [pal.accent[0], pal.accent[1], pal.accent[2], 0.16]
+                            } else if st.hover == NotesHit::DetailPin {
+                                soft_btn_hov
+                            } else {
+                                soft_btn_bg
+                            };
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                dr.pin_btn,
+                                if item.on_desktop { "已在桌面" } else { "贴到桌面" },
+                                pin_bg,
+                                if item.on_desktop {
+                                    pal.accent
+                                } else {
+                                    pal.ink_secondary
+                                },
+                                None,
+                            );
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                dr.history_btn,
+                                "历史",
+                                if st.hover == NotesHit::DetailHistory {
+                                    soft_btn_hov
+                                } else {
+                                    ghost_bg
+                                },
+                                if st.hover == NotesHit::DetailHistory {
+                                    pal.ink_primary
+                                } else {
+                                    pal.ink_muted
+                                },
+                                None,
+                            );
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                dr.export_btn,
+                                "导出",
+                                if st.hover == NotesHit::DetailExportMd {
+                                    soft_btn_hov
+                                } else {
+                                    ghost_bg
+                                },
+                                if st.hover == NotesHit::DetailExportMd {
+                                    pal.ink_primary
+                                } else {
+                                    pal.ink_muted
+                                },
+                                None,
+                            );
+                            draw_btn(
+                                rt,
+                                &d2d.font_btn_center,
+                                dr.trash_btn,
+                                "删除",
+                                if st.hover == NotesHit::DetailTrash {
+                                    [
+                                        pal.status_danger[0],
+                                        pal.status_danger[1],
+                                        pal.status_danger[2],
+                                        0.18,
+                                    ]
+                                } else {
+                                    ghost_bg
+                                },
+                                if st.hover == NotesHit::DetailTrash {
+                                    pal.status_danger
+                                } else {
+                                    pal.ink_muted
+                                },
+                                None,
+                            );
+                        }
+
+                        rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: dr.pane.l + 14.0,
+                                y: dr.divider_y,
+                            },
+                            D2D_POINT_2F {
+                                x: dr.pane.r - 14.0,
+                                y: dr.divider_y,
+                            },
+                            &b_hair,
+                            1.0,
+                            None,
+                        );
+
+                        if !st.editing_body {
+                            if item.body.trim().is_empty() {
+                                let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                                draw_str(
+                                    rt,
+                                    &d2d.font_body,
+                                    "双击此处或点击「编辑」开始书写 Markdown 便签",
+                                    D2D_RECT_F {
+                                        left: dr.body_rect.l,
+                                        top: dr.body_rect.t + 36.0,
+                                        right: dr.body_rect.r,
+                                        bottom: dr.body_rect.t + 72.0,
+                                    },
+                                    &b_ink3,
+                                );
+                                let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                                new_md_outcome = Some(MdRenderOutcome::default());
+                                clamped_detail_scroll = Some(0.0);
+                            } else {
+                                let md_style = MdRenderStyle {
+                                    base_font_size: 13.0,
+                                    text_col: pal.ink_primary,
+                                    muted_col: pal.ink_muted,
+                                    accent_col: pal.accent,
+                                    rule_col: pal.hairline,
+                                    code_bg_col: if st.dark {
+                                        [1.0, 1.0, 1.0, 0.08]
+                                    } else {
+                                        [0.059, 0.090, 0.165, 0.06]
+                                    },
+                                    opacity: 1.0,
+                                };
+                                let out = render_markdown_box(
+                                    &rt_base,
+                                    &d2d.typo,
+                                    &item.body,
+                                    Some(&item.display_title),
+                                    dr.body_rect.d2d(),
+                                    st.detail_scroll_y,
+                                    &md_style,
+                                );
+                                let vp_h = dr.body_rect.h().max(16.0);
+                                let max_s = (out.total_content_height - vp_h).max(0.0);
+                                clamped_detail_scroll = Some(st.detail_scroll_y.clamp(0.0, max_s));
+                                new_md_outcome = Some(out);
+                            }
+                        }
+                    } else {
+                        let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        draw_str(
+                            rt,
+                            &d2d.font_body,
+                            "选择一条便签查看内容，或点击右上角「+ 新建便签」",
+                            D2D_RECT_F {
+                                left: dr.pane.l + 16.0,
+                                top: dr.pane.t + dr.pane.h() * 0.42,
+                                right: dr.pane.r - 16.0,
+                                bottom: dr.pane.t + dr.pane.h() * 0.42 + 32.0,
+                            },
+                            &b_ink3,
+                        );
+                        let _ = d2d.font_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        new_md_outcome = Some(MdRenderOutcome::default());
+                    }
+                }
             }
         }
 
-        rt.SetTransform(&Matrix3x2::identity());
-        rt.PopAxisAlignedClip();
-        draw_scrollbar(rt, st, &layout, cw);
-
-        let _ = &d2d.typo;
-        d2d_kit::is_device_lost(&rt.EndDraw(None, None))
+        let lost = d2d_kit::is_device_lost(&rt.EndDraw(None, None));
+        if let Some(out) = new_md_outcome {
+            st.detail_md_outcome = out;
+        }
+        if let Some(s) = clamped_detail_scroll {
+            st.detail_scroll_y = s;
+        }
+        lost
     }
 }
 
-unsafe fn draw_scrollbar(
+unsafe fn draw_list_scrollbar(
     rt: &ID2D1HwndRenderTarget,
     st: &NotesViewState,
     layout: &NotesLayout,
-    cw: f32,
+    x_left: f32,
 ) {
     let (top, vp_h, max_s) = active_list_metrics(st, layout);
     if max_s <= 0.5 {
@@ -2030,13 +3012,13 @@ unsafe fn draw_scrollbar(
         rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: cw - 6.0,
+                    left: x_left,
                     top: thumb_y,
-                    right: cw - 2.0,
+                    right: x_left + 3.5,
                     bottom: thumb_y + thumb_h,
                 },
-                radiusX: 2.0,
-                radiusY: 2.0,
+                radiusX: 1.75,
+                radiusY: 1.75,
             },
             &b_thumb,
         );
@@ -2047,47 +3029,52 @@ unsafe fn arm_confirm_timer(hwnd: HWND) {
     let _ = SetTimer(hwnd, TIMER_CONFIRM_RESET, 3000, None);
 }
 
-unsafe fn handle_click(hwnd: HWND, hit: NotesHit) {
-    let Some(st) = state_mut(hwnd) else {
-        return;
+unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
+    let owner = match state(hwnd) {
+        Some(st) => st.owner_hwnd,
+        None => return,
     };
-    let owner = st.owner_hwnd;
-    let settings_raw = st.settings_hwnd.0 as isize;
-    let dark = st.dark;
     match hit {
         NotesHit::VersionBack => {
             exit_versions_view(hwnd);
         }
         NotesHit::VersionRestore(idx) => {
-            if let Some(ref vers) = st.versions {
-                if let Some(v) = vers.versions.get(idx) {
-                    let note_id = vers.note_id.clone();
-                    let version_id = v.id.clone();
-                    exit_versions_view(hwnd);
-                    push_command(owner, NotesCommand::RestoreVersion { note_id, version_id });
-                }
+            let pair = state(hwnd).and_then(|st| {
+                st.versions.as_ref().and_then(|vers| {
+                    vers.versions
+                        .get(idx)
+                        .map(|v| (vers.note_id.clone(), v.id.clone()))
+                })
+            });
+            if let Some((note_id, version_id)) = pair {
+                exit_versions_view(hwnd);
+                push_command(owner, NotesCommand::RestoreVersion { note_id, version_id });
             }
         }
         NotesHit::NewNote => {
-            st.confirm = None;
+            commit_body_edit(hwnd, false);
+            if let Some(st) = state_mut(hwnd) {
+                st.confirm = None;
+            }
             let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
-            push_command(
-                owner,
-                NotesCommand::CreateAndEdit {
-                    owner_hwnd_raw: settings_raw,
-                    dark,
-                },
-            );
+            push_command(owner, NotesCommand::CreateNote);
         }
         NotesHit::ExportAllZip => {
-            st.confirm = None;
+            commit_body_edit(hwnd, false);
+            if let Some(st) = state_mut(hwnd) {
+                st.confirm = None;
+            }
             let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
             push_command(owner, NotesCommand::ExportAllZip);
         }
         NotesHit::ClearSearch => {
-            st.snap.query.clear();
-            st.scroll_y = 0.0;
-            let filter = st.snap.filter;
+            let filter = state_mut(hwnd)
+                .map(|st| {
+                    st.snap.query.clear();
+                    st.scroll_y = 0.0;
+                    st.snap.filter
+                })
+                .unwrap_or(NoteFilter::All);
             LAST_QUERY_STATE.with(|s| *s.borrow_mut() = (filter, String::new()));
             set_search_text(hwnd, "");
             if let Ok(ctl) = GetDlgItem(hwnd, ID_SEARCH) {
@@ -2103,13 +3090,21 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit) {
             let _ = InvalidateRect(hwnd, None, false);
         }
         NotesHit::Filter(next) => {
-            if st.snap.filter != next {
-                st.snap.filter = next;
-                st.snap.feedback = None;
-                st.scroll_y = 0.0;
-                st.confirm = None;
+            let changed = state(hwnd).is_some_and(|st| st.snap.filter != next);
+            if changed {
+                commit_body_edit(hwnd, false);
+                let query = state_mut(hwnd)
+                    .map(|st| {
+                        st.snap.filter = next;
+                        st.snap.feedback = None;
+                        st.scroll_y = 0.0;
+                        st.detail_scroll_y = 0.0;
+                        st.narrow_detail_open = false;
+                        st.confirm = None;
+                        st.snap.query.clone()
+                    })
+                    .unwrap_or_default();
                 let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
-                let query = st.snap.query.clone();
                 LAST_QUERY_STATE.with(|s| *s.borrow_mut() = (next, query.clone()));
                 push_command(
                     owner,
@@ -2122,116 +3117,202 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit) {
             }
         }
         NotesHit::EmptyTrash => {
-            if matches!(st.confirm, Some(ConfirmAction::EmptyTrash)) {
-                st.confirm = None;
+            let should_empty = state_mut(hwnd)
+                .map(|st| {
+                    if matches!(st.confirm, Some(ConfirmAction::EmptyTrash)) {
+                        st.confirm = None;
+                        true
+                    } else {
+                        st.confirm = Some(ConfirmAction::EmptyTrash);
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if should_empty {
                 let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
                 push_command(owner, NotesCommand::EmptyTrash);
             } else {
-                st.confirm = Some(ConfirmAction::EmptyTrash);
                 arm_confirm_timer(hwnd);
             }
             let _ = InvalidateRect(hwnd, None, false);
         }
-        NotesHit::RowEdit(idx) => {
-            if let Some(item) = st.snap.items.get(idx) {
-                let note_id = item.id.clone();
-                push_command(
-                    owner,
-                    NotesCommand::EditNote {
-                        note_id,
-                        owner_hwnd_raw: settings_raw,
-                        dark,
-                    },
-                );
+        NotesHit::ListSelect(idx) => {
+            let clicked_id = state(hwnd)
+                .and_then(|st| st.snap.items.get(idx).map(|it| it.id.clone()));
+            if let Some(id) = clicked_id {
+                let is_different = state(hwnd)
+                    .is_some_and(|st| st.selected_note_id.as_deref() != Some(id.as_str()));
+                if is_different {
+                    commit_body_edit(hwnd, false);
+                }
+                if let Some(st) = state_mut(hwnd) {
+                    st.selected_note_id = Some(id);
+                    st.narrow_detail_open = true;
+                    if is_different {
+                        st.detail_scroll_y = 0.0;
+                    }
+                }
+                position_child_edits(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
             }
         }
-        NotesHit::RowHistory(idx) => {
-            if let Some(item) = st.snap.items.get(idx) {
-                let note_id = item.id.clone();
-                push_command(owner, NotesCommand::LoadVersions { note_id });
+        NotesHit::DetailBack => {
+            commit_body_edit(hwnd, false);
+            if let Some(st) = state_mut(hwnd) {
+                st.narrow_detail_open = false;
+            }
+            position_child_edits(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        NotesHit::DetailEdit => {
+            enter_body_edit(hwnd);
+        }
+        NotesHit::DetailDone => {
+            commit_body_edit(hwnd, true);
+        }
+        NotesHit::DetailFmtTodo => {
+            if let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) {
+                sticky_editor::insert_todo_at_end(edit);
+                let _ = SetTimer(hwnd, TIMER_BODY_AUTOSAVE, BODY_AUTOSAVE_MS, None);
             }
         }
-        NotesHit::RowExportMd(idx) => {
-            if let Some(item) = st.snap.items.get(idx) {
-                let note_id = item.id.clone();
-                push_command(owner, NotesCommand::ExportNoteMd { note_id });
+        NotesHit::DetailFmtBold => {
+            if let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) {
+                sticky_editor::apply_wrap_shortcut(edit, "**");
+                let _ = SetTimer(hwnd, TIMER_BODY_AUTOSAVE, BODY_AUTOSAVE_MS, None);
             }
         }
-        NotesHit::RowPin(idx) => {
-            if let Some(item) = st.snap.items.get(idx) {
-                let note_id = item.id.clone();
+        NotesHit::DetailFmtItalic => {
+            if let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) {
+                sticky_editor::apply_wrap_shortcut(edit, "*");
+                let _ = SetTimer(hwnd, TIMER_BODY_AUTOSAVE, BODY_AUTOSAVE_MS, None);
+            }
+        }
+        NotesHit::DetailFmtHeading => {
+            if let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) {
+                sticky_editor::apply_cycle_heading_shortcut(edit);
+                let _ = SetTimer(hwnd, TIMER_BODY_AUTOSAVE, BODY_AUTOSAVE_MS, None);
+            }
+        }
+        NotesHit::DetailPin => {
+            if let Some(note_id) = state(hwnd).and_then(|st| st.selected_note_id.clone()) {
                 push_command(owner, NotesCommand::PinToDesktop { note_id });
             }
         }
-        NotesHit::RowTrash(idx) => {
-            if let Some(item) = st.snap.items.get(idx) {
-                let note_id = item.id.clone();
+        NotesHit::DetailHistory => {
+            if let Some(note_id) = state(hwnd).and_then(|st| st.selected_note_id.clone()) {
+                push_command(owner, NotesCommand::LoadVersions { note_id });
+            }
+        }
+        NotesHit::DetailExportMd => {
+            if let Some(note_id) = state(hwnd).and_then(|st| st.selected_note_id.clone()) {
+                push_command(owner, NotesCommand::ExportNoteMd { note_id });
+            }
+        }
+        NotesHit::DetailTrash => {
+            if let Some(note_id) = state(hwnd).and_then(|st| st.selected_note_id.clone()) {
+                discard_body_edit(hwnd);
                 push_command(owner, NotesCommand::TrashNote { note_id });
             }
         }
+        NotesHit::DetailCheckbox(line_idx) => {
+            if let Some(note_id) = state(hwnd).and_then(|st| st.selected_note_id.clone()) {
+                push_command(owner, NotesCommand::ToggleTodoChecked { note_id, line_idx });
+            }
+        }
+        NotesHit::DetailLink => {
+            let url = state(hwnd).and_then(|st| match st.detail_md_outcome.hit_test(click_x, click_y) {
+                Some(MdHitTarget::Link(u)) => Some(u.clone()),
+                _ => None,
+            });
+            if let Some(u) = url {
+                open_url_in_browser(&u);
+            }
+        }
         NotesHit::RowRestore(idx) => {
-            if let Some(item) = st.snap.items.get(idx) {
-                let note_id = item.id.clone();
+            if let Some(note_id) = state(hwnd)
+                .and_then(|st| st.snap.items.get(idx).map(|it| it.id.clone()))
+            {
                 push_command(owner, NotesCommand::RestoreNote { note_id });
             }
         }
         NotesHit::RowDeleteForever(idx) => {
-            if let Some(item) = st.snap.items.get(idx) {
-                let note_id = item.id.clone();
-                let confirmed = matches!(
-                    &st.confirm,
-                    Some(ConfirmAction::DeleteForever(id)) if id == &note_id
-                );
+            if let Some(note_id) = state(hwnd)
+                .and_then(|st| st.snap.items.get(idx).map(|it| it.id.clone()))
+            {
+                let confirmed = state_mut(hwnd)
+                    .map(|st| {
+                        let ok = matches!(
+                            &st.confirm,
+                            Some(ConfirmAction::DeleteForever(id)) if id == &note_id
+                        );
+                        if ok {
+                            st.confirm = None;
+                            true
+                        } else {
+                            st.confirm = Some(ConfirmAction::DeleteForever(note_id.clone()));
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
                 if confirmed {
-                    st.confirm = None;
                     let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
                     push_command(owner, NotesCommand::DeleteForever { note_id });
                 } else {
-                    st.confirm = Some(ConfirmAction::DeleteForever(note_id));
                     arm_confirm_timer(hwnd);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
         NotesHit::TodoCheck(idx) => {
-            if let Some(todo) = st.snap.todos.get(idx) {
-                push_command(
-                    owner,
-                    NotesCommand::ToggleTodoChecked {
-                        note_id: todo.note_id.clone(),
-                        line_idx: todo.line_idx,
-                    },
-                );
+            if let Some((note_id, line_idx)) = state(hwnd)
+                .and_then(|st| st.snap.todos.get(idx).map(|t| (t.note_id.clone(), t.line_idx)))
+            {
+                push_command(owner, NotesCommand::ToggleTodoChecked { note_id, line_idx });
             }
         }
         NotesHit::TodoPriority(idx) => {
-            if let Some(todo) = st.snap.todos.get(idx) {
+            if let Some((note_id, line_idx)) = state(hwnd)
+                .and_then(|st| st.snap.todos.get(idx).map(|t| (t.note_id.clone(), t.line_idx)))
+            {
                 push_command(
                     owner,
-                    NotesCommand::ToggleTodoPriority {
-                        note_id: todo.note_id.clone(),
-                        line_idx: todo.line_idx,
-                    },
+                    NotesCommand::ToggleTodoPriority { note_id, line_idx },
                 );
             }
         }
         NotesHit::TodoOpenNote(idx) => {
-            if let Some(todo) = st.snap.todos.get(idx) {
+            let target_id = state(hwnd)
+                .and_then(|st| st.snap.todos.get(idx).map(|t| t.note_id.clone()));
+            if let Some(note_id) = target_id {
+                if let Some(st) = state_mut(hwnd) {
+                    st.snap.filter = NoteFilter::All;
+                    st.snap.query.clear();
+                    st.snap.feedback = None;
+                    st.scroll_y = 0.0;
+                    st.detail_scroll_y = 0.0;
+                    st.pending_select_note = Some(note_id);
+                    st.narrow_detail_open = true;
+                }
+                LAST_QUERY_STATE.with(|s| *s.borrow_mut() = (NoteFilter::All, String::new()));
+                set_search_text(hwnd, "");
                 push_command(
                     owner,
-                    NotesCommand::EditNote {
-                        note_id: todo.note_id.clone(),
-                        owner_hwnd_raw: settings_raw,
-                        dark,
+                    NotesCommand::Refresh {
+                        filter: NoteFilter::All,
+                        query: String::new(),
                     },
                 );
+                let _ = InvalidateRect(hwnd, None, false);
             }
         }
-        NotesHit::RowCard(_) | NotesHit::None => {
-            if st.confirm.is_some() {
-                st.confirm = None;
-                let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
-                let _ = InvalidateRect(hwnd, None, false);
+        NotesHit::DetailBody | NotesHit::RowCard(_) | NotesHit::None => {
+            if let Some(st) = state_mut(hwnd) {
+                if st.confirm.is_some() {
+                    st.confirm = None;
+                    let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
         }
     }
@@ -2249,7 +3330,7 @@ unsafe extern "system" fn notes_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
             let mut need_recreate = false;
-            if let Some(st) = state(hwnd) {
+            if let Some(st) = state_mut(hwnd) {
                 if paint_notes_view(st) {
                     need_recreate = true;
                 }
@@ -2284,7 +3365,7 @@ unsafe extern "system" fn notes_wnd_proc(
                     let (_, _, max_s) = active_list_metrics(st, &layout);
                     st.scroll_y = st.scroll_y.clamp(0.0, max_s);
                 }
-                position_search_edit(hwnd);
+                position_child_edits(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -2292,17 +3373,31 @@ unsafe extern "system" fn notes_wnd_proc(
         WM_CTLCOLOREDIT => {
             if let Some(st) = state(hwnd) {
                 let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                let ctl = HWND(lparam.0 as *mut core::ffi::c_void);
+                let is_body = GetDlgItem(hwnd, ID_BODY_EDIT)
+                    .map(|h| h == ctl)
+                    .unwrap_or(false);
                 let pal = if st.dark {
                     ThemePalette::DARK
                 } else {
                     ThemePalette::LIGHT
                 };
-                let _ = SetBkColor(hdc, rgb_to_colorref(search_bg_rgb(st.dark)));
+                let bg = if is_body {
+                    editor_bg_rgb(st.dark)
+                } else {
+                    search_bg_rgb(st.dark)
+                };
+                let _ = SetBkColor(hdc, rgb_to_colorref(bg));
                 let _ = SetTextColor(
                     hdc,
                     rgb_to_colorref([pal.ink_primary[0], pal.ink_primary[1], pal.ink_primary[2]]),
                 );
-                return LRESULT(st.field_brush.0 as isize);
+                let brush = if is_body {
+                    st.editor_brush
+                } else {
+                    st.field_brush
+                };
+                return LRESULT(brush.0 as isize);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -2326,13 +3421,26 @@ unsafe extern "system" fn notes_wnd_proc(
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
+            } else if id == ID_BODY_EDIT && code == EN_CHANGE {
+                let suppressed = state(hwnd).map(|s| s.suppress_body_change).unwrap_or(false);
+                if !suppressed && state(hwnd).is_some_and(|s| s.editing_body) {
+                    let _ = SetTimer(hwnd, TIMER_BODY_AUTOSAVE, BODY_AUTOSAVE_MS, None);
+                }
             }
+            LRESULT(0)
+        }
+        WM_APP_COMMIT_BODY_EDIT => {
+            commit_body_edit(hwnd, true);
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if (wparam.0 & 0xFFFF) as u32 == VK_ESCAPE.0 as u32 {
                 if state(hwnd).is_some_and(|s| s.versions.is_some()) {
                     exit_versions_view(hwnd);
+                    return LRESULT(0);
+                }
+                if state(hwnd).is_some_and(|s| s.editing_body) {
+                    commit_body_edit(hwnd, true);
                     return LRESULT(0);
                 }
             }
@@ -2350,6 +3458,7 @@ unsafe extern "system" fn notes_wnd_proc(
                 }
                 let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
+                let has_sel = selected_item(st).is_some();
                 let next = hit_test(
                     &layout,
                     st.versions.is_some(),
@@ -2359,6 +3468,10 @@ unsafe extern "system" fn notes_wnd_proc(
                     st.snap.counts.trash,
                     st.snap.items.len(),
                     st.snap.todos.len(),
+                    has_sel,
+                    st.narrow_detail_open,
+                    st.editing_body,
+                    &st.detail_md_outcome,
                     st.scroll_y,
                     x,
                     y,
@@ -2396,7 +3509,10 @@ unsafe extern "system" fn notes_wnd_proc(
             let hit_child = (lparam.0 & 0xFFFF) as u16;
             if hit_child == 1 {
                 let hovered = state(hwnd).map(|s| s.hover).unwrap_or(NotesHit::None);
-                let cursor_id = if matches!(hovered, NotesHit::None | NotesHit::RowCard(_)) {
+                let cursor_id = if matches!(
+                    hovered,
+                    NotesHit::None | NotesHit::RowCard(_) | NotesHit::DetailBody
+                ) {
                     IDC_ARROW
                 } else {
                     IDC_HAND
@@ -2412,14 +3528,41 @@ unsafe extern "system" fn notes_wnd_proc(
             let delta = ((wparam.0 >> 16) as i16) as f32;
             let (cw, ch) = content_size_dip(hwnd);
             let layout = compute_layout(cw, ch);
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
             if let Some(st) = state_mut(hwnd) {
-                let (_, _, max_s) = active_list_metrics(st, &layout);
-                if max_s > 0.0 {
-                    let step = (delta / 120.0) * 56.0;
-                    let next = (st.scroll_y - step).clamp(0.0, max_s);
-                    if (next - st.scroll_y).abs() > 0.25 {
-                        st.scroll_y = next;
-                        let _ = InvalidateRect(hwnd, None, false);
+                let x = pt.x as f32 / st.scale;
+                let y = pt.y as f32 / st.scale;
+                let over_detail = st.versions.is_none()
+                    && st.snap.filter == NoteFilter::All
+                    && !st.editing_body
+                    && selected_item(st).is_some()
+                    && (layout.split || st.narrow_detail_open)
+                    && layout.detail_pane.contains(x, y);
+                if over_detail {
+                    let dr = compute_detail_rects(layout.detail_pane, !layout.split);
+                    let vp_h = dr.body_rect.h().max(16.0);
+                    let max_s = (st.detail_md_outcome.total_content_height - vp_h).max(0.0);
+                    if max_s > 0.5 {
+                        let step = (delta / 120.0) * 44.0;
+                        let next = (st.detail_scroll_y - step).clamp(0.0, max_s);
+                        if (next - st.detail_scroll_y).abs() > 0.25 {
+                            st.detail_scroll_y = next;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                } else {
+                    let (_, _, max_s) = active_list_metrics(st, &layout);
+                    if max_s > 0.0 {
+                        let step = (delta / 120.0) * 56.0;
+                        let next = (st.scroll_y - step).clamp(0.0, max_s);
+                        if (next - st.scroll_y).abs() > 0.25 {
+                            st.scroll_y = next;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
             }
@@ -2428,10 +3571,51 @@ unsafe extern "system" fn notes_wnd_proc(
         WM_LBUTTONDOWN => {
             let (cw, ch) = content_size_dip(hwnd);
             let layout = compute_layout(cw, ch);
+            let (hit, x, y) = state(hwnd)
+                .map(|st| {
+                    let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
+                    let has_sel = selected_item(st).is_some();
+                    let h = hit_test(
+                        &layout,
+                        st.versions.is_some(),
+                        st.versions.as_ref().map(|v| v.versions.len()).unwrap_or(0),
+                        st.snap.filter,
+                        !st.snap.query.is_empty(),
+                        st.snap.counts.trash,
+                        st.snap.items.len(),
+                        st.snap.todos.len(),
+                        has_sel,
+                        st.narrow_detail_open,
+                        st.editing_body,
+                        &st.detail_md_outcome,
+                        st.scroll_y,
+                        x,
+                        y,
+                    );
+                    (h, x, y)
+                })
+                .unwrap_or((NotesHit::None, 0.0, 0.0));
+            if !matches!(
+                hit,
+                NotesHit::DetailFmtTodo
+                    | NotesHit::DetailFmtBold
+                    | NotesHit::DetailFmtItalic
+                    | NotesHit::DetailFmtHeading
+            ) {
+                let _ = SetFocus(hwnd);
+            }
+            handle_click(hwnd, hit, x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let (cw, ch) = content_size_dip(hwnd);
+            let layout = compute_layout(cw, ch);
             let hit = state(hwnd)
                 .map(|st| {
                     let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
+                    let has_sel = selected_item(st).is_some();
                     hit_test(
                         &layout,
                         st.versions.is_some(),
@@ -2441,14 +3625,34 @@ unsafe extern "system" fn notes_wnd_proc(
                         st.snap.counts.trash,
                         st.snap.items.len(),
                         st.snap.todos.len(),
+                        has_sel,
+                        st.narrow_detail_open,
+                        st.editing_body,
+                        &st.detail_md_outcome,
                         st.scroll_y,
                         x,
                         y,
                     )
                 })
                 .unwrap_or(NotesHit::None);
-            let _ = SetFocus(hwnd);
-            handle_click(hwnd, hit);
+            match hit {
+                NotesHit::DetailBody => {
+                    enter_body_edit(hwnd);
+                }
+                NotesHit::ListSelect(idx) => {
+                    let id = state(hwnd)
+                        .and_then(|st| st.snap.items.get(idx).map(|it| it.id.clone()));
+                    if let Some(id) = id {
+                        commit_body_edit(hwnd, false);
+                        if let Some(st) = state_mut(hwnd) {
+                            st.selected_note_id = Some(id);
+                            st.narrow_detail_open = true;
+                        }
+                        enter_body_edit(hwnd);
+                    }
+                }
+                _ => {}
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -2459,11 +3663,16 @@ unsafe extern "system" fn notes_wnd_proc(
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
+            } else if wparam.0 == TIMER_BODY_AUTOSAVE {
+                let _ = KillTimer(hwnd, TIMER_BODY_AUTOSAVE);
+                flush_body_autosave(hwnd);
             }
             LRESULT(0)
         }
         WM_NCDESTROY => {
             let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
+            let _ = KillTimer(hwnd, TIMER_BODY_AUTOSAVE);
+            restore_body_edit_proc(hwnd);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NotesViewState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if !ptr.is_null() {
@@ -2476,8 +3685,14 @@ unsafe extern "system" fn notes_wnd_proc(
                 if !st.font.0.is_null() {
                     let _ = DeleteObject(st.font);
                 }
+                if !st.body_font.0.is_null() {
+                    let _ = DeleteObject(st.body_font);
+                }
                 if !st.field_brush.0.is_null() {
                     let _ = DeleteObject(st.field_brush);
+                }
+                if !st.editor_brush.0.is_null() {
+                    let _ = DeleteObject(st.editor_brush);
                 }
                 drop(st);
             }
@@ -2497,8 +3712,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_fits_narrow_compact_and_wide_without_overlap() {
-        for (cw, ch) in [(380.0f32, 596.0), (508.0, 640.0), (594.0, 640.0)] {
+    fn layout_fits_narrow_split_and_wide_without_overlap() {
+        for (cw, ch) in [
+            (380.0f32, 596.0),
+            (508.0, 640.0),
+            (520.0, 640.0),
+            (594.0, 640.0),
+            (760.0, 680.0),
+        ] {
             let l = compute_layout(cw, ch);
             assert!(l.export_zip_btn.l > l.pad_x + 40.0);
             assert!(l.export_zip_btn.r < l.new_btn.l);
@@ -2507,12 +3728,25 @@ mod tests {
             assert!(l.chip_todos.r <= l.chip_trash.l);
             assert!(l.chip_trash.r <= l.empty_trash_btn.l + 1.0, "cw={cw}");
 
-            let ar = active_row_rects(&l, 0);
-            assert!(ar.text_right <= ar.history_btn.l);
-            assert!(ar.history_btn.r <= ar.export_btn.l);
-            assert!(ar.export_btn.r <= ar.pin_btn.l);
-            assert!(ar.pin_btn.r <= ar.trash_btn.l);
-            assert!(ar.trash_btn.r <= ar.card.r);
+            if l.split {
+                assert!(l.left_pane.r < l.split_divider_x);
+                assert!(l.split_divider_x < l.detail_pane.l);
+            }
+
+            let dr = compute_detail_rects(l.detail_pane, !l.split);
+            assert!(dr.edit_btn.r <= dr.pin_btn.l, "cw={cw}");
+            assert!(dr.pin_btn.r <= dr.history_btn.l, "cw={cw}");
+            assert!(dr.history_btn.r <= dr.export_btn.l, "cw={cw}");
+            assert!(dr.export_btn.r <= dr.trash_btn.l, "cw={cw}");
+            assert!(dr.trash_btn.r <= dr.pane.r, "cw={cw}");
+
+            assert!(dr.fmt_todo_btn.r <= dr.fmt_bold_btn.l, "cw={cw}");
+            assert!(dr.fmt_bold_btn.r <= dr.fmt_italic_btn.l, "cw={cw}");
+            assert!(dr.fmt_italic_btn.r <= dr.fmt_heading_btn.l, "cw={cw}");
+            assert!(dr.fmt_heading_btn.r <= dr.done_btn.l, "cw={cw}");
+            assert!(dr.done_btn.r <= dr.pane.r, "cw={cw}");
+            assert!(dr.body_rect.t > dr.divider_y, "cw={cw}");
+            assert!(dr.body_rect.b > dr.body_rect.t + 20.0, "cw={cw}");
 
             let tor = todo_row_rects(&l, 0);
             assert!(tor.check_hit.r < tor.text_left);
@@ -2532,67 +3766,112 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_dispatches_all_views_and_actions() {
+    fn hit_test_dispatches_split_pane_todos_trash_and_versions() {
         let l = compute_layout(594.0, 640.0);
+        assert!(l.split);
         let mid = |b: BoxD| ((b.l + b.r) * 0.5, (b.t + b.b) * 0.5);
+        let empty_md = MdRenderOutcome::default();
 
         let (x, y) = mid(l.new_btn);
         assert_eq!(
-            hit_test(&l, false, 0, NoteFilter::All, false, 0, 0, 0, 0.0, x, y),
+            hit_test(
+                &l, false, 0, NoteFilter::All, false, 0, 0, 0, false, false, false, &empty_md, 0.0,
+                x, y
+            ),
             NotesHit::NewNote
         );
-        let (x, y) = mid(l.export_zip_btn);
+
+        // Left pane list selection
+        let row1 = compact_note_row_rect(&l, 1);
+        let (x, y) = mid(row1);
         assert_eq!(
-            hit_test(&l, false, 0, NoteFilter::All, false, 0, 0, 0, 0.0, x, y),
-            NotesHit::ExportAllZip
+            hit_test(
+                &l, false, 0, NoteFilter::All, false, 0, 3, 0, true, false, false, &empty_md, 0.0,
+                x, y
+            ),
+            NotesHit::ListSelect(1)
         );
 
-        // Active note row
-        let ar = active_row_rects(&l, 1);
-        let (x, y) = mid(ar.history_btn);
+        // Right detail pane preview actions
+        let dr = compute_detail_rects(l.detail_pane, false);
+        let (x, y) = mid(dr.edit_btn);
         assert_eq!(
-            hit_test(&l, false, 0, NoteFilter::All, false, 0, 3, 0, 0.0, x, y),
-            NotesHit::RowHistory(1)
+            hit_test(
+                &l, false, 0, NoteFilter::All, false, 0, 3, 0, true, false, false, &empty_md, 0.0,
+                x, y
+            ),
+            NotesHit::DetailEdit
         );
-        let (x, y) = mid(ar.export_btn);
+        let (x, y) = mid(dr.pin_btn);
         assert_eq!(
-            hit_test(&l, false, 0, NoteFilter::All, false, 0, 3, 0, 0.0, x, y),
-            NotesHit::RowExportMd(1)
+            hit_test(
+                &l, false, 0, NoteFilter::All, false, 0, 3, 0, true, false, false, &empty_md, 0.0,
+                x, y
+            ),
+            NotesHit::DetailPin
         );
-        let (x, y) = mid(ar.pin_btn);
+        let (x, y) = mid(dr.history_btn);
         assert_eq!(
-            hit_test(&l, false, 0, NoteFilter::All, false, 0, 3, 0, 0.0, x, y),
-            NotesHit::RowPin(1)
+            hit_test(
+                &l, false, 0, NoteFilter::All, false, 0, 3, 0, true, false, false, &empty_md, 0.0,
+                x, y
+            ),
+            NotesHit::DetailHistory
+        );
+
+        // Right detail pane edit toolbar
+        let (x, y) = mid(dr.fmt_bold_btn);
+        assert_eq!(
+            hit_test(
+                &l, false, 0, NoteFilter::All, false, 0, 3, 0, true, false, true, &empty_md, 0.0,
+                x, y
+            ),
+            NotesHit::DetailFmtBold
+        );
+        let (x, y) = mid(dr.done_btn);
+        assert_eq!(
+            hit_test(
+                &l, false, 0, NoteFilter::All, false, 0, 3, 0, true, false, true, &empty_md, 0.0,
+                x, y
+            ),
+            NotesHit::DetailDone
         );
 
         // Todo aggregate row
         let tor = todo_row_rects(&l, 0);
         let (x, y) = mid(tor.check_hit);
         assert_eq!(
-            hit_test(&l, false, 0, NoteFilter::OpenTodos, false, 0, 0, 2, 0.0, x, y),
+            hit_test(
+                &l, false, 0, NoteFilter::OpenTodos, false, 0, 0, 2, false, false, false,
+                &empty_md, 0.0, x, y
+            ),
             NotesHit::TodoCheck(0)
-        );
-        let (x, y) = mid(tor.prio_btn);
-        assert_eq!(
-            hit_test(&l, false, 0, NoteFilter::OpenTodos, false, 0, 0, 2, 0.0, x, y),
-            NotesHit::TodoPriority(0)
         );
         let (x, y) = mid(tor.open_btn);
         assert_eq!(
-            hit_test(&l, false, 0, NoteFilter::OpenTodos, false, 0, 0, 2, 0.0, x, y),
+            hit_test(
+                &l, false, 0, NoteFilter::OpenTodos, false, 0, 0, 2, false, false, false,
+                &empty_md, 0.0, x, y
+            ),
             NotesHit::TodoOpenNote(0)
         );
 
         // Version history overlay
         let (x, y) = mid(l.back_btn);
         assert_eq!(
-            hit_test(&l, true, 3, NoteFilter::All, false, 0, 0, 0, 0.0, x, y),
+            hit_test(
+                &l, true, 3, NoteFilter::All, false, 0, 0, 0, false, false, false, &empty_md, 0.0,
+                x, y
+            ),
             NotesHit::VersionBack
         );
         let vr = version_row_rects(&l, 2);
         let (x, y) = mid(vr.restore_btn);
         assert_eq!(
-            hit_test(&l, true, 3, NoteFilter::All, false, 0, 0, 0, 0.0, x, y),
+            hit_test(
+                &l, true, 3, NoteFilter::All, false, 0, 0, 0, false, false, false, &empty_md, 0.0,
+                x, y
+            ),
             NotesHit::VersionRestore(2)
         );
     }

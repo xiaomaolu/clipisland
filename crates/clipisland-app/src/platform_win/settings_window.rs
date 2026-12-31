@@ -18,7 +18,6 @@ use crate::platform_win::popup_blocker::PopupBlockerWorker;
 use crate::platform_win::shell_icons::{self, WM_SHELL_ICON_READY};
 use crate::platform_win::typography::{with_wide_scratch, TypographyContext};
 use crate::platform_win::notes_view;
-use crate::platform_win::sticky_editor;
 use crate::platform_win::widget_detail_view::{self, WM_WIDGET_DETAIL_ACTION};
 use crate::platform_win::zone_editor_view::{self, WM_ZONE_EDITOR_ACTION};
 use crate::ui_model::{format_bytes, friendly_app_name, ThemePalette, UiRadius};
@@ -2098,7 +2097,6 @@ pub fn close_settings_window() {
             .and_then(|g| g.as_ref().map(|s| s.hwnd))
     });
     if let Some(hwnd) = existing {
-        sticky_editor::finish_for_owner(hwnd);
         notes_view::close(hwnd);
         widget_detail_view::close(hwnd);
         zone_editor_view::close(hwnd);
@@ -3618,7 +3616,6 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            sticky_editor::finish_for_owner(hwnd);
             notes_view::close(hwnd);
             widget_detail_view::close(hwnd);
             zone_editor_view::close(hwnd);
@@ -3626,7 +3623,6 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            sticky_editor::finish_for_owner(hwnd);
             notes_view::close(hwnd);
             widget_detail_view::close(hwnd);
             zone_editor_view::close(hwnd);

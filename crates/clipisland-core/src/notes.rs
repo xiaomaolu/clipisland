@@ -223,9 +223,15 @@ impl Note {
         self.body = clip_chars(&self.body.replace("\r\n", "\n").replace('\r', "\n"), NOTE_MAX_BODY_CHARS);
     }
 
-    /// Title shown in lists: explicit title (unless it is the generic default), else the first
-    /// non-empty body line stripped of checklist and priority markers.
+    /// Title shown in lists: explicit title (unless it is the generic default), else a leading
+    /// Markdown `# Heading`, else the first non-empty body line stripped of checklist/heading markers.
     pub fn display_title(&self) -> String {
+        if let Some(h1) = crate::markdown::extract_h1_title(&self.body) {
+            let t = self.title.trim();
+            if t.is_empty() || t == "便签" {
+                return h1;
+            }
+        }
         let t = self.title.trim();
         if !t.is_empty() && t != "便签" {
             return t.to_string();
@@ -233,10 +239,11 @@ impl Note {
         self.body
             .lines()
             .map(|l| {
-                checklist_state(l)
+                let s = checklist_state(l)
                     .map(|(_, rest)| parse_todo_priority(rest).1)
                     .unwrap_or(l)
-                    .trim()
+                    .trim();
+                s.trim_start_matches('#').trim()
             })
             .find(|l| !l.is_empty())
             .map(|l| clip_chars(l, 40))
@@ -692,7 +699,8 @@ impl SqliteStorage {
     }
 
     /// Updates title/body (title `None` keeps the stored title). Automatically snapshots the
-    /// previous version (up to 10 kept) when content actually changes. Returns `false` if missing.
+    /// Updates a note's title/body, automatically syncing a leading `# Heading` as the title when
+    /// `title` is `None`, and archiving the previous version (up to 10 kept) when content changes.
     pub fn update_note_content(
         &self,
         id: &str,
@@ -701,19 +709,50 @@ impl SqliteStorage {
         privacy: &PrivacyService,
         now_ms: i64,
     ) -> Result<bool> {
+        self.update_note_content_with_opts(id, title, body, privacy, now_ms, true)
+    }
+
+    /// Live debounced autosave: persists title/body immediately without churning the 10-slot
+    /// version history during active typing.
+    pub fn update_note_content_live(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        body: &str,
+        privacy: &PrivacyService,
+        now_ms: i64,
+    ) -> Result<bool> {
+        self.update_note_content_with_opts(id, title, body, privacy, now_ms, false)
+    }
+
+    fn update_note_content_with_opts(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        body: &str,
+        privacy: &PrivacyService,
+        now_ms: i64,
+        record_version: bool,
+    ) -> Result<bool> {
         let Some(existing) = self.get_note(id, privacy)? else {
             return Ok(false);
         };
-        let next_body = clip_chars(&body.replace("\r\n", "\n").replace('\r', "\n"), NOTE_MAX_BODY_CHARS);
-        let next_title = match title {
-            Some(t) => clip_chars(t.trim(), NOTE_MAX_TITLE_CHARS),
-            None => existing.title.clone(),
+        let next_body =
+            clip_chars(&body.replace("\r\n", "\n").replace('\r', "\n"), NOTE_MAX_BODY_CHARS);
+        let h1_auto = if title.is_none() {
+            crate::markdown::extract_h1_title(&next_body)
+        } else {
+            None
         };
+        let effective_title = title.map(|t| clip_chars(t.trim(), NOTE_MAX_TITLE_CHARS)).or(h1_auto);
+        let next_title = effective_title
+            .clone()
+            .unwrap_or_else(|| existing.title.clone());
         let content_changed = existing.title != next_title || existing.body != next_body;
-        if content_changed {
+        if record_version && content_changed {
             let _ = self.record_note_version_snapshot(&existing, privacy, existing.updated_at.max(1));
         }
-        let n = match title {
+        let n = match effective_title {
             Some(_) => self.conn().execute(
                 "UPDATE notes SET title = ?1, body = ?2, updated_at = ?3 WHERE id = ?4",
                 params![
