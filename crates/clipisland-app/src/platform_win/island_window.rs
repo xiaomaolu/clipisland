@@ -190,11 +190,15 @@ const TIMER_IDLE_TRIM: usize = 14;
 const IDLE_TRIM_DELAY_MS: u32 = 45_000;
 const TIMER_FILE_SEARCH_PROBE: usize = 15;
 const TIMER_FILE_SEARCH_DEBOUNCE: usize = 16;
+#[path = "unified.rs"]
+mod unified;
 const FILE_SEARCH_DEBOUNCE_MS: u32 = 45;
 
 /// Deferred Win32 modal popup menus and cross-window focus transfers executed AFTER dropping the
 /// `APP` `RefCell` borrow so nested messages can never cause a `BorrowMutError`.
 enum PendingPopupMenu {
+    SearchAll,
+    QuickNote,
     ClipboardClear,
     ClipboardContext {
         idx: usize,
@@ -381,6 +385,7 @@ struct AppRuntime {
     shelf: FileShelf,
     shelf_icons: HashMap<PathBuf, ID2D1Bitmap>,
     file_search: Option<FileSearchClient>,
+    unified_files_for: Option<String>,
     file_search_excluded_synced: bool,
     file_preview_cache: Option<FilePreviewInfo>,
     hotkey_status: HotkeyRegistrationStatus,
@@ -393,6 +398,8 @@ struct AppRuntime {
     thumb_bitmaps: D2dBitmapLru,
     preview_bitmaps: D2dBitmapLru,
     active_monitor: RECT,
+    monitor_scale: Option<(RECT, f32)>,
+    panel_scale: f32,
     pointer_monitor: RECT,
     prev_foreground: HWND,
     boot_instant: Instant,
@@ -479,7 +486,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
         let formats = ClipboardFormats::register();
         let _ = attach_listener(hwnd);
         let hk = register_configured_hotkeys(hwnd, &config.hotkey);
-        if !hk.open_registered || !hk.pause_registered {
+        if hk.has_conflict() {
             engine.record_error("HOTKEY_CONFLICT");
         }
         if config.autostart {
@@ -544,6 +551,7 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             shelf: FileShelf::new(),
             shelf_icons: HashMap::new(),
             file_search: None,
+            unified_files_for: None,
             file_search_excluded_synced: false,
             file_preview_cache: None,
             hotkey_status: hk,
@@ -556,6 +564,8 @@ pub fn run_windows_app(config: AppConfig) -> Result<(), Box<dyn std::error::Erro
             thumb_bitmaps: D2dBitmapLru::new(64),
             preview_bitmaps: D2dBitmapLru::new(3),
             active_monitor,
+            monitor_scale: None,
+            panel_scale: dpi_scale(hwnd),
             pointer_monitor: active_monitor,
             prev_foreground: HWND::default(),
             boot_instant: now,
@@ -1783,6 +1793,11 @@ fn run_file_search_open_deferred(path: &std::path::Path, reveal: bool) {
 }
 
 fn restart_results(rt: &mut AppRuntime) {
+    rt.unified_files_for = None;
+    rt.ui.file_search_seq = rt.ui.file_search_seq.wrapping_add(1);
+    if unified::can_search_files(rt) {
+        schedule_file_search_debounced(rt);
+    }
     rt.trigger.set_interaction_locks(rt.ui.preview_pinned, !rt.ui.search_query.is_empty());
     rt.ui.anim.scroll_visual_initialized = false;
     rt.ui.anim.sel_x_initialized = false;
@@ -2252,15 +2267,36 @@ fn preview_image_viewport_and_eff_dims(
     Some(((img_l, img_t, img_w, img_h), (eff_w, eff_h)))
 }
 
-fn sync_monitor_work_area(rt: &mut AppRuntime) {
-    let scale = dpi_scale(rt.hwnd).max(0.5);
+fn sync_monitor_work_area(rt: &mut AppRuntime) -> f32 {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     let mr = rt.active_monitor;
+    // The layered HWND stays on its old monitor until present(). Size the very first
+    // frame for the destination and avoid querying the monitor on every VSync.
+    let scale = match rt.monitor_scale {
+        Some((rect, scale)) if rect == mr => scale,
+        _ => unsafe {
+            let monitor = MonitorFromPoint(
+                POINT { x: mr.left + (mr.right - mr.left) / 2, y: mr.top + (mr.bottom - mr.top) / 2 },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            let (mut dx, mut dy) = (0, 0);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+                let scale = dx as f32 / 96.0;
+                rt.monitor_scale = Some((mr, scale));
+                scale
+            } else {
+                dpi_scale(rt.hwnd).max(0.5)
+            }
+        },
+    };
     let w = (mr.right - mr.left) as f32 / scale;
     let h = (mr.bottom - mr.top) as f32 / scale;
     if w >= 640.0 && h >= 480.0 {
         rt.ui.monitor_work_w = w;
         rt.ui.monitor_work_h = h;
     }
+    scale
 }
 
 fn expand_island(rt: &mut AppRuntime, acquire_focus: bool) {
@@ -2527,6 +2563,8 @@ fn run_pending_popup_menu(menu: PendingPopupMenu) {
         }
     });
     match menu {
+        PendingPopupMenu::SearchAll => unified::show(),
+        PendingPopupMenu::QuickNote => unified::edit_note(None),
         PendingPopupMenu::ClipboardClear => run_clipboard_clear_menu_deferred(),
         PendingPopupMenu::ClipboardContext { idx, anchor } => {
             run_clipboard_context_menu_deferred(idx, anchor)
@@ -2721,7 +2759,7 @@ fn compute_item_menu_anchor(rt: &AppRuntime, idx: usize) -> Option<POINT> {
     if sr.right <= sr.left || sr.bottom <= sr.top {
         return None;
     }
-    let scale = dpi_scale(rt.hwnd).max(0.5);
+    let scale = rt.panel_scale;
     let vis = idx.saturating_sub(rt.ui.scroll_offset);
     let list_top_dip = IslandUiModel::HEADER_HEIGHT + IslandUiModel::FILTER_HEIGHT;
     let (ax, ay) = if rt.ui.is_horizontal() {
@@ -3329,34 +3367,38 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
             }
             CMD_NOTE_NEW => {
                 if let Some(ref text) = note_source_text {
-                    if rt.engine.create_note("", text, Some(&item.id)).is_ok() {
-                        sync_notes_view_if_open(rt, None);
-                        trigger_pill_toast(rt, "已发到新便签");
-                    } else {
-                        trigger_pill_toast(rt, "创建便签失败");
+                    match rt.engine.create_note("", text, Some(&item.id)) {
+                        Ok(_) => {
+                            sync_notes_view_if_open(rt, None);
+                            trigger_pill_toast(rt, "已发到新便签");
+                        }
+                        Err(clipisland_core::model::CoreError::InvalidArgument(msg)) =>
+                            trigger_pill_toast(rt, &msg),
+                        Err(_) => trigger_pill_toast(rt, "创建便签失败"),
                     }
                 }
             }
             CMD_NOTE_APPEND => {
                 if let (Some(ref text), Some((ref target_id, _))) = (&note_source_text, &latest_note)
                 {
-                    if let Ok(updated) = rt.engine.append_to_note(target_id, text) {
-                        synced_widget_cfg =
-                            sync_note_to_desktop_cards_in_rt(rt, &updated.id, None, &updated.body);
-                        sync_notes_view_if_open(rt, None);
-                        trigger_pill_toast(rt, "已追加到便签");
-                    } else {
-                        trigger_pill_toast(rt, "追加便签失败");
+                    match rt.engine.append_to_note(target_id, text) {
+                        Ok(updated) => {
+                            synced_widget_cfg =
+                                sync_note_to_desktop_cards_in_rt(rt, &updated.id, None, &updated.body);
+                            sync_notes_view_if_open(rt, None);
+                            trigger_pill_toast(rt, "已追加到便签");
+                        }
+                        Err(clipisland_core::model::CoreError::InvalidArgument(msg)) =>
+                            trigger_pill_toast(rt, &format!("未追加：{msg}")),
+                        Err(_) => trigger_pill_toast(rt, "追加便签失败"),
                     }
                 }
             }
             CMD_NOTE_TODO => {
                 if !todo_converted.is_empty() {
-                    if rt
-                        .engine
-                        .create_note("", &todo_converted, Some(&item.id))
-                        .is_ok()
-                    {
+                    if todo_converted.chars().nth(notes::NOTE_MAX_BODY_CHARS).is_some() {
+                        trigger_pill_toast(rt, "待办内容过长，请分批转换");
+                    } else if rt.engine.create_note("", &todo_converted, Some(&item.id)).is_ok() {
                         sync_notes_view_if_open(rt, None);
                         let msg = if todo_lines >= 2 {
                             format!("已拆分为 {todo_lines} 条待办便签")
@@ -4065,6 +4107,47 @@ pub(super) fn open_notes_settings_from_anywhere() {
     }
 }
 
+/// Called on the same UI thread as the editor. The editor only advances its
+/// baseline after SQLite confirms the write. Keep window refreshes asynchronous.
+pub(super) fn save_notes_editor(
+    note_id: &str,
+    expected_body: &str,
+    body: &str,
+    record_version: bool,
+    sync_desktop: bool,
+) -> Result<(), &'static str> {
+    const FAILED: &str = "保存失败，点完成重试";
+    let h1 = clipisland_core::markdown::extract_h1_title(body);
+    let config = APP.with(|slot| {
+        let mut borrow = slot.try_borrow_mut().map_err(|_| FAILED)?;
+        let rt = borrow.as_mut().ok_or(FAILED)?;
+        let current = rt.engine.get_note(note_id).map_err(|_| FAILED)?.ok_or(FAILED)?;
+        if current.deleted_at.is_some() {
+            return Err("便签已删除，请复制草稿");
+        }
+        if current.body != expected_body && current.body != body {
+            return Err("便签已变更，请复制草稿");
+        }
+        if current.body != body {
+            let saved = if record_version {
+                rt.engine.save_note_content(note_id, h1.as_deref(), body)
+            } else {
+                rt.engine.save_note_content_live(note_id, h1.as_deref(), body)
+            };
+            saved.map_err(|_| FAILED)?;
+        }
+        Ok(if sync_desktop {
+            sync_note_to_desktop_cards_in_rt(rt, note_id, h1.as_deref(), body)
+        } else {
+            None
+        })
+    })?;
+    if let Some(cfg) = config {
+        desktop_widgets::sync(&cfg);
+    }
+    Ok(())
+}
+
 fn handle_notes_commands() {
     for cmd in notes_view::drain_commands() {
         match cmd {
@@ -4084,55 +4167,16 @@ fn handle_notes_commands() {
                         return None;
                     };
                     let rt = borrow.as_mut()?;
-                    let note = rt.engine.create_note("", "", None).ok()?;
+                    let Ok(note) = rt.engine.create_note("", "", None) else {
+                        sync_notes_view_if_open(rt, Some("新建失败，请检查存储空间和便签数量".into()));
+                        return None;
+                    };
                     let snap = build_notes_snapshot(rt, NoteFilter::All, "", None);
                     notes_view::update_snapshot(snap);
                     Some(note.id)
                 });
                 if let Some(id) = created_id {
                     notes_view::select_and_edit_note(&id);
-                }
-            }
-            notes_view::NotesCommand::SaveNote {
-                note_id,
-                body,
-                record_version,
-                sync_desktop,
-            } => {
-                if sync_desktop {
-                    sticky_editor::discard_for_note(&note_id);
-                }
-                let h1 = clipisland_core::markdown::extract_h1_title(&body);
-                let synced_cfg = APP.with(|slot| {
-                    let Ok(mut borrow) = slot.try_borrow_mut() else {
-                        return None;
-                    };
-                    let rt = borrow.as_mut()?;
-                    let res = if record_version {
-                        rt.engine.save_note_content(&note_id, h1.as_deref(), &body)
-                    } else {
-                        rt.engine
-                            .save_note_content_live(&note_id, h1.as_deref(), &body)
-                    };
-                    if res.is_ok() {
-                        let cfg = if sync_desktop {
-                            sync_note_to_desktop_cards_in_rt(rt, &note_id, h1.as_deref(), &body)
-                        } else {
-                            None
-                        };
-                        let fb = if sync_desktop {
-                            Some("已保存".to_string())
-                        } else {
-                            None
-                        };
-                        sync_notes_view_if_open(rt, fb);
-                        cfg
-                    } else {
-                        None
-                    }
-                });
-                if let Some(cfg) = synced_cfg {
-                    desktop_widgets::sync(&cfg);
                 }
             }
             notes_view::NotesCommand::TogglePinNote { note_id } => {
@@ -5096,7 +5140,9 @@ fn is_key_down(vk: u16) -> bool {
 
 /// Converts window-client physical coords into Island-local logical DIPs (subtracting shadow margin).
 fn to_panel_coords(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
-    let scale = dpi_scale(hwnd);
+    // WM_DPICHANGED and SetWindowPos can interleave. Hit-test against the painted frame.
+    let scale = APP.with(|slot| slot.try_borrow().ok().and_then(|s| s.as_ref().map(|rt| rt.panel_scale)))
+        .unwrap_or_else(|| dpi_scale(hwnd));
     let lx = (lparam.0 & 0xFFFF) as i16 as f32 / scale - IslandUiModel::SHADOW_PAD_X as f32;
     let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale - IslandUiModel::SHADOW_PAD_TOP as f32;
     (lx, ly)
@@ -5390,7 +5436,8 @@ unsafe extern "system" fn wnd_proc(
                             let change_autostart = next_cfg.autostart != rt.engine.config().autostart;
                             let change_hotkey = next_cfg.hotkey.open != rt.engine.config().hotkey.open
                                 || next_cfg.hotkey.pause != rt.engine.config().hotkey.pause
-                                || next_cfg.hotkey.file_search != rt.engine.config().hotkey.file_search;
+                                || next_cfg.hotkey.file_search != rt.engine.config().hotkey.file_search
+                                || next_cfg.hotkey.quick_note != rt.engine.config().hotkey.quick_note;
                             let change_excluded_drives = next_cfg.file_search.excluded_drives
                                 != rt.engine.config().file_search.excluded_drives;
                             if rt.engine.update_config(next_cfg.clone(), &protector).is_ok() {
@@ -5401,7 +5448,7 @@ unsafe extern "system" fn wnd_proc(
                                     let hk = register_configured_hotkeys(hwnd, &next_cfg.hotkey);
                                     rt.hotkey_status = hk;
                                     update_hotkey_status(hk);
-                                    if !hk.open_registered || !hk.pause_registered {
+                                    if hk.has_conflict() {
                                         rt.engine.record_error("HOTKEY_CONFLICT");
                                     }
                                 }
@@ -5410,7 +5457,9 @@ unsafe extern "system" fn wnd_proc(
                                     rt.file_search_excluded_synced = true;
                                     ensure_file_search_client(rt)
                                         .request_set_excluded_drives(excluded);
-                                    if rt.ui.is_files_view() && !rt.ui.search_query.trim().is_empty() {
+                                    if (rt.ui.is_files_view() || unified::can_search_files(rt)) && !rt.ui.search_query.trim().is_empty() {
+                                        rt.unified_files_for = None;
+                                        rt.ui.file_search_seq = rt.ui.file_search_seq.wrapping_add(1);
                                         schedule_file_search_debounced(rt);
                                     }
                                 }
@@ -5754,6 +5803,9 @@ unsafe extern "system" fn wnd_proc(
                                     latest_status_for_settings =
                                         Some(rt.ui.file_search_status.clone());
                                     if seq == rt.ui.file_search_seq {
+                                        if service_running && unified::can_search_files(rt) {
+                                            rt.unified_files_for = Some(rt.ui.search_query.clone());
+                                        }
                                         rt.ui.set_file_search_results(hits, elapsed_ms);
                                         if rt.ui.preview_open && rt.ui.is_files_view() {
                                             if rt.ui.file_search_hits.is_empty() {
@@ -5785,7 +5837,7 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                     if !was_running
                                         && now_running
-                                        && rt.ui.is_files_view()
+                                        && (rt.ui.is_files_view() || unified::can_search_files(rt))
                                         && !rt.ui.search_query.trim().is_empty()
                                     {
                                         refresh_file_search_view(rt);
@@ -6194,7 +6246,7 @@ unsafe extern "system" fn wnd_proc(
                         client.request_status();
                     } else if id == TIMER_FILE_SEARCH_DEBOUNCE {
                         let _ = KillTimer(hwnd, TIMER_FILE_SEARCH_DEBOUNCE);
-                        if rt.ui.is_files_view() {
+                        if rt.ui.is_files_view() || unified::can_search_files(rt) {
                             refresh_file_search_view(rt);
                         }
                     } else if id == TIMER_BACKUP {
@@ -6253,6 +6305,12 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY => {
+            if wparam.0 as i32 == super::hotkey::HOTKEY_ID_QUICK_NOTE {
+                if APP.with(|slot| slot.try_borrow().is_ok_and(|app| app.as_ref().is_some_and(|rt| !rt.popup_menu_active))) {
+                    unified::edit_note(None);
+                }
+                return LRESULT(0);
+            }
             APP.with(|slot| {
                 if let Some(ref mut rt) = *slot.borrow_mut() {
                     let id = wparam.0 as i32;
@@ -7013,7 +7071,7 @@ unsafe extern "system" fn wnd_proc(
                                 .map(|i| i.item_type == ItemType::Image && !is_sensitive_locked(rt, i))
                                 .unwrap_or(false);
                         if zooming_preview {
-                            let scale = dpi_scale(hwnd).max(0.5);
+                            let scale = rt.panel_scale;
                             let lx = wheel_pt.x as f32 / scale - IslandUiModel::SHADOW_PAD_X as f32;
                             let ly =
                                 wheel_pt.y as f32 / scale - IslandUiModel::SHADOW_PAD_TOP as f32;
@@ -7135,6 +7193,14 @@ unsafe extern "system" fn wnd_proc(
                     let ctrl = is_key_down(VK_CONTROL.0);
                     let shift = is_key_down(VK_SHIFT.0);
                     if ctrl {
+                        if shift && vk == VK_N.0 {
+                            pending_popup = Some(PendingPopupMenu::QuickNote);
+                            return;
+                        }
+                        if shift && vk == VK_F.0 && rt.ui.active_view == IslandView::Clipboard {
+                            pending_popup = Some(PendingPopupMenu::SearchAll);
+                            return;
+                        }
                         if vk == VK_OEM_COMMA.0 {
                             collapse_to_pill(rt);
                             open_settings_from_runtime(rt);
@@ -7522,13 +7588,16 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(ref rt) = *slot.borrow() {
                     let himc = ImmGetContext(hwnd);
                     if !himc.is_invalid() {
-                        let scale = dpi_scale(hwnd);
-                        let x = ((IslandUiModel::SHADOW_PAD_X as f32 + rt.ui.panel_inset() + 36.0)
+                        let scale = rt.panel_scale;
+                        let start = if rt.ui.is_horizontal() { 314.0 } else { 12.0 };
+                        let padding = if rt.ui.active_view == IslandView::Clipboard { 44.0 } else { 30.0 };
+                        let x = ((rt.last_panel_ox + start + padding)
                             * scale)
                             .round() as i32;
-                        let y = ((IslandUiModel::SHADOW_PAD_TOP as f32
-                            + IslandUiModel::HEADER_HEIGHT
-                            - 4.0)
+                        let top = if rt.ui.is_horizontal() { 0.0 } else {
+                            rt.ui.toolbar_top_y(rt.engine.is_paused(), rt.engine.runtime_state().fullscreen_detected)
+                        };
+                        let y = ((IslandUiModel::SHADOW_PAD_TOP as f32 + top + 32.0)
                             * scale)
                             .round() as i32;
                         let form = COMPOSITIONFORM {
@@ -7574,11 +7643,19 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_DPICHANGED => {
+        WM_DPICHANGED | windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
             APP.with(|slot| {
                 // Moving the layered window to another monitor can synchronously notify us.
                 let Ok(mut current) = slot.try_borrow_mut() else { return };
                 if let Some(ref mut rt) = *current {
+                    rt.monitor_scale = None;
+                    if msg != WM_DPICHANGED {
+                        let r = rt.active_monitor;
+                        rt.active_monitor = monitor_for_point(POINT {
+                            x: r.left + (r.right - r.left) / 2,
+                            y: r.top + (r.bottom - r.top) / 2,
+                        }).0;
+                    }
                     render_and_present(rt);
                 }
             });
@@ -7944,6 +8021,9 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
                 return HoverTarget::HeaderNotifications;
             }
         }
+        if horiz && rt.ui.active_view == IslandView::Clipboard && (314.0..358.0).contains(&x) {
+            return HoverTarget::SearchAll;
+        }
         if horiz
             && !rt.ui.is_shelf_view()
             && !rt.ui.search_query.is_empty()
@@ -7976,6 +8056,9 @@ fn hit_test_hover(rt: &AppRuntime, x: f32, y: f32) -> HoverTarget {
     if !horiz {
         let tb_top = rt.ui.toolbar_top_y(paused, fs);
         if x >= 0.0 && x < ew && y >= tb_top && y < tb_top + IslandUiModel::TOOLBAR_HEIGHT {
+            if rt.ui.active_view == IslandView::Clipboard && (12.0..56.0).contains(&x) {
+                return HoverTarget::SearchAll;
+            }
             if rt.ui.is_notifications_view() {
                 if x >= ew - 54.0 && x <= ew - 10.0 {
                     return HoverTarget::NotifClearAll;
@@ -8466,6 +8549,7 @@ fn handle_left_click(rt: &mut AppRuntime, x: f32, y: f32) -> Option<PendingPopup
         };
         match hit_test_hover(rt, x, y) {
             HoverTarget::HeaderClipboard => switch_view(rt, IslandView::Clipboard),
+            HoverTarget::SearchAll => return Some(PendingPopupMenu::SearchAll),
             HoverTarget::HeaderCalendar => switch_view(rt, IslandView::Calendar),
             HoverTarget::HeaderShelf => switch_view(rt, IslandView::Shelf),
             HoverTarget::HeaderFiles => switch_view(rt, IslandView::Files),
@@ -9059,8 +9143,8 @@ fn render_and_present(app: &mut AppRuntime) {
     {
         return;
     }
-    let scale = dpi_scale(app.hwnd);
-    sync_monitor_work_area(app);
+    let scale = sync_monitor_work_area(app);
+    app.panel_scale = scale;
     if show_edge_bar {
         let trig = &app.engine.config().trigger;
         let bw = (trig.edge_bar_width_px as f32).clamp(24.0, 480.0);
@@ -9631,7 +9715,14 @@ fn render_and_present(app: &mut AppRuntime) {
                 rt.DrawRoundedRectangle(&field_rr, &b_card_border, 0.9, None);
 
                 let mid_y = (box_t + box_b) * 0.5;
-                draw_search(&rt, box_l + 9.0, mid_y - 7.5, &b_c_ink3, stroke);
+                let unified = app.ui.active_view == IslandView::Clipboard;
+                if unified {
+                    draw_text(&rt, &d2d.font_small_center, "全搜", D2D_RECT_F {
+                        left: box_l, right: box_l + 44.0, top: box_t, bottom: box_b,
+                    }, if app.ui.hover == HoverTarget::SearchAll { &b_c_ink1 } else { &b_accent });
+                } else {
+                    draw_search(&rt, box_l + 9.0, mid_y - 7.5, &b_c_ink3, stroke);
+                }
 
                 let has_query = !app.ui.search_query.is_empty();
                 let search_display = if has_query {
@@ -9641,7 +9732,7 @@ fn render_and_present(app: &mut AppRuntime) {
                 } else {
                     ZH.search_placeholder
                 };
-                let text_l = box_l + 30.0;
+                let text_l = box_l + if unified { 44.0 } else { 30.0 };
                 let text_r = if has_query { box_r - 26.0 } else { box_r - 8.0 };
                 let max_w = (text_r - text_l).max(8.0);
                 if has_query && app.ui.search_select_all {
@@ -13376,6 +13467,7 @@ fn render_and_present(app: &mut AppRuntime) {
                             HoverTarget::HeaderCalendar => (ox + 103.0, oy + 40.0),
                             HoverTarget::HeaderShelf => (ox + 161.0, oy + 40.0),
                             HoverTarget::HeaderFiles => (ox + 219.0, oy + 40.0),
+                            HoverTarget::SearchAll => if horiz { (ox + 336.0, oy + 40.0) } else { (ox + 34.0, tb_tip_y) },
                             HoverTarget::HeaderNotifications => (ox + 275.0, oy + 40.0),
                             HoverTarget::HeaderSettings => (ox + ew - 56.0, oy + 40.0),
                             HoverTarget::HeaderCollapse => (ox + ew - 24.0, oy + 40.0),
