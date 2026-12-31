@@ -205,7 +205,7 @@ fn tab_content_height(tab: SettingsTab) -> f32 {
         SettingsTab::DesktopWidgets => 560.0,
         SettingsTab::Notes => 520.0,
         SettingsTab::DesktopZones => 530.0,
-        SettingsTab::FileSearch => 380.0,
+        SettingsTab::FileSearch => 468.0,
         SettingsTab::Notifications => 490.0,
         SettingsTab::PopupBlocker => 580.0,
         SettingsTab::Storage => 560.0,
@@ -213,6 +213,50 @@ fn tab_content_height(tab: SettingsTab) -> f32 {
         SettingsTab::Perf => 370.0,
         SettingsTab::About => 460.0,
     }
+}
+
+const FILE_SEARCH_DRIVES_HEADER_Y: f32 = 352.0;
+const FILE_SEARCH_DRIVE_PILLS_Y: f32 = 400.0;
+
+fn file_search_drive_list(status: &FileSearchStatus, excluded: &[char]) -> Vec<char> {
+    let mut drives: Vec<char> = status
+        .available_volumes
+        .iter()
+        .chain(status.volumes.iter())
+        .chain(excluded.iter())
+        .copied()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    drives.sort_unstable();
+    drives.dedup();
+    drives
+}
+
+fn file_search_drive_pill_rects(cx: f32, cr: f32, drives: &[char]) -> Vec<(char, D2D_RECT_F)> {
+    const PILL_W: f32 = 60.0;
+    const PILL_H: f32 = 28.0;
+    const GAP: f32 = 8.0;
+    let mut out = Vec::with_capacity(drives.len());
+    let mut x = cx;
+    let mut y = FILE_SEARCH_DRIVE_PILLS_Y;
+    for &d in drives {
+        if x > cx && x + PILL_W > cr {
+            x = cx;
+            y += PILL_H + GAP;
+        }
+        out.push((
+            d,
+            D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + PILL_W,
+                bottom: y + PILL_H,
+            },
+        ));
+        x += PILL_W + GAP;
+    }
+    out
 }
 
 const NOTIF_FILTER_HEADER_Y: f32 = 468.0;
@@ -3021,49 +3065,66 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             _ => {}
                         },
-                        SettingsTab::FileSearch => match row {
-                            0 => {
-                                let next = !st.config.file_search.enabled;
-                                st.config.file_search.enabled = next;
-                                changed = true;
-                                let _ = PostMessageW(
-                                    st.owner_hwnd,
-                                    WM_SETTINGS_ACTION_FILE_SEARCH,
-                                    WPARAM(if next { 1 } else { 2 }),
-                                    LPARAM(0),
+                        SettingsTab::FileSearch => {
+                            if y >= FILE_SEARCH_DRIVE_PILLS_Y - 4.0 {
+                                let drives = file_search_drive_list(
+                                    &st.file_search_status,
+                                    &st.config.file_search.excluded_drives,
                                 );
+                                for (drive, rect) in file_search_drive_pill_rects(cx, cr, &drives) {
+                                    if rect_contains(rect, x, y) {
+                                        st.config.file_search.toggle_drive(drive);
+                                        changed = true;
+                                        break;
+                                    }
+                                }
+                            } else if y >= 62.0 && y < FILE_SEARCH_DRIVES_HEADER_Y - 6.0 {
+                                match row {
+                                    0 => {
+                                        let next = !st.config.file_search.enabled;
+                                        st.config.file_search.enabled = next;
+                                        changed = true;
+                                        let _ = PostMessageW(
+                                            st.owner_hwnd,
+                                            WM_SETTINGS_ACTION_FILE_SEARCH,
+                                            WPARAM(if next { 1 } else { 2 }),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    1 => {
+                                        st.config.file_search.filter_noise =
+                                            !st.config.file_search.filter_noise;
+                                        changed = true;
+                                    }
+                                    2 => {
+                                        st.config.file_search.max_results =
+                                            match st.config.file_search.max_results {
+                                                0..=30 => 50,
+                                                31..=50 => 100,
+                                                51..=100 => 200,
+                                                _ => 30,
+                                            };
+                                        changed = true;
+                                    }
+                                    3 => {
+                                        st.tab = SettingsTab::Shortcuts;
+                                        st.scroll_y = 0.0;
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    4 => {
+                                        let action =
+                                            if st.file_search_status.running { 3 } else { 4 };
+                                        let _ = PostMessageW(
+                                            st.owner_hwnd,
+                                            WM_SETTINGS_ACTION_FILE_SEARCH,
+                                            WPARAM(action),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    _ => {}
+                                }
                             }
-                            1 => {
-                                st.config.file_search.filter_noise =
-                                    !st.config.file_search.filter_noise;
-                                changed = true;
-                            }
-                            2 => {
-                                st.config.file_search.max_results =
-                                    match st.config.file_search.max_results {
-                                        0..=30 => 50,
-                                        31..=50 => 100,
-                                        51..=100 => 200,
-                                        _ => 30,
-                                    };
-                                changed = true;
-                            }
-                            3 => {
-                                st.tab = SettingsTab::Shortcuts;
-                                st.scroll_y = 0.0;
-                                let _ = InvalidateRect(hwnd, None, false);
-                            }
-                            4 => {
-                                let action = if st.file_search_status.running { 3 } else { 4 };
-                                let _ = PostMessageW(
-                                    st.owner_hwnd,
-                                    WM_SETTINGS_ACTION_FILE_SEARCH,
-                                    WPARAM(action),
-                                    LPARAM(0),
-                                );
-                            }
-                            _ => {}
-                        },
+                        }
                         SettingsTab::Notifications => {
                             if y >= 62.0 && y < 454.0 {
                                 match row {
@@ -4979,7 +5040,11 @@ fn paint_settings(st: &SettingsState) -> bool {
                 let fs_st = &st.file_search_status;
                 let fs_desc = if fs_st.running {
                     let vols = if fs_st.volumes.is_empty() {
-                        "NTFS".to_string()
+                        if fs_st.available_volumes.is_empty() {
+                            "NTFS".to_string()
+                        } else {
+                            "已全部暂停".to_string()
+                        }
                     } else {
                         fs_st
                             .volumes
@@ -5007,6 +5072,75 @@ fn paint_settings(st: &SettingsState) -> bool {
                     if fs_st.running { "重建索引" } else { "刷新状态" },
                     &b_ink1, &b_ink3, &b_hair, &b_accent,
                 );
+
+                // Per-drive indexing toggle pills
+                draw_str(
+                    rt,
+                    &d2d.font_bold,
+                    "索引盘符（点击勾选或取消）",
+                    D2D_RECT_F {
+                        left: cx,
+                        top: FILE_SEARCH_DRIVES_HEADER_Y,
+                        right: cr,
+                        bottom: FILE_SEARCH_DRIVES_HEADER_Y + 20.0,
+                    },
+                    &b_ink1,
+                );
+                draw_str(
+                    rt,
+                    &d2d.font_small,
+                    "取消大型备份/游戏盘后立即释放内存；重新勾选自动后台补扫",
+                    D2D_RECT_F {
+                        left: cx,
+                        top: FILE_SEARCH_DRIVES_HEADER_Y + 22.0,
+                        right: cr,
+                        bottom: FILE_SEARCH_DRIVES_HEADER_Y + 40.0,
+                    },
+                    &b_ink3,
+                );
+                let drives = file_search_drive_list(
+                    &st.file_search_status,
+                    &st.config.file_search.excluded_drives,
+                );
+                if drives.is_empty() {
+                    draw_str(
+                        rt,
+                        &d2d.font_small,
+                        "服务运行后将自动列出可索引盘符（如 C: D: E:）",
+                        D2D_RECT_F {
+                            left: cx,
+                            top: FILE_SEARCH_DRIVE_PILLS_Y + 4.0,
+                            right: cr,
+                            bottom: FILE_SEARCH_DRIVE_PILLS_Y + 24.0,
+                        },
+                        &b_ink3,
+                    );
+                } else {
+                    for (drive, rect) in file_search_drive_pill_rects(cx, cr, &drives) {
+                        let included = !st.config.file_search.is_drive_excluded(drive);
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        rt.FillRoundedRectangle(&rr, if included { &b_accent } else { &b_sel });
+                        if !included {
+                            rt.DrawRoundedRectangle(&rr, &b_hair, 1.0, None);
+                        }
+                        let label = if included {
+                            format!("✓ {drive}:")
+                        } else {
+                            format!("{drive}:")
+                        };
+                        draw_str(
+                            rt,
+                            &d2d.font_seg_center,
+                            &label,
+                            rect,
+                            if included { &b_white } else { &b_ink3 },
+                        );
+                    }
+                }
             }
             SettingsTab::Notifications => {
                 draw_switch_row(

@@ -1186,9 +1186,11 @@ impl IslandUiModel {
     /// Adaptive preview dimensions `(pw, ph)` shared by layout, painting, hit-testing, and HWND sizing.
     pub fn preview_panel_size(&self) -> (f32, f32) {
         let (ew, eh) = self.expanded_size();
-        let is_img = self
-            .preview_item()
-            .is_some_and(|it| it.item_type == ItemType::Image);
+        let is_img = !self.is_notifications_view()
+            && !self.is_files_view()
+            && self
+                .preview_item()
+                .is_some_and(|it| it.item_type == ItemType::Image);
         if is_img {
             let dims = self
                 .preview_img_dims
@@ -1257,7 +1259,7 @@ impl IslandUiModel {
     pub fn panel_inset(&self) -> f32 {
         if self.preview_left
             && !self.is_horizontal()
-            && self.preview_item().is_some()
+            && self.has_preview_target()
             && (self.preview_open || self.anim.preview_t > 0.001)
         {
             let target_w = self.preview_panel_size().0;
@@ -1570,7 +1572,7 @@ impl IslandUiModel {
     pub fn layered_window_logical_size(&self) -> (i32, i32) {
         let (env_w, env_h) = self.envelope_island_size();
         let has_preview =
-            self.preview_item().is_some() && (self.preview_open || self.anim.preview_t > 0.001);
+            self.has_preview_target() && (self.preview_open || self.anim.preview_t > 0.001);
         let (extra_w, extra_h) = if has_preview {
             let (tpw, tph) = self.preview_panel_size();
             let (vpw, vph) = self.visual_preview_panel_size();
@@ -1700,6 +1702,22 @@ impl IslandUiModel {
         self.preview_override_idx
             .and_then(|idx| self.items.get(idx))
             .or_else(|| self.selected_item())
+    }
+
+    /// File search hit currently selected in `IslandView::Files`.
+    pub fn selected_file_hit(&self) -> Option<&FileSearchHit> {
+        self.file_search_hits.get(self.file_search_selected_index)
+    }
+
+    /// Whether the active view currently has a valid item to show in the Preview Popover.
+    pub fn has_preview_target(&self) -> bool {
+        if self.is_notifications_view() {
+            self.selected_notification().is_some()
+        } else if self.is_files_view() {
+            self.selected_file_hit().is_some()
+        } else {
+            self.preview_item().is_some()
+        }
     }
 
     pub fn toggle_batch_item(&mut self, id: &str) {
