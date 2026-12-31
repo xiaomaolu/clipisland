@@ -889,6 +889,10 @@ impl ClipIslandEngine {
         self.storage.set_note_deleted(id, None)
     }
 
+    pub fn toggle_note_pinned(&mut self, id: &str) -> Result<Option<bool>> {
+        self.storage.toggle_note_pinned(id)
+    }
+
     pub fn delete_note_forever(&mut self, id: &str) -> Result<bool> {
         self.storage.delete_note_forever(id)
     }

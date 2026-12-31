@@ -3770,7 +3770,7 @@ fn build_notes_snapshot(
         .desktop_widgets
         .widgets
         .iter()
-        .filter(|w| w.kind.is_sticky_note() && !w.note_id.is_empty())
+        .filter(|w| w.kind.is_sticky_note() && w.visible && !w.note_id.is_empty())
         .map(|w| w.note_id.as_str())
         .collect();
     let items = rt
@@ -3789,6 +3789,7 @@ fn build_notes_snapshot(
                 display_title,
                 preview,
                 body: n.body,
+                pinned: n.pinned,
                 todo_done,
                 todo_total,
                 high_priority_todos,
@@ -3977,6 +3978,55 @@ pub(super) fn commit_sticky_card_edit(
     }
 }
 
+/// Copies plain text to the Windows clipboard via the main island window's clipboard context.
+pub(super) fn copy_text_to_clipboard(text: &str) -> bool {
+    let args = APP.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|rt| (rt.hwnd, rt.formats)))
+    });
+    match args {
+        Some((hwnd, formats)) => {
+            crate::platform_win::clipboard::write_plain_text(hwnd, &formats, text)
+        }
+        None => false,
+    }
+}
+
+/// Persists quick-swatch color changes on a sticky card while editing in-place without calling
+/// `desktop_widgets::sync` (so the active in-place editor stays focused with zero z-order jitter).
+pub(super) fn update_sticky_card_colors_live(
+    card_id: &str,
+    bg_hex: &str,
+    text_hex: &str,
+    accent_hex: &str,
+) {
+    APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return;
+        };
+        let mut cfg = rt.engine.config().clone();
+        if let Some(w) = cfg
+            .desktop_widgets
+            .widgets
+            .iter_mut()
+            .find(|w| w.id == card_id)
+        {
+            w.bg_color = bg_hex.to_string();
+            w.text_color = text_hex.to_string();
+            w.accent_color = accent_hex.to_string();
+            let protector = WindowsDpapiProtector;
+            if rt.engine.update_config(cfg, &protector).is_ok() {
+                let live = rt.engine.config().clone();
+                refresh_settings_config(&live);
+            }
+        }
+    });
+}
+
 pub(super) fn open_notes_settings_from_anywhere() {
     let args = APP.with(|slot| {
         slot.try_borrow().ok().and_then(|b| {
@@ -4065,6 +4115,37 @@ fn handle_notes_commands() {
                 });
                 if let Some(cfg) = synced_cfg {
                     desktop_widgets::sync(&cfg);
+                }
+            }
+            notes_view::NotesCommand::TogglePinNote { note_id } => {
+                APP.with(|slot| {
+                    if let Ok(mut borrow) = slot.try_borrow_mut() {
+                        if let Some(ref mut rt) = *borrow {
+                            if let Ok(Some(pinned)) = rt.engine.toggle_note_pinned(&note_id) {
+                                let msg = if pinned { "已置顶便签" } else { "已取消置顶" };
+                                sync_notes_view_if_open(rt, Some(msg.to_string()));
+                            }
+                        }
+                    }
+                });
+            }
+            notes_view::NotesCommand::CopyNote { note_id } => {
+                let body = APP.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().and_then(|rt| rt.engine.get_note(&note_id).ok().flatten()))
+                        .map(|n| n.body)
+                });
+                if let Some(body) = body {
+                    let ok = copy_text_to_clipboard(&body);
+                    APP.with(|slot| {
+                        if let Ok(borrow) = slot.try_borrow() {
+                            if let Some(ref rt) = *borrow {
+                                let msg = if ok { "已复制到剪贴板" } else { "复制失败" };
+                                sync_notes_view_if_open(rt, Some(msg.to_string()));
+                            }
+                        }
+                    });
                 }
             }
             notes_view::NotesCommand::PinToDesktop { note_id } => {

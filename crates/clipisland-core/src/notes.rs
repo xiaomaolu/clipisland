@@ -161,6 +161,33 @@ pub fn toggle_todo_priority_line(body: &str, line_idx: usize) -> Option<String> 
     Some(lines.join("\n"))
 }
 
+fn strip_markdown_line_for_preview(line: &str) -> Option<String> {
+    if line.starts_with("```") {
+        return None;
+    }
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() >= 3
+        && matches!(compact.as_bytes()[0], b'-' | b'*' | b'_')
+        && compact.bytes().all(|b| b == compact.as_bytes()[0])
+    {
+        return None;
+    }
+    let mut s = line;
+    for prefix in ["### ", "## ", "# ", "> ", "- ", "* "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    let flat = crate::markdown::flatten_inline_utf16(&crate::markdown::parse_inline(s)).text;
+    let trimmed = flat.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn preview_body(body: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for line in body.lines() {
@@ -171,17 +198,26 @@ fn preview_body(body: &str, max_chars: usize) -> String {
         let piece = match checklist_state(line) {
             Some((true, rest)) => {
                 let (_, clean) = parse_todo_priority(rest);
-                format!("☑ {clean}")
+                let flat =
+                    crate::markdown::flatten_inline_utf16(&crate::markdown::parse_inline(clean))
+                        .text;
+                format!("☑ {}", flat.trim())
             }
             Some((false, rest)) => {
                 let (high, clean) = parse_todo_priority(rest);
+                let flat =
+                    crate::markdown::flatten_inline_utf16(&crate::markdown::parse_inline(clean))
+                        .text;
                 if high {
-                    format!("☐ ! {clean}")
+                    format!("☐ ! {}", flat.trim())
                 } else {
-                    format!("☐ {clean}")
+                    format!("☐ {}", flat.trim())
                 }
             }
-            None => line.to_string(),
+            None => match strip_markdown_line_for_preview(line) {
+                Some(clean) => clean,
+                None => continue,
+            },
         };
         if !out.is_empty() {
             out.push_str("  ");
@@ -902,6 +938,29 @@ impl SqliteStorage {
         Ok(n > 0)
     }
 
+    pub fn toggle_note_pinned(&self, id: &str) -> Result<Option<bool>> {
+        let current: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT pinned FROM notes WHERE id = ?1 AND deleted_at IS NULL",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(se)?;
+        let Some(cur) = current else {
+            return Ok(None);
+        };
+        let next = cur == 0;
+        self.conn()
+            .execute(
+                "UPDATE notes SET pinned = ?1 WHERE id = ?2",
+                params![next as i64, id],
+            )
+            .map_err(se)?;
+        Ok(Some(next))
+    }
+
     pub fn delete_note_forever(&self, id: &str) -> Result<bool> {
         let n = self
             .conn()
@@ -1101,6 +1160,8 @@ mod tests {
         let t = Note::new("会议纪要", "x", None, 1);
         assert_eq!(t.display_title(), "会议纪要");
         assert!(!Note::new("", "- [x] done", None, 1).has_open_todo());
+        let md = Note::new("", "测试\n## 你好\n### 重点\n* **为什么**\n---", None, 1);
+        assert_eq!(md.preview(40), "测试  你好  重点  为什么");
     }
 
     #[test]
