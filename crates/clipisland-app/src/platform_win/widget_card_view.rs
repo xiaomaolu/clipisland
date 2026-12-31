@@ -6,6 +6,7 @@
 
 use crate::platform_win::d2d_kit;
 use crate::platform_win::element_art::draw_element_art;
+use crate::platform_win::markdown_render::{render_markdown_box, MdRenderOutcome, MdRenderStyle};
 use crate::platform_win::typography::TypographyContext;
 use crate::platform_win::{island_window, net_monitor, sys_monitor, weather_monitor};
 use clipisland_core::calendar::{
@@ -1045,16 +1046,21 @@ unsafe fn draw_loss_blocks(
     }
 }
 
-/// Standard card draw entry (no selection ring).
-pub unsafe fn draw_card_content(
-    rt: &ID2D1RenderTarget,
-    typo: &TypographyContext,
-    cfg: &DesktopWidgetConfig,
-    live: &CardLiveData,
-    ox: f32,
-    oy: f32,
-) {
-    draw_card_ex(rt, typo, cfg, live, ox, oy, None);
+/// Sticky-note-specific live rendering options (scroll position and in-place edit mode).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StickyRenderOpts {
+    pub scroll_y: f32,
+    pub editing_in_place: bool,
+}
+
+fn sticky_display_header_title(cfg: &DesktopWidgetConfig) -> String {
+    if let Some(h1) = clipisland_core::markdown::extract_h1_title(&cfg.body) {
+        let t = cfg.title.trim();
+        if t.is_empty() || t == "便签" || t.eq_ignore_ascii_case(&h1) {
+            return h1;
+        }
+    }
+    cfg.effective_title()
 }
 
 /// Extended card draw supporting optional selected-sticker highlight (for settings preview).
@@ -1067,6 +1073,43 @@ pub unsafe fn draw_card_ex(
     oy: f32,
     selected_element: Option<usize>,
 ) {
+    let _ = draw_card_core(
+        rt,
+        typo,
+        cfg,
+        live,
+        ox,
+        oy,
+        selected_element,
+        StickyRenderOpts::default(),
+    );
+}
+
+/// Desktop card draw returning Sticky Note Markdown layout metrics and hit regions in card-local DIPs.
+pub unsafe fn draw_card_sticky(
+    rt: &ID2D1RenderTarget,
+    typo: &TypographyContext,
+    cfg: &DesktopWidgetConfig,
+    live: &CardLiveData,
+    ox: f32,
+    oy: f32,
+    sticky: StickyRenderOpts,
+) -> MdRenderOutcome {
+    draw_card_core(rt, typo, cfg, live, ox, oy, None, sticky)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_card_core(
+    rt: &ID2D1RenderTarget,
+    typo: &TypographyContext,
+    cfg: &DesktopWidgetConfig,
+    live: &CardLiveData,
+    ox: f32,
+    oy: f32,
+    selected_element: Option<usize>,
+    sticky: StickyRenderOpts,
+) -> MdRenderOutcome {
+    let mut md_outcome = MdRenderOutcome::default();
     let opacity = cfg.opacity.clamp(0.0, 1.0);
     let card_w = cfg.width as f32;
     let card_h = cfg.height as f32;
@@ -1076,22 +1119,34 @@ pub unsafe fn draw_card_ex(
     let text_col = hex_to_rgba(&cfg.text_color, [0.96, 0.96, 0.97], opacity);
     let accent = hex_to_rgba(&cfg.accent_color, [0.36, 0.61, 0.97], opacity);
     let bg_col = hex_to_rgba(&cfg.bg_color, [0.08, 0.08, 0.09], opacity);
-    let border_col = card_border_col(bg_col, opacity);
+    let border_col = if sticky.editing_in_place && cfg.kind.is_sticky_note() {
+        [accent[0], accent[1], accent[2], (0.72 * opacity).clamp(0.25, 0.95)]
+    } else {
+        card_border_col(bg_col, opacity)
+    };
     let hairline_col = card_hairline_col(bg_col, opacity);
 
     typo.apply_render_target_tuning(rt, !is_light_bg(bg_col));
 
-    let Some(b_bg) = mk_brush(rt, bg_col) else { return };
+    let Some(b_bg) = mk_brush(rt, bg_col) else {
+        return md_outcome;
+    };
     let panel = D2D1_ROUNDED_RECT { rect: rect(ox, oy, ox + card_w, oy + card_h), radiusX: radius, radiusY: radius };
     rt.FillRoundedRectangle(&panel, &b_bg);
     if let Some(b_bd) = mk_brush(rt, border_col) {
-        rt.DrawRoundedRectangle(&panel, &b_bd, 1.0, None);
+        let stroke_w = if sticky.editing_in_place && cfg.kind.is_sticky_note() { 1.5 } else { 1.0 };
+        rt.DrawRoundedRectangle(&panel, &b_bd, stroke_w, None);
     }
 
     let plan = compute_layout(cfg);
     let cl = ox + plan.content_left;
     let cr = ox + plan.content_right;
     let has_header = !cfg.title.trim().is_empty() && !cfg.kind.is_calendar();
+    let sticky_hdr = if cfg.kind.is_sticky_note() {
+        Some(sticky_display_header_title(cfg))
+    } else {
+        None
+    };
     // Clean pure-typography header band (zero decorative bars or status dots).
     if has_header {
         let title_top = oy + 19.0;
@@ -1102,6 +1157,8 @@ pub unsafe fn draw_card_ex(
             if let Some(b_t) = mk_brush(rt, title_col) {
                 let header_title = if cfg.kind.is_weather() && live.weather.ready && !live.weather.city.is_empty() {
                     format!("{} · {}", live.weather.city, live.weather.condition_label)
+                } else if let Some(ref sh) = sticky_hdr {
+                    sh.clone()
                 } else {
                     cfg.effective_title()
                 };
@@ -1306,9 +1363,45 @@ pub unsafe fn draw_card_ex(
             draw_weather_card(rt, typo, cfg, &live.weather, cl, oy + network_content_top(cfg), cr, oy + card_h - 14.0, bg_col, accent, text_col, title_col, opacity);
         }
         WidgetKind::StickyNote => {
+            let body_top = oy + network_content_top(cfg);
             let body_bottom = oy + sticky_body_bottom(cfg);
-            draw_sticky_note_card(rt, typo, cfg, cl, oy + network_content_top(cfg), cr, body_bottom, bg_col, accent, text_col, opacity);
-            draw_sticky_action_buttons(rt, typo, cfg, ox, oy, accent, text_col, opacity);
+            if !sticky.editing_in_place {
+                let mut out = draw_sticky_note_card(
+                    rt,
+                    typo,
+                    cfg,
+                    sticky_hdr.as_deref(),
+                    cl,
+                    body_top,
+                    cr,
+                    body_bottom,
+                    sticky.scroll_y,
+                    bg_col,
+                    accent,
+                    text_col,
+                    title_col,
+                    opacity,
+                );
+                // Convert hit regions from surface DIPs back to card-local DIPs.
+                for (r, _) in &mut out.hit_regions {
+                    r.left -= ox;
+                    r.top -= oy;
+                    r.right -= ox;
+                    r.bottom -= oy;
+                }
+                md_outcome = out;
+            }
+            draw_sticky_action_buttons(
+                rt,
+                typo,
+                cfg,
+                ox,
+                oy,
+                accent,
+                text_col,
+                opacity,
+                sticky.editing_in_place,
+            );
         }
         WidgetKind::SystemMonitor => {
             draw_system_monitor_card(rt, typo, cfg, &live.sys, cl, oy + network_content_top(cfg), cr, oy + card_h - 14.0, bg_col, accent, text_col, title_col, opacity, !has_header);
@@ -1330,6 +1423,7 @@ pub unsafe fn draw_card_ex(
             );
         }
     }
+    md_outcome
 }
 
 /// Draws magnetic alignment guides for a card being moved or resized.
@@ -1384,6 +1478,15 @@ pub fn sticky_body_bottom(cfg: &DesktopWidgetConfig) -> f32 {
     (cfg.height as f32 - 14.0 - actions).max(24.0)
 }
 
+/// Exact Sticky Note body rectangle `(left, top, right, bottom)` in card-local DIPs, shared by
+/// Markdown rendering and the seamless in-place editor overlay.
+pub fn sticky_body_rect_local(cfg: &DesktopWidgetConfig) -> (f32, f32, f32, f32) {
+    let plan = compute_layout(cfg);
+    let top = network_content_top(cfg);
+    let bottom = sticky_body_bottom(cfg).max(top + 24.0);
+    (plan.content_left, top, plan.content_right, bottom)
+}
+
 /// Inline action pill rects `(add_todo, edit)` in card-local DIPs, or `None` for tiny cards.
 pub fn sticky_action_rects(cfg: &DesktopWidgetConfig) -> Option<((f32, f32, f32, f32), (f32, f32, f32, f32))> {
     if !sticky_actions_visible(cfg) {
@@ -1417,6 +1520,7 @@ pub fn sticky_action_hit(cfg: &DesktopWidgetConfig, lx: f32, ly: f32) -> Option<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_sticky_action_buttons(
     rt: &ID2D1RenderTarget,
     typo: &TypographyContext,
@@ -1426,6 +1530,7 @@ unsafe fn draw_sticky_action_buttons(
     accent: [f32; 4],
     text_col: [f32; 4],
     opacity: f32,
+    editing_in_place: bool,
 ) {
     let Some((add, edit)) = sticky_action_rects(cfg) else {
         return;
@@ -1434,6 +1539,7 @@ unsafe fn draw_sticky_action_buttons(
     let labels = (plan.content_right - plan.content_left) >= 170.0;
     let bg_soft = [text_col[0], text_col[1], text_col[2], 0.07 * opacity];
     let border_soft = [text_col[0], text_col[1], text_col[2], 0.16 * opacity];
+    let done_bg = [accent[0], accent[1], accent[2], 0.18 * opacity];
     let (Some(b_fill), Some(b_border), Some(b_add), Some(b_edit)) = (
         mk_brush(rt, bg_soft),
         mk_brush(rt, border_soft),
@@ -1442,6 +1548,32 @@ unsafe fn draw_sticky_action_buttons(
     ) else {
         return;
     };
+    let b_done_bg = mk_brush(rt, done_bg);
+
+    // Subtle left hint while editing in-place (`MD · 自动保存`).
+    if editing_in_place && labels {
+        let hint_r = rect(
+            ox + plan.content_left,
+            oy + add.1 + 4.5,
+            ox + add.0 - 8.0,
+            oy + add.3,
+        );
+        if hint_r.right > hint_r.left + 32.0 {
+            if let (Some(fmt), Some(b_hint)) = (
+                d2d_kit::cached_text_format(
+                    typo,
+                    d2d_kit::CachedFontKind::UiNormal,
+                    10.5,
+                    d2d_kit::CachedAlign::Leading,
+                    false,
+                ),
+                mk_brush(rt, [text_col[0], text_col[1], text_col[2], text_col[3] * 0.48]),
+            ) {
+                d2d_kit::draw_text_clipped(rt, &fmt, "MD · 自动保存", hint_r, &b_hint);
+            }
+        }
+    }
+
     let label_fmt = if labels {
         d2d_kit::cached_text_format(
             typo,
@@ -1455,16 +1587,27 @@ unsafe fn draw_sticky_action_buttons(
     };
     for (r, is_add) in [(add, true), (edit, false)] {
         let rr = rect(ox + r.0, oy + r.1, ox + r.2, oy + r.3);
-        fill_rr(rt, rr, 11.0, &b_fill);
+        let fill_b = if !is_add && editing_in_place {
+            b_done_bg.as_ref().unwrap_or(&b_fill)
+        } else {
+            &b_fill
+        };
+        fill_rr(rt, rr, 11.0, fill_b);
         rt.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT { rect: rr, radiusX: 11.0, radiusY: 11.0 },
-            &b_border,
+            if !is_add && editing_in_place { &b_add } else { &b_border },
             1.0,
             None,
         );
-        let brush = if is_add { &b_add } else { &b_edit };
+        let brush = if is_add || editing_in_place { &b_add } else { &b_edit };
         if let Some(ref fmt) = label_fmt {
-            let text = if is_add { "＋ 待办" } else { "编辑" };
+            let text = if is_add {
+                "＋ 待办"
+            } else if editing_in_place {
+                "完成"
+            } else {
+                "编辑"
+            };
             d2d_kit::draw_text_clipped(rt, fmt, text, rr, brush);
         } else {
             let cx = (rr.left + rr.right) * 0.5;
@@ -1472,6 +1615,9 @@ unsafe fn draw_sticky_action_buttons(
             if is_add {
                 rt.DrawLine(pt(cx - 4.5, cy), pt(cx + 4.5, cy), brush, 1.6, None);
                 rt.DrawLine(pt(cx, cy - 4.5), pt(cx, cy + 4.5), brush, 1.6, None);
+            } else if editing_in_place {
+                rt.DrawLine(pt(cx - 3.6, cy + 0.3), pt(cx - 0.8, cy + 3.1), brush, 1.6, None);
+                rt.DrawLine(pt(cx - 0.8, cy + 3.1), pt(cx + 4.0, cy - 2.6), brush, 1.6, None);
             } else {
                 // Kubai `pen-line` vector motif scaled to 11x11 DIPs.
                 rt.DrawLine(pt(cx - 3.0, cy + 1.2), pt(cx + 2.1, cy - 3.9), brush, 1.35, None);
@@ -1485,122 +1631,38 @@ unsafe fn draw_sticky_action_buttons(
     }
 }
 
-/// Computes which checklist line index (0-based) sits under card-local `(lx, ly)` on a Sticky Note.
-pub fn sticky_note_checkbox_hit(cfg: &DesktopWidgetConfig, lx: f32, ly: f32) -> Option<usize> {
-    if !cfg.kind.is_sticky_note() {
-        return None;
-    }
-    let plan = compute_layout(cfg);
-    let cl = plan.content_left;
-    let body_top = network_content_top(cfg);
-    let line_h = (cfg.body_size * 1.55).clamp(18.0, 32.0);
-    if ly < body_top || ly > sticky_body_bottom(cfg) || lx < cl || lx > cl + 26.0 {
-        return None;
-    }
-    let idx = ((ly - body_top) / line_h).floor() as usize;
-    let line = cfg.body.lines().nth(idx)?;
-    let t = line.trim_start();
-    if t.starts_with("- [ ] ") || t.starts_with("- [x] ") || t.starts_with("- [X] ") {
-        Some(idx)
-    } else {
-        None
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_sticky_note_card(
     rt: &ID2D1RenderTarget,
     typo: &TypographyContext,
     cfg: &DesktopWidgetConfig,
+    header_title: Option<&str>,
     l: f32,
     t: f32,
     r: f32,
     b: f32,
+    scroll_y: f32,
     bg_col: [f32; 4],
     accent: [f32; 4],
     text_col: [f32; 4],
+    title_col: [f32; 4],
     opacity: f32,
-) {
-    let line_h = (cfg.body_size * 1.55).clamp(18.0, 32.0);
-    let fs = cfg.body_size.clamp(12.0, 22.0);
-    let Ok(font) = ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, fs) else {
-        return;
+) -> MdRenderOutcome {
+    let code_bg_col = if is_light_bg(bg_col) {
+        [0.05, 0.08, 0.14, 0.07 * opacity]
+    } else {
+        [1.0, 1.0, 1.0, 0.08 * opacity]
     };
-    let _ = font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    let _ = font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    let done_col = [text_col[0], text_col[1], text_col[2], text_col[3] * 0.44];
-    let rule_col = card_hairline_col(bg_col, opacity);
-    let ring_col = [text_col[0], text_col[1], text_col[2], text_col[3] * 0.42];
-    let (Some(b_txt), Some(b_done), Some(b_acc), Some(b_rule), Some(b_ring)) = (
-        mk_brush(rt, text_col),
-        mk_brush(rt, done_col),
-        mk_brush(rt, accent),
-        mk_brush(rt, rule_col),
-        mk_brush(rt, ring_col),
-    ) else {
-        return;
+    let style = MdRenderStyle {
+        base_font_size: cfg.body_size.clamp(12.0, 22.0),
+        text_col,
+        muted_col: [title_col[0], title_col[1], title_col[2], title_col[3].max(0.55) * opacity],
+        accent_col: accent,
+        rule_col: card_hairline_col(bg_col, opacity),
+        code_bg_col,
+        opacity,
     };
-    let b_white = mk_brush(rt, [1.0, 1.0, 1.0, 0.96 * opacity]);
-    let b_prio = mk_brush(rt, [0.92, 0.28, 0.22, opacity]);
-    let b_prio_bg = mk_brush(rt, [0.92, 0.28, 0.22, 0.14 * opacity]);
-
-    let mut y = t;
-    let lines: Vec<&str> = cfg.body.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
-        if y + line_h > b + 2.0 {
-            break;
-        }
-        if idx > 0 {
-            rt.DrawLine(pt(l, y), pt(r, y), &b_rule, 1.0, None);
-        }
-        let trimmed = line.trim_start();
-        let rad = 6.5f32;
-        let cx = l + rad + 2.0;
-        let cy = y + line_h * 0.5;
-        if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
-            let (high, clean) = clipisland_core::notes::parse_todo_priority(rest);
-            let ring_brush = if high {
-                b_prio.as_ref().unwrap_or(&b_ring)
-            } else {
-                &b_ring
-            };
-            rt.DrawEllipse(
-                &D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rad, radiusY: rad },
-                ring_brush,
-                if high { 1.7 } else { 1.4 },
-                None,
-            );
-            let mut text_x = l + rad * 2.0 + 10.0;
-            if high {
-                let badge = rect(text_x, cy - 7.5, text_x + 15.0, cy + 7.5);
-                if let Some(ref bg) = b_prio_bg {
-                    fill_rr(rt, badge, 4.0, bg);
-                }
-                if let Some(ref bp) = b_prio {
-                    draw_text(rt, &font, "!", badge, bp, 1);
-                }
-                text_x += 19.0;
-            }
-            draw_text(rt, &font, clean, rect(text_x, y, r, y + line_h), &b_txt, 0);
-        } else if let Some(rest) = trimmed
-            .strip_prefix("- [x] ")
-            .or_else(|| trimmed.strip_prefix("- [X] "))
-        {
-            let (_, clean) = clipisland_core::notes::parse_todo_priority(rest);
-            rt.FillEllipse(
-                &D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rad, radiusY: rad },
-                &b_acc,
-            );
-            if let Some(ref bw) = b_white {
-                rt.DrawLine(pt(cx - 3.2, cy + 0.2), pt(cx - 0.8, cy + 2.6), bw, 1.6, None);
-                rt.DrawLine(pt(cx - 0.8, cy + 2.6), pt(cx + 3.4, cy - 2.4), bw, 1.6, None);
-            }
-            draw_text(rt, &font, clean, rect(l + rad * 2.0 + 10.0, y, r, y + line_h), &b_done, 0);
-        } else {
-            draw_text(rt, &font, line, rect(l, y, r, y + line_h), &b_txt, 0);
-        }
-        y += line_h;
-    }
+    render_markdown_box(rt, typo, &cfg.body, header_title, rect(l, t, r, b), scroll_y, &style)
 }
 
 unsafe fn draw_weather_art(

@@ -17,6 +17,7 @@ pub mod hotkey;
 pub mod icons;
 pub mod island_window;
 pub mod layered_surface;
+pub mod markdown_render;
 pub mod messages;
 pub mod net_monitor;
 pub mod notes_view;

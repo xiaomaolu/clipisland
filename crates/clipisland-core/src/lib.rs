@@ -3,6 +3,7 @@ pub mod config;
 pub mod desktop_zones;
 pub mod diagnostics;
 pub mod file_search;
+pub mod markdown;
 pub mod model;
 pub mod normalizer;
 pub mod notes;
@@ -845,11 +846,23 @@ impl ClipIslandEngine {
         Ok(note)
     }
 
-    /// Saves note content (title `None` keeps the current title). Linked desktop cards are
-    /// refreshed by the caller through a config update.
+    /// Saves note content (title `None` keeps the current title or syncs a leading `# Heading`).
+    /// Linked desktop cards are refreshed by the caller through a config update.
     pub fn save_note_content(&mut self, id: &str, title: Option<&str>, body: &str) -> Result<()> {
         let now = Utc::now().timestamp_millis();
         if !self.storage.update_note_content(id, title, body, &self.privacy, now)? {
+            return Err(CoreError::NotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Live debounced autosave without churning historical version snapshots.
+    pub fn save_note_content_live(&mut self, id: &str, title: Option<&str>, body: &str) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        if !self
+            .storage
+            .update_note_content_live(id, title, body, &self.privacy, now)?
+        {
             return Err(CoreError::NotFound(id.to_string()));
         }
         Ok(())

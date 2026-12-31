@@ -3788,6 +3788,7 @@ fn build_notes_snapshot(
                 id: n.id,
                 display_title,
                 preview,
+                body: n.body,
                 todo_done,
                 todo_total,
                 high_priority_todos,
@@ -3857,10 +3858,16 @@ fn sync_note_to_desktop_cards_in_rt(
     }
 }
 
-/// Persists edits committed from the standalone popup note editor (no desktop card required).
-pub(super) fn save_note_body_from_editor(note_id: &str, body: String) -> bool {
+/// Persists a 500ms-debounced live draft from an active in-place sticky card editor straight to
+/// SQLite without touching card z-order or tearing down the active editor.
+pub(super) fn save_sticky_card_live(
+    card_id: &str,
+    note_id: &str,
+    body: String,
+    record_version: bool,
+) -> bool {
     let mut ok = false;
-    let mut synced_cfg: Option<AppConfig> = None;
+    let h1 = clipisland_core::markdown::extract_h1_title(&body);
     APP.with(|slot| {
         let Ok(mut borrow) = slot.try_borrow_mut() else {
             return;
@@ -3868,16 +3875,106 @@ pub(super) fn save_note_body_from_editor(note_id: &str, body: String) -> bool {
         let Some(ref mut rt) = *borrow else {
             return;
         };
-        if rt.engine.save_note_content(note_id, None, &body).is_ok() {
+        let resolved_note_id = if !note_id.trim().is_empty() {
+            note_id.to_string()
+        } else {
+            rt.engine
+                .config()
+                .desktop_widgets
+                .widgets
+                .iter()
+                .find(|w| w.id == card_id && w.kind.is_sticky_note())
+                .map(|w| w.note_id.clone())
+                .unwrap_or_default()
+        };
+        if resolved_note_id.is_empty() {
+            return;
+        }
+        let res = if record_version {
+            rt.engine
+                .save_note_content(&resolved_note_id, h1.as_deref(), &body)
+        } else {
+            rt.engine
+                .save_note_content_live(&resolved_note_id, h1.as_deref(), &body)
+        };
+        if res.is_ok() {
             ok = true;
-            synced_cfg = sync_note_to_desktop_cards_in_rt(rt, note_id, None, &body);
-            sync_notes_view_if_open(rt, Some("已保存".to_string()));
+            sync_notes_view_if_open(rt, None);
         }
     });
-    if let Some(cfg) = synced_cfg {
-        desktop_widgets::sync(&cfg);
-    }
     ok
+}
+
+/// Finalizes an in-place sticky card edit: persists the final body + synced `# Title` to SQLite
+/// (recording at most one pre-edit version snapshot per session), updates the desktop card config,
+/// and re-renders desktop widgets back to Markdown mode.
+pub(super) fn commit_sticky_card_edit(
+    card_id: &str,
+    note_id: &str,
+    body: String,
+    record_version: bool,
+) -> bool {
+    let h1 = clipisland_core::markdown::extract_h1_title(&body);
+    let mut updated: Option<AppConfig> = None;
+    APP.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(ref mut rt) = *borrow else {
+            return;
+        };
+        let resolved_note_id = if !note_id.trim().is_empty() {
+            note_id.to_string()
+        } else {
+            rt.engine
+                .config()
+                .desktop_widgets
+                .widgets
+                .iter()
+                .find(|w| w.id == card_id && w.kind.is_sticky_note())
+                .map(|w| w.note_id.clone())
+                .unwrap_or_default()
+        };
+        if !resolved_note_id.is_empty() {
+            let _ = if record_version {
+                rt.engine
+                    .save_note_content(&resolved_note_id, h1.as_deref(), &body)
+            } else {
+                rt.engine
+                    .save_note_content_live(&resolved_note_id, h1.as_deref(), &body)
+            };
+        }
+        let mut cfg = rt.engine.config().clone();
+        if let Some(w) = cfg
+            .desktop_widgets
+            .widgets
+            .iter_mut()
+            .find(|w| w.id == card_id)
+        {
+            w.body = body.clone();
+            if let Some(ref title) = h1 {
+                w.title = title.clone();
+            }
+        }
+        let protector = WindowsDpapiProtector;
+        match rt.engine.update_config(cfg, &protector) {
+            Ok(()) => {
+                let live = rt.engine.config().clone();
+                refresh_settings_config(&live);
+                sync_notes_view_if_open(rt, None);
+                updated = Some(live);
+            }
+            Err(_) => {
+                rt.engine.record_error("CONFIG_SAVE_FAILED");
+            }
+        }
+    });
+    if let Some(cfg) = updated {
+        desktop_widgets::sync(&cfg);
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn open_notes_settings_from_anywhere() {
@@ -3913,53 +4010,61 @@ fn handle_notes_commands() {
                     }
                 });
             }
-            notes_view::NotesCommand::CreateAndEdit {
-                owner_hwnd_raw,
-                dark,
-            } => {
-                let created = APP.with(|slot| {
+            notes_view::NotesCommand::CreateNote => {
+                let created_id = APP.with(|slot| {
                     let Ok(mut borrow) = slot.try_borrow_mut() else {
                         return None;
                     };
                     let rt = borrow.as_mut()?;
                     let note = rt.engine.create_note("", "", None).ok()?;
-                    sync_notes_view_if_open(rt, None);
-                    Some((note.id.clone(), note.display_title(), note.body))
+                    let snap = build_notes_snapshot(rt, NoteFilter::All, "", None);
+                    notes_view::update_snapshot(snap);
+                    Some(note.id)
                 });
-                if let Some((id, title, body)) = created {
-                    sticky_editor::open_for_note(
-                        HWND(owner_hwnd_raw as *mut core::ffi::c_void),
-                        &id,
-                        &title,
-                        &body,
-                        dark,
-                    );
+                if let Some(id) = created_id {
+                    notes_view::select_and_edit_note(&id);
                 }
             }
-            notes_view::NotesCommand::EditNote {
+            notes_view::NotesCommand::SaveNote {
                 note_id,
-                owner_hwnd_raw,
-                dark,
+                body,
+                record_version,
+                sync_desktop,
             } => {
-                let found = APP.with(|slot| {
-                    let Ok(borrow) = slot.try_borrow() else {
+                if sync_desktop {
+                    sticky_editor::discard_for_note(&note_id);
+                }
+                let h1 = clipisland_core::markdown::extract_h1_title(&body);
+                let synced_cfg = APP.with(|slot| {
+                    let Ok(mut borrow) = slot.try_borrow_mut() else {
                         return None;
                     };
-                    let rt = borrow.as_ref()?;
-                    let note = rt.engine.get_note(&note_id).ok().flatten()?;
-                    if note.deleted_at.is_some() {
-                        return None;
+                    let rt = borrow.as_mut()?;
+                    let res = if record_version {
+                        rt.engine.save_note_content(&note_id, h1.as_deref(), &body)
+                    } else {
+                        rt.engine
+                            .save_note_content_live(&note_id, h1.as_deref(), &body)
+                    };
+                    if res.is_ok() {
+                        let cfg = if sync_desktop {
+                            sync_note_to_desktop_cards_in_rt(rt, &note_id, h1.as_deref(), &body)
+                        } else {
+                            None
+                        };
+                        let fb = if sync_desktop {
+                            Some("已保存".to_string())
+                        } else {
+                            None
+                        };
+                        sync_notes_view_if_open(rt, fb);
+                        cfg
+                    } else {
+                        None
                     }
-                    Some((note.id.clone(), note.display_title(), note.body))
                 });
-                if let Some((id, title, body)) = found {
-                    sticky_editor::open_for_note(
-                        HWND(owner_hwnd_raw as *mut core::ffi::c_void),
-                        &id,
-                        &title,
-                        &body,
-                        dark,
-                    );
+                if let Some(cfg) = synced_cfg {
+                    desktop_widgets::sync(&cfg);
                 }
             }
             notes_view::NotesCommand::PinToDesktop { note_id } => {
