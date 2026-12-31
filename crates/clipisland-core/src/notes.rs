@@ -235,6 +235,32 @@ fn clip_chars(s: &str, max: usize) -> String {
 }
 
 impl Note {
+    /// Place an existing note without changing its position, size or theme on a repeat pin.
+    pub fn show_on_desktop(&self, cards: &mut DesktopWidgetsConfig, dark: bool) -> Result<()> {
+        use crate::widgets::{WidgetKind, MAX_DESKTOP_WIDGETS};
+        if self.deleted_at.is_some() || self.id.is_empty() {
+            return Err(CoreError::InvalidArgument("便签已移除".into()));
+        }
+        let card = if let Some(existing) = cards.widgets.iter_mut()
+            .find(|w| w.kind.is_sticky_note() && w.note_id == self.id)
+        {
+            existing
+        } else {
+            let idx = cards.widgets.len();
+            if idx >= MAX_DESKTOP_WIDGETS {
+                return Err(CoreError::InvalidArgument(format!("桌面卡已达上限 ({MAX_DESKTOP_WIDGETS})")));
+            }
+            cards.widgets.push(DesktopWidgetConfig::for_kind_with_theme(WidgetKind::StickyNote, idx, dark));
+            &mut cards.widgets[idx]
+        };
+        card.note_id.clone_from(&self.id);
+        card.title.clone_from(&self.title);
+        card.body.clone_from(&self.body);
+        card.visible = true;
+        cards.enabled = true;
+        Ok(())
+    }
+
     pub fn new(title: &str, body: &str, source_clipboard_id: Option<&str>, now_ms: i64) -> Self {
         let mut n = Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1234,6 +1260,35 @@ mod tests {
         // Decrypt back to plaintext.
         s.migrate_notes_encryption(&encp, &plain()).unwrap();
         assert_eq!(s.get_note(&n.id, &plain()).unwrap().unwrap().body, "银行卡尾号 1234");
+    }
+
+    #[test]
+    fn pinning_a_todo_reuses_its_note_and_preserves_standalone_cards() {
+        use crate::widgets::MAX_DESKTOP_WIDGETS;
+        let mut cards = DesktopWidgetsConfig::default();
+        cards.widgets.push(DesktopWidgetConfig::for_kind(WidgetKind::Text, 0));
+        let original = cards.widgets[0].clone();
+        let mut note = Note::new("项目", "- [ ] 检查", Some("clip"), 1);
+        note.show_on_desktop(&mut cards, true).unwrap();
+        let id = cards.widgets[1].id.clone();
+        cards.widgets[1].visible = false;
+        cards.enabled = false;
+        cards.widgets[1].x = 333;
+        for idx in 2..MAX_DESKTOP_WIDGETS {
+            cards.widgets.push(DesktopWidgetConfig::for_kind(WidgetKind::Text, idx));
+        }
+        note.body = "- [x] 检查".into();
+        note.show_on_desktop(&mut cards, false).unwrap();
+        assert!(cards.enabled && cards.widgets[1].visible);
+        assert_eq!(cards.widgets.len(), MAX_DESKTOP_WIDGETS);
+        assert_eq!(cards.widgets[0], original);
+        assert_eq!(cards.widgets[1].id, id);
+        assert_eq!(cards.widgets[1].x, 333);
+        assert_eq!(cards.widgets[1].body, note.body);
+        assert_eq!(cards.widgets[1].note_id, note.id);
+        assert!(Note::new("", "another", None, 2).show_on_desktop(&mut cards, false).is_err());
+        note.deleted_at = Some(3);
+        assert!(note.show_on_desktop(&mut cards, false).is_err());
     }
 
     #[test]

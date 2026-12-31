@@ -116,6 +116,8 @@ pub enum HoverTarget {
     HeaderCollapse,
     SearchClear,
     SearchAll,
+    UnifiedTab(usize),
+    UnifiedRow(usize),
     FilterTab(usize),
     SortBtn,
     CalPrevDay,
@@ -824,6 +826,9 @@ pub struct IslandUiModel {
     pub active_banner: Option<SystemNotification>,
     pub shelf_items: Vec<ShelfItem>,
     pub shelf_selected_index: usize,
+    // A keyboard focus row is distinct from explicit Ctrl/Shift selection.
+    pub shelf_marked: HashSet<std::path::PathBuf>,
+    shelf_anchor: Option<usize>,
     pub shelf_scroll_offset: usize,
     pub file_search_hits: Vec<FileSearchHit>,
     pub file_search_selected_index: usize,
@@ -902,6 +907,8 @@ impl Default for IslandUiModel {
             active_banner: None,
             shelf_items: Vec::new(),
             shelf_selected_index: 0,
+            shelf_marked: HashSet::new(),
+            shelf_anchor: None,
             shelf_scroll_offset: 0,
             file_search_hits: Vec::new(),
             file_search_selected_index: 0,
@@ -1899,6 +1906,62 @@ impl IslandUiModel {
         }
     }
 
+    pub fn reset_shelf_marks(&mut self) {
+        self.shelf_marked.clear();
+        self.shelf_anchor = None;
+    }
+
+    pub fn mark_shelf_row(&mut self, index: usize, ctrl: bool, shift: bool) {
+        let Some(item) = self.shelf_items.get(index) else { return };
+        if shift {
+            let anchor = *self.shelf_anchor.get_or_insert(self.shelf_selected_index);
+            if !ctrl {
+                self.shelf_marked.clear();
+            }
+            self.shelf_marked.extend(
+                self.shelf_items[anchor.min(index)..=anchor.max(index)]
+                    .iter()
+                    .map(|it| it.path.clone()),
+            );
+        } else {
+            self.shelf_anchor = Some(index);
+            if ctrl {
+                if !self.shelf_marked.remove(&item.path) {
+                    self.shelf_marked.insert(item.path.clone());
+                }
+            } else if !self.shelf_marked.contains(&item.path) {
+                self.shelf_marked.clear();
+            }
+        }
+        self.shelf_selected_index = index;
+    }
+
+    /// Resolve all bulk actions against the displayed results, never the underlying shelf.
+    pub fn shelf_scope(&self) -> impl Iterator<Item = &ShelfItem> {
+        self.shelf_items.iter().filter(|item| {
+            self.shelf_marked.is_empty() || self.shelf_marked.contains(&item.path)
+        })
+    }
+
+    pub fn shelf_action_paths(&self, row: Option<usize>) -> Vec<std::path::PathBuf> {
+        let selected = row.and_then(|idx| self.shelf_items.get(idx));
+        self.shelf_scope()
+            .filter(|item| row.is_none() || selected.is_some_and(|target| {
+                target.path == item.path || self.shelf_marked.contains(&target.path)
+            }))
+            .filter(|item| item.exists && item.path.exists())
+            .map(|item| item.path.clone())
+            .collect()
+    }
+
+    pub fn shelf_remove_label(&self) -> &'static str {
+        if self.shelf_marked.is_empty() && self.search_query.trim().is_empty() {
+            "清空"
+        } else {
+            "移除"
+        }
+    }
+
     pub fn selected_shelf_item(&self) -> Option<&ShelfItem> {
         self.shelf_items.get(self.shelf_selected_index)
     }
@@ -2604,6 +2667,30 @@ mod tests {
         assert!(UiRadius::CONTROL > UiRadius::CONTROL_INNER);
         assert_eq!(UiRadius::PANEL_INNER_HL, UiRadius::PANEL - 1.0);
         assert_eq!(UiRadius::pill(32.0), 16.0);
+    }
+
+    #[test]
+    fn shelf_scope_never_exports_hidden_paths() {
+        let mut ui = IslandUiModel::default();
+        let mut shelf = clipisland_core::shelf::FileShelf::new();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sources = [root.join("Cargo.toml"), root.join("src"), root.join("src/ui_model.rs")];
+        shelf.add_paths(sources.clone(), 0);
+        ui.shelf_items = shelf.filtered("");
+        ui.mark_shelf_row(0, true, false);
+        ui.mark_shelf_row(2, true, false);
+        assert_eq!(ui.shelf_action_paths(None), [sources[2].clone(), sources[0].clone()]);
+        assert_eq!(ui.shelf_action_paths(Some(0)), ui.shelf_action_paths(None));
+        ui.mark_shelf_row(1, false, true);
+        assert_eq!(ui.shelf_action_paths(None), [sources[1].clone(), sources[0].clone()]);
+        ui.shelf_items = shelf.filtered("Cargo.toml");
+        ui.search_query = "Cargo.toml".into();
+        assert_eq!(ui.shelf_action_paths(None), [sources[0].clone()]);
+        ui.reset_shelf_marks();
+        assert_eq!(ui.shelf_remove_label(), "移除");
+        assert_eq!(ui.shelf_action_paths(None), [sources[0].clone()]);
+        ui.shelf_items.clear();
+        assert!(ui.shelf_action_paths(None).is_empty());
     }
 
     #[test]

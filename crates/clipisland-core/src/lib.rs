@@ -884,6 +884,25 @@ impl ClipIslandEngine {
         self.storage.latest_note_id()
     }
 
+    /// Detach cards before trashing. A stale card can otherwise restore the note on restart.
+    /// A failed database write leaves the original note accessible in the library.
+    pub fn trash_note_and_detach(&mut self, id: &str, protector: &dyn KeyProtector) -> Result<bool> {
+        if !self.config.desktop_widgets.widgets.iter()
+            .any(|w| w.kind.is_sticky_note() && w.note_id == id)
+        {
+            return self.trash_note(id);
+        }
+        let original = self.config.clone();
+        let mut next = original.clone();
+        next.desktop_widgets.widgets.retain(|w| !(w.kind.is_sticky_note() && w.note_id == id));
+        self.update_config(next, protector)?;
+        let result = self.trash_note(id);
+        if !matches!(result, Ok(true)) {
+            self.update_config(original, protector)?;
+        }
+        result
+    }
+
     /// Moves a note into the recycle bin (kept 30 days).
     pub fn trash_note(&mut self, id: &str) -> Result<bool> {
         self.storage.set_note_deleted(id, Some(Utc::now().timestamp_millis()))
@@ -1736,6 +1755,34 @@ mod tests {
         let full = engine.append_to_note(&n.id, "😀").unwrap();
         assert!(full.body.ends_with("\n😀"));
         assert_eq!(full.body.chars().count(), limit);
+    }
+
+    #[test]
+    fn trash_detaches_only_linked_cards_and_survives_restart() {
+        use crate::widgets::{DesktopWidgetConfig, WidgetKind};
+        let dir = tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.data_dir = Some(dir.path().to_path_buf());
+        cfg.desktop_widgets.widgets.push(DesktopWidgetConfig::for_kind(WidgetKind::Text, 0));
+        let mut engine = ClipIslandEngine::open(cfg, &PlainKeyProtector).unwrap();
+        let note = engine.create_note("", "- [ ] 任务", Some("clip")).unwrap();
+        let mut next = engine.config().clone();
+        note.show_on_desktop(&mut next.desktop_widgets, true).unwrap();
+        engine.update_config(next, &PlainKeyProtector).unwrap();
+        // A failed unlink must leave the original note and card intact.
+        let path = engine.config_path.clone();
+        engine.config_path = path.join("invalid.json");
+        assert!(engine.trash_note_and_detach(&note.id, &PlainKeyProtector).is_err());
+        assert_eq!(engine.config().desktop_widgets.widgets.len(), 2);
+        assert!(engine.get_note(&note.id).unwrap().unwrap().deleted_at.is_none());
+        engine.config_path = path;
+        assert!(engine.trash_note_and_detach(&note.id, &PlainKeyProtector).unwrap());
+        drop(engine);
+        let saved = AppConfig::load_or_default(&dir.path().join("config.json"));
+        assert_eq!(saved.desktop_widgets.widgets.len(), 1);
+        assert_eq!(saved.desktop_widgets.widgets[0].kind, WidgetKind::Text);
+        let engine = ClipIslandEngine::open(saved, &PlainKeyProtector).unwrap();
+        assert_eq!(engine.note_counts().unwrap().trash, 1);
     }
 
     #[test]

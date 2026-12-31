@@ -199,7 +199,7 @@ const SIDEBAR_GROUP_GAP: f32 = 11.0;
 fn tab_content_height(tab: SettingsTab) -> f32 {
     match tab {
         SettingsTab::Trigger => 540.0,
-        SettingsTab::Shortcuts => 492.0,
+        SettingsTab::Shortcuts => 542.0,
         SettingsTab::Appearance => 380.0,
         SettingsTab::DesktopWidgets => 560.0,
         SettingsTab::Notes => 520.0,
@@ -3128,6 +3128,11 @@ unsafe extern "system" fn settings_wnd_proc(
                                     !st.config.performance.ocr_enabled;
                                 changed = true;
                             }
+                            7 => {
+                                set_hotkey_recording(st, None);
+                                st.config.hotkey.remember_view = !st.config.hotkey.remember_view;
+                                changed = true;
+                            }
                             _ => {
                                 if st.recording_hotkey().is_some() {
                                     set_interaction(st, SettingsInteraction::Idle);
@@ -4895,7 +4900,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                 draw_switch_row(
                     rt, d2d, cx, cr, 286.0,
                     "选中自动粘贴",
-                    "切回原窗口并发送 Ctrl+V",
+                    "仅限剪贴板主操作，全搜与预览只复制",
                     st.config.hotkey.auto_paste,
                     &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
@@ -4914,6 +4919,13 @@ fn paint_settings(st: &SettingsState) -> bool {
                     "Alt+1~9 快选 · Tab 分类 · Space 预览",
                     "已启用",
                     &b_ink1, &b_ink3, &b_hair, &b_ink2,
+                );
+                draw_switch_row(
+                    rt, d2d, cx, cr, 454.0,
+                    "记住上次打开的页面",
+                    "关闭时默认打开剪贴板",
+                    st.config.hotkey.remember_view,
+                    &b_ink1, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white,
                 );
             }
             SettingsTab::Appearance => {
