@@ -404,7 +404,13 @@ unsafe fn filter(list: HWND, notes: &[Note], query: &str) {
         .filter(|(_, n)| n.matches_query(query))
     {
         let prefix = if n.pinned { "置顶" } else { "最近" };
-        let label = format!("  {prefix}    {}  ·  {}", n.display_title(), n.preview(28));
+        let title = n.display_title();
+        let subtitle = n.list_subtitle(&title, 28);
+        let label = if subtitle.is_empty() {
+            format!("  {prefix}    {title}")
+        } else {
+            format!("  {prefix}    {title}  ·  {subtitle}")
+        };
         let label: Vec<_> = label.encode_utf16().chain(Some(0)).collect();
         let pos = SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(label.as_ptr() as _));
         if pos.0 >= 0 {

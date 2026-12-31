@@ -344,6 +344,19 @@ impl Note {
         preview_body(&self.body, max_chars)
     }
 
+    /// Secondary line for compact pickers that already show the title.
+    pub fn list_subtitle(&self, title: &str, max_chars: usize) -> String {
+        let (done, total) = self.todo_counts();
+        if total > 0 {
+            return format!("待办 {done}/{total}");
+        }
+        let preview = self.preview(max_chars + title.chars().count() + 2);
+        let rest = preview.strip_prefix(title)
+            .filter(|s| s.is_empty() || s.starts_with("  "))
+            .unwrap_or(&preview);
+        clip_chars(rest.trim(), max_chars)
+    }
+
     /// Case-insensitive match of every whitespace-separated term against title + body.
     pub fn matches_query(&self, query: &str) -> bool {
         let q = query.trim();
@@ -1188,6 +1201,9 @@ mod tests {
     fn todo_counts_preview_and_titles() {
         let n = Note::new("", "- [ ] a\n- [x] b\n普通行", None, 1);
         assert_eq!(n.todo_counts(), (1, 2));
+        assert_eq!(n.list_subtitle("a", 28), "待办 1/2");
+        assert_eq!(Note::new("", "一行", None, 1).list_subtitle("一行", 28), "");
+        assert_eq!(Note::new("", "标题\n正文", None, 1).list_subtitle("标题", 28), "正文");
         assert!(n.has_open_todo());
         assert_eq!(n.display_title(), "a");
         assert_eq!(n.preview(40), "☐ a  ☑ b  普通行");

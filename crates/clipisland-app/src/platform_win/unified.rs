@@ -175,15 +175,7 @@ pub(super) fn refresh(rt: &mut AppRuntime) {
             Ok(notes) => {
                 for note in notes {
                     let title = label(&note.display_title());
-                    let (done, total) = note.todo_counts();
-                    let preview = note.preview(72);
-                    let subtitle = if total > 0 {
-                        format!("待办 {done}/{total}")
-                    } else if preview == title {
-                        String::new()
-                    } else {
-                        preview
-                    };
+                    let subtitle = note.list_subtitle(&title, 72);
                     page.rows.push(Row {
                         title,
                         subtitle,
