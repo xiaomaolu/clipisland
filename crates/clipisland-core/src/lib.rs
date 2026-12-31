@@ -841,7 +841,8 @@ impl ClipIslandEngine {
         body: &str,
         source_clipboard_id: Option<&str>,
     ) -> Result<notes::Note> {
-        let note = notes::Note::new(title, body, source_clipboard_id, Utc::now().timestamp_millis());
+        let body = notes::checked_note_body(body)?;
+        let note = notes::Note::new(title, &body, source_clipboard_id, Utc::now().timestamp_millis());
         self.storage.insert_note(&note, &self.privacy)?;
         Ok(note)
     }
@@ -872,6 +873,9 @@ impl ClipIslandEngine {
     pub fn append_to_note(&mut self, id: &str, text: &str) -> Result<notes::Note> {
         let note = self.get_note(id)?.ok_or_else(|| CoreError::NotFound(id.to_string()))?;
         let body = notes::append_text(&note.body, text);
+        if body == note.body {
+            return Err(CoreError::InvalidArgument("没有可追加的内容".into()));
+        }
         self.save_note_content(id, None, &body)?;
         self.get_note(id)?.ok_or_else(|| CoreError::NotFound(id.to_string()))
     }
@@ -1707,6 +1711,31 @@ mod tests {
         // Toggle off a tag
         assert!(!engine.toggle_day_tag(&key, "项目A").unwrap());
         assert_eq!(engine.list_day_tags(&key).unwrap(), vec!["客户X"]);
+    }
+
+    #[test]
+    fn note_capacity_is_atomic_and_counts_normalized_characters() {
+        use crate::notes::NOTE_MAX_BODY_CHARS as limit;
+        let dir = tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.data_dir = Some(dir.path().to_path_buf());
+        let mut engine = ClipIslandEngine::open(cfg, &PlainKeyProtector).unwrap();
+        let too_long = "字".repeat(limit + 1);
+        assert!(engine.create_note("", &too_long, None).is_err());
+        for len in [limit - 2, limit - 1, limit] {
+            let n = engine.create_note("", &"字".repeat(len), None).unwrap();
+            assert!(engine.append_to_note(&n.id, "XYZ").is_err());
+            assert!(engine.save_note_content_live(&n.id, None, &too_long).is_err());
+            let after = engine.get_note(&n.id).unwrap().unwrap();
+            assert_eq!(after.body, n.body);
+            assert_eq!(after.updated_at, n.updated_at);
+        }
+        let n = engine.create_note("", &"😀\r\n".repeat(limit / 2), None).unwrap();
+        assert_eq!(n.body, "😀\n".repeat(limit / 2));
+        let n = engine.create_note("", &"字".repeat(limit - 2), None).unwrap();
+        let full = engine.append_to_note(&n.id, "😀").unwrap();
+        assert!(full.body.ends_with("\n😀"));
+        assert_eq!(full.body.chars().count(), limit);
     }
 
     #[test]

@@ -145,12 +145,6 @@ pub enum NotesCommand {
         query: String,
     },
     CreateNote,
-    SaveNote {
-        note_id: String,
-        body: String,
-        record_version: bool,
-        sync_desktop: bool,
-    },
     TogglePinNote {
         note_id: String,
     },
@@ -788,9 +782,9 @@ struct NotesViewState {
     narrow_detail_open: bool,
     editing_body: bool,
     editing_note_id: Option<String>,
-    editing_initial_body: String,
     editing_last_saved: String,
     editing_version_recorded: bool,
+    save_failed: bool,
     suppress_search_change: bool,
     suppress_body_change: bool,
     search_focused: bool,
@@ -803,7 +797,15 @@ struct NotesViewState {
     d2d: Option<NotesD2d>,
 }
 
+// Only for a settings window that is forcibly closed before a failed save can
+// be retried. Never persist plaintext drafts next to the encrypted database.
+struct RecoveryDraft {
+    body: String,
+    baseline: String,
+}
+
 thread_local! {
+    static RECOVERY: RefCell<std::collections::HashMap<String, RecoveryDraft>> = RefCell::new(Default::default());
     static NOTES_HWND: RefCell<Option<HWND>> = const { RefCell::new(None) };
     static PENDING_COMMANDS: RefCell<Vec<NotesCommand>> = const { RefCell::new(Vec::new()) };
     static LAST_QUERY_STATE: RefCell<(NoteFilter, String)> = const { RefCell::new((NoteFilter::All, String::new())) };
@@ -828,6 +830,16 @@ pub fn drain_commands() -> Vec<NotesCommand> {
 
 pub fn current_query_state() -> (NoteFilter, String) {
     LAST_QUERY_STATE.with(|s| s.borrow().clone())
+}
+
+pub(super) fn request_new_note(owner_hwnd: HWND) {
+    if let Some(hwnd) = NOTES_HWND.with(|s| *s.borrow()) {
+        unsafe {
+            if IsWindow(hwnd).as_bool() && save_body_edit(hwnd, true) {
+                push_command(owner_hwnd, NotesCommand::CreateNote);
+            }
+        }
+    }
 }
 
 fn push_command(owner_hwnd: HWND, cmd: NotesCommand) {
@@ -918,9 +930,9 @@ pub fn open(settings_hwnd: HWND, owner_hwnd: HWND, dark: bool, nav_w: f32, top_b
             narrow_detail_open: false,
             editing_body: false,
             editing_note_id: None,
-            editing_initial_body: String::new(),
             editing_last_saved: String::new(),
             editing_version_recorded: false,
+            save_failed: false,
             suppress_search_change: true,
             suppress_body_change: true,
             search_focused: false,
@@ -959,7 +971,9 @@ pub fn close(settings_hwnd: HWND) {
     if let Some(hwnd) = hwnd {
         unsafe {
             if IsWindow(hwnd).as_bool() {
-                commit_body_edit(hwnd, false);
+                if !save_body_edit(hwnd, true) {
+                    retain_draft(hwnd);
+                }
                 let _ = KillTimer(hwnd, TIMER_CONFIRM_RESET);
                 let _ = KillTimer(hwnd, TIMER_BODY_AUTOSAVE);
                 restore_body_edit_proc(hwnd);
@@ -1056,7 +1070,7 @@ pub fn select_and_edit_note(note_id: &str) {
         if !IsWindow(hwnd).as_bool() {
             return;
         }
-        commit_body_edit(hwnd, false);
+        if !save_body_edit(hwnd, true) { return; }
         if let Some(st) = state_mut(hwnd) {
             st.versions = None;
             st.snap.filter = NoteFilter::All;
@@ -1144,6 +1158,7 @@ pub fn update_snapshot(snap: NotesSnapshot) {
             st.scroll_y = st.scroll_y.clamp(0.0, max_s);
         }
         if need_close_edit {
+            retain_draft(hwnd);
             discard_body_edit(hwnd);
         } else if !state(hwnd).is_some_and(|st| st.editing_body) {
             position_child_edits(hwnd);
@@ -1161,7 +1176,7 @@ pub fn update_versions(snap: NoteVersionsSnapshot) {
         if !IsWindow(hwnd).as_bool() {
             return;
         }
-        commit_body_edit(hwnd, false);
+        if !save_body_edit(hwnd, true) { return; }
         if let Some(st) = state_mut(hwnd) {
             st.versions = Some(snap);
             st.search_focused = false;
@@ -1193,29 +1208,43 @@ fn exit_versions_view(hwnd: HWND) {
     }
 }
 
+unsafe fn retain_draft(hwnd: HWND) {
+    let Some(st) = state(hwnd) else { return };
+    let Some(id) = st.editing_note_id.clone() else { return };
+    let baseline = st.editing_last_saved.clone();
+    let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) else { return };
+    let body = DesktopWidgetConfig::normalize_body_newlines(&sticky_editor::read_edit_text(edit));
+    if body != baseline {
+        RECOVERY.with(|drafts| drafts.borrow_mut().insert(id, RecoveryDraft { body, baseline }));
+    }
+}
+
 unsafe fn enter_body_edit(hwnd: HWND) {
     let Some(st) = state_mut(hwnd) else {
         return;
     };
-    if st.versions.is_some() || st.snap.filter != NoteFilter::All {
+    if st.editing_body || st.versions.is_some() || st.snap.filter != NoteFilter::All {
         return;
     }
     let Some(item) = selected_item(st).cloned() else {
         return;
     };
     let normalized = DesktopWidgetConfig::normalize_body_newlines(&item.body);
-    let clean = DesktopWidgetConfig::clean_edited_body(&normalized);
-    let crlf: String = normalized
-        .replace('\n', "\r\n")
-        .chars()
-        .take(WIDGET_MAX_BODY_CHARS)
-        .collect();
+    let draft = RECOVERY.with(|drafts| drafts.borrow_mut().remove(&item.id));
+    st.save_failed = draft.is_some();
+    let (content, baseline) = if let Some(draft) = draft {
+        st.snap.feedback = Some("已恢复未保存草稿".into());
+        (draft.body, draft.baseline)
+    } else {
+        st.snap.feedback = None;
+        (normalized.clone(), normalized)
+    };
+    let crlf = content.replace('\n', "\r\n");
     let wide: Vec<u16> = crlf.encode_utf16().chain(Some(0)).collect();
 
     st.editing_body = true;
     st.editing_note_id = Some(item.id.clone());
-    st.editing_initial_body = clean.clone();
-    st.editing_last_saved = clean;
+    st.editing_last_saved = baseline;
     st.editing_version_recorded = false;
     st.narrow_detail_open = true;
     st.suppress_body_change = true;
@@ -1239,7 +1268,6 @@ unsafe fn discard_body_edit(hwnd: HWND) {
     if let Some(st) = state_mut(hwnd) {
         st.editing_body = false;
         st.editing_note_id = None;
-        st.editing_initial_body.clear();
         st.editing_last_saved.clear();
         st.editing_version_recorded = false;
     }
@@ -1248,90 +1276,50 @@ unsafe fn discard_body_edit(hwnd: HWND) {
     }
 }
 
-unsafe fn flush_body_autosave(hwnd: HWND) {
-    let info = state(hwnd).and_then(|st| {
-        if !st.editing_body {
-            return None;
-        }
-        let note_id = st.editing_note_id.clone()?;
-        Some((
-            st.owner_hwnd,
-            note_id,
-            st.editing_last_saved.clone(),
-            st.editing_version_recorded,
-        ))
-    });
-    let Some((owner, note_id, last_saved, version_recorded)) = info else {
-        return;
-    };
-    let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) else {
-        return;
-    };
-    let cleaned = DesktopWidgetConfig::clean_edited_body(&sticky_editor::read_edit_text(edit));
-    if cleaned == last_saved {
-        return;
-    }
-    if let Some(st) = state_mut(hwnd) {
-        st.editing_last_saved = cleaned.clone();
-        st.editing_version_recorded = true;
-    }
-    push_command(
-        owner,
-        NotesCommand::SaveNote {
-            note_id,
-            body: cleaned,
-            record_version: !version_recorded,
-            sync_desktop: false,
-        },
-    );
-}
-
-/// Exits in-place edit mode on the right pane, committing any unsaved changes (and syncing any
-/// linked desktop sticky cards).
-unsafe fn commit_body_edit(hwnd: HWND, repaint: bool) {
+/// Only advance the saved body and history baseline after SQLite succeeds.
+unsafe fn save_body_edit(hwnd: HWND, finish: bool) -> bool {
     let _ = KillTimer(hwnd, TIMER_BODY_AUTOSAVE);
-    let info = state_mut(hwnd).and_then(|st| {
-        if !st.editing_body {
-            return None;
+    let Some(st) = state(hwnd).filter(|st| st.editing_body) else { return true };
+    let Some(note_id) = st.editing_note_id.clone() else { return false };
+    let owner = st.owner_hwnd;
+    let last_saved = st.editing_last_saved.clone();
+    let recorded = st.editing_version_recorded;
+    let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) else { return false };
+    let body = DesktopWidgetConfig::clean_edited_body(&sticky_editor::read_edit_text(edit));
+    let changed = body != DesktopWidgetConfig::clean_edited_body(&last_saved);
+    if changed || (finish && recorded) {
+        let result = if body.chars().nth(WIDGET_MAX_BODY_CHARS).is_some() {
+            Err("超过上限，请缩短正文")
+        } else {
+            super::island_window::save_notes_editor(&note_id, &last_saved, &body, !recorded, finish)
+        };
+        if let Err(message) = result {
+            if let Some(st) = state_mut(hwnd) {
+                st.save_failed = true;
+                st.snap.feedback = Some(message.to_string());
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            return false;
         }
-        st.editing_body = false;
-        let note_id = st.editing_note_id.take()?;
-        let initial = std::mem::take(&mut st.editing_initial_body);
-        let version_recorded = st.editing_version_recorded;
-        st.editing_last_saved.clear();
-        st.editing_version_recorded = false;
-        Some((st.owner_hwnd, note_id, initial, version_recorded))
-    });
-    if let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) {
-        let cleaned = DesktopWidgetConfig::clean_edited_body(&sticky_editor::read_edit_text(edit));
-        let _ = ShowWindow(edit, SW_HIDE);
-        if let Some((owner, note_id, initial, version_recorded)) = info {
-            if cleaned != initial || version_recorded {
-                // Optimistically update local body so returning to Markdown preview renders
-                // immediately with zero flash before the async snapshot arrives.
-                if let Some(st) = state_mut(hwnd) {
-                    if let Some(item) = st.snap.items.iter_mut().find(|it| it.id == note_id) {
-                        item.body = cleaned.clone();
-                        if let Some(h1) = clipisland_core::markdown::extract_h1_title(&cleaned) {
-                            item.display_title = h1;
-                        }
-                    }
-                }
-                push_command(
-                    owner,
-                    NotesCommand::SaveNote {
-                        note_id,
-                        body: cleaned,
-                        record_version: !version_recorded,
-                        sync_desktop: true,
-                    },
-                );
+        if let Some(st) = state_mut(hwnd) {
+            st.editing_last_saved = body.clone();
+            st.editing_version_recorded = true;
+            st.save_failed = false;
+            st.snap.feedback = Some("已保存".to_string());
+            if let Some(item) = st.snap.items.iter_mut().find(|it| it.id == note_id) {
+                item.body = body;
             }
         }
     }
-    if repaint {
-        let _ = InvalidateRect(hwnd, None, false);
+    if finish {
+        discard_body_edit(hwnd);
+        if changed || recorded {
+            let (filter, query) = current_query_state();
+            push_command(owner, NotesCommand::Refresh { filter, query });
+        }
     }
+    let _ = InvalidateRect(hwnd, None, false);
+    true
 }
 
 unsafe fn create_ui_font(px_height: f32) -> HFONT {
@@ -1529,7 +1517,9 @@ unsafe fn create_body_edit(parent: HWND, font: HFONT, dark: bool) {
         let _ = SendMessageW(
             edit,
             EM_SETLIMITTEXT,
-            WPARAM(WIDGET_MAX_BODY_CHARS),
+            // EDIT counts CRLF and surrogate pairs in UTF-16 units. Validate
+            // the normalized text on save instead of clipping an incoming paste.
+            WPARAM(0),
             LPARAM(0),
         );
         let theme = if dark {
@@ -1625,7 +1615,7 @@ unsafe extern "system" fn body_edit_subclass_proc(
             sticky_editor::RichKeyAction::Consumed => return LRESULT(0),
             sticky_editor::RichKeyAction::PassThrough => {}
         }
-    } else if msg == WM_CHAR && sticky_editor::should_swallow_rich_char(wparam.0) {
+    } else if msg == WM_CHAR && (wparam.0 == 0x0a || sticky_editor::should_swallow_rich_char(wparam.0)) {
         return LRESULT(0);
     }
     let old = state(parent).map(|s| s.old_body_edit_proc).unwrap_or(0);
@@ -2820,7 +2810,8 @@ fn paint_notes_view(st: &mut NotesViewState) -> bool {
                             if let Some(hr) = dr.autosave_hint_rect {
                                 let _ =
                                     d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                                draw_str(rt, &d2d.font_small, "MD · 自动保存", hr.d2d(), &b_ink3);
+                                let hint = if st.save_failed { "未保存" } else { "MD · 自动保存" };
+                                draw_str(rt, &d2d.font_small, hint, hr.d2d(), &b_ink3);
                                 let _ =
                                     d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                             }
@@ -2828,7 +2819,7 @@ fn paint_notes_view(st: &mut NotesViewState) -> bool {
                                 rt,
                                 &d2d.font_btn_center,
                                 dr.done_btn,
-                                "完成",
+                                if st.save_failed { "重试" } else { "完成" },
                                 if st.hover == NotesHit::DetailDone {
                                     [pal.accent[0], pal.accent[1], pal.accent[2], 0.88]
                                 } else {
@@ -3136,7 +3127,7 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
             }
         }
         NotesHit::NewNote => {
-            commit_body_edit(hwnd, false);
+            if !save_body_edit(hwnd, true) { return; }
             if let Some(st) = state_mut(hwnd) {
                 st.confirm = None;
             }
@@ -3144,7 +3135,7 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
             push_command(owner, NotesCommand::CreateNote);
         }
         NotesHit::ExportAllZip => {
-            commit_body_edit(hwnd, false);
+            if !save_body_edit(hwnd, true) { return; }
             if let Some(st) = state_mut(hwnd) {
                 st.confirm = None;
             }
@@ -3152,6 +3143,7 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
             push_command(owner, NotesCommand::ExportAllZip);
         }
         NotesHit::SearchBox => {
+            if !save_body_edit(hwnd, true) { return; }
             if let Some(st) = state_mut(hwnd) {
                 st.search_focused = true;
             }
@@ -3188,7 +3180,7 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
         NotesHit::Filter(next) => {
             let changed = state(hwnd).is_some_and(|st| st.snap.filter != next);
             if changed {
-                commit_body_edit(hwnd, false);
+                if !save_body_edit(hwnd, true) { return; }
                 let query = state_mut(hwnd)
                     .map(|st| {
                         st.snap.filter = next;
@@ -3238,9 +3230,7 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
             if let Some(id) = clicked_id {
                 let is_different = state(hwnd)
                     .is_some_and(|st| st.selected_note_id.as_deref() != Some(id.as_str()));
-                if is_different {
-                    commit_body_edit(hwnd, false);
-                }
+                if is_different && !save_body_edit(hwnd, true) { return; }
                 if let Some(st) = state_mut(hwnd) {
                     st.selected_note_id = Some(id);
                     st.narrow_detail_open = true;
@@ -3253,7 +3243,7 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
             }
         }
         NotesHit::DetailBack => {
-            commit_body_edit(hwnd, false);
+            if !save_body_edit(hwnd, true) { return; }
             if let Some(st) = state_mut(hwnd) {
                 st.narrow_detail_open = false;
             }
@@ -3274,7 +3264,7 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
             }
         }
         NotesHit::DetailDone => {
-            commit_body_edit(hwnd, true);
+            save_body_edit(hwnd, true);
         }
         NotesHit::DetailFmt(op) => {
             if let Ok(edit) = GetDlgItem(hwnd, ID_BODY_EDIT) {
@@ -3288,6 +3278,7 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
             }
         }
         NotesHit::DetailHistory => {
+            if !save_body_edit(hwnd, true) { return; }
             if let Some(note_id) = state(hwnd).and_then(|st| st.selected_note_id.clone()) {
                 push_command(owner, NotesCommand::LoadVersions { note_id });
             }
@@ -3299,7 +3290,7 @@ unsafe fn handle_click(hwnd: HWND, hit: NotesHit, click_x: f32, click_y: f32) {
         }
         NotesHit::DetailTrash => {
             if let Some(note_id) = state(hwnd).and_then(|st| st.selected_note_id.clone()) {
-                discard_body_edit(hwnd);
+                if !save_body_edit(hwnd, true) { return; }
                 push_command(owner, NotesCommand::TrashNote { note_id });
             }
         }
@@ -3526,13 +3517,18 @@ unsafe extern "system" fn notes_wnd_proc(
             } else if id == ID_BODY_EDIT && code == EN_CHANGE {
                 let suppressed = state(hwnd).map(|s| s.suppress_body_change).unwrap_or(false);
                 if !suppressed && state(hwnd).is_some_and(|s| s.editing_body) {
+                    if let Some(st) = state_mut(hwnd) {
+                        st.save_failed = false;
+                        st.snap.feedback = None;
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
                     let _ = SetTimer(hwnd, TIMER_BODY_AUTOSAVE, BODY_AUTOSAVE_MS, None);
                 }
             }
             LRESULT(0)
         }
         WM_APP_COMMIT_BODY_EDIT => {
-            commit_body_edit(hwnd, true);
+            save_body_edit(hwnd, true);
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -3542,7 +3538,7 @@ unsafe extern "system" fn notes_wnd_proc(
                     return LRESULT(0);
                 }
                 if state(hwnd).is_some_and(|s| s.editing_body) {
-                    commit_body_edit(hwnd, true);
+                    save_body_edit(hwnd, true);
                     return LRESULT(0);
                 }
             }
@@ -3736,7 +3732,7 @@ unsafe extern "system" fn notes_wnd_proc(
                     let id = state(hwnd)
                         .and_then(|st| st.snap.items.get(idx).map(|it| it.id.clone()));
                     if let Some(id) = id {
-                        commit_body_edit(hwnd, false);
+                        if !save_body_edit(hwnd, true) { return LRESULT(0); }
                         if let Some(st) = state_mut(hwnd) {
                             st.selected_note_id = Some(id);
                             st.narrow_detail_open = true;
@@ -3758,7 +3754,7 @@ unsafe extern "system" fn notes_wnd_proc(
                 }
             } else if wparam.0 == TIMER_BODY_AUTOSAVE {
                 let _ = KillTimer(hwnd, TIMER_BODY_AUTOSAVE);
-                flush_body_autosave(hwnd);
+                save_body_edit(hwnd, false);
             }
             LRESULT(0)
         }

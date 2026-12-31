@@ -114,6 +114,7 @@ pub enum HoverTarget {
     HeaderSettings,
     HeaderCollapse,
     SearchClear,
+    SearchAll,
     FilterTab(usize),
     SortBtn,
     CalPrevDay,
@@ -2311,6 +2312,7 @@ impl IslandUiModel {
             HoverTarget::HeaderCalendar => Some("本地时间轴日历 · 按天/小时回溯"),
             HoverTarget::HeaderShelf => Some("临时文件中转站 · 拖入文件暂存"),
             HoverTarget::HeaderFiles => Some("全盘极速文件搜索 · 输入关键词秒搜本地文件"),
+            HoverTarget::SearchAll => Some("搜剪贴板、便签和文件 · Ctrl+Shift+F"),
             HoverTarget::HeaderNotifications => Some("系统消息通知中心"),
             HoverTarget::HeaderPause => Some(if paused {
                 "恢复剪贴板记录"

@@ -11,7 +11,7 @@
 use crate::model::{CoreError, Result};
 use crate::privacy::PrivacyService;
 use crate::storage::SqliteStorage;
-use crate::widgets::{DesktopWidgetsConfig, WIDGET_MAX_BODY_CHARS, WIDGET_MAX_TITLE_CHARS};
+use crate::widgets::{DesktopWidgetConfig, DesktopWidgetsConfig, WIDGET_MAX_BODY_CHARS, WIDGET_MAX_TITLE_CHARS};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Same limit as the sticky card body so a card cache never truncates its note.
@@ -392,7 +392,8 @@ pub fn split_lines_to_todos(text: &str) -> String {
         }
         out.push(format!("- [ ] {}", strip_bullet(line)));
     }
-    clip_chars(&out.join("\n"), NOTE_MAX_BODY_CHARS)
+    // The write boundary rejects oversize notes. Never drop the tail of a todo list.
+    out.join("\n")
 }
 
 fn strip_bullet(line: &str) -> &str {
@@ -420,7 +421,7 @@ fn strip_bullet(line: &str) -> &str {
     line
 }
 
-/// Appends `text` to `body` on a new line (respecting the body char limit).
+/// Preserve the complete append so callers can reject oversized writes atomically.
 pub fn append_text(body: &str, text: &str) -> String {
     let addition = text.replace("\r\n", "\n").replace('\r', "\n");
     let addition = addition.trim_matches('\n');
@@ -432,7 +433,15 @@ pub fn append_text(body: &str, text: &str) -> String {
         next.push('\n');
     }
     next.push_str(addition);
-    clip_chars(&next, NOTE_MAX_BODY_CHARS)
+    next
+}
+
+pub(crate) fn checked_note_body(body: &str) -> Result<String> {
+    let normalized = DesktopWidgetConfig::normalize_body_newlines(body);
+    if normalized.chars().nth(NOTE_MAX_BODY_CHARS).is_some() {
+        return Err(CoreError::InvalidArgument(format!("便签正文不能超过 {NOTE_MAX_BODY_CHARS} 字")));
+    }
+    Ok(normalized)
 }
 
 pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
@@ -773,8 +782,7 @@ impl SqliteStorage {
         let Some(existing) = self.get_note(id, privacy)? else {
             return Ok(false);
         };
-        let next_body =
-            clip_chars(&body.replace("\r\n", "\n").replace('\r', "\n"), NOTE_MAX_BODY_CHARS);
+        let next_body = checked_note_body(body)?;
         let h1_auto = if title.is_none() {
             crate::markdown::extract_h1_title(&next_body)
         } else {

@@ -20,7 +20,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_HANDLE_EOF, ERROR_PIPE_CONNECTED,
@@ -395,9 +395,43 @@ struct ServiceRuntime {
     excluded_drives: Arc<RwLock<Vec<char>>>,
     active_watchers: Arc<Mutex<HashSet<char>>>,
     active_scans: Arc<Mutex<HashSet<char>>>,
+    last_query: Arc<Mutex<Instant>>,
+    compactor: Arc<Mutex<()>>,
 }
 
 impl ServiceRuntime {
+    // Called from the drive's existing watcher. Journal records arriving during
+    // packing are replayed by the same watcher when it resumes at next_usn.
+    fn compact_if_idle(&self, drive: char) {
+        let Ok(_slot) = self.compactor.try_lock() else {
+            return;
+        };
+        if !self
+            .last_query
+            .lock()
+            .is_ok_and(|last| last.elapsed() >= Duration::from_secs(15))
+        {
+            return;
+        }
+        let packed = {
+            let Ok(index) = self.index.try_read() else {
+                return;
+            };
+            if index.indexing {
+                return;
+            }
+            index.prepare_compaction(drive)
+        };
+        if let Some(packed) = packed {
+            if self.stop.load(Ordering::Acquire) || self.is_drive_excluded(drive) {
+                return;
+            }
+            if let Ok(mut index) = self.index.write() {
+                index.install_compaction(packed);
+            }
+        }
+    }
+
     fn is_drive_excluded(&self, drive: char) -> bool {
         let up = drive.to_ascii_uppercase();
         self.excluded_drives
@@ -467,6 +501,8 @@ fn run_service_core(stop: Arc<AtomicBool>) {
         excluded_drives: Arc::new(RwLock::new(Vec::new())),
         active_watchers: Arc::new(Mutex::new(HashSet::new())),
         active_scans: Arc::new(Mutex::new(HashSet::new())),
+        last_query: Arc::new(Mutex::new(Instant::now())),
+        compactor: Arc::new(Mutex::new(())),
     };
 
     // Initial MFT scan on a background thread so the Named Pipe responds immediately (with
@@ -756,6 +792,7 @@ fn watch_volume_usn(drive: char, mut journal_id: u64, mut next_usn: i64, rt: Ser
     let mut buf = vec![0u8; 64 * 1024];
     let mut seen_epoch = rt.rebuild_epoch.load(Ordering::Acquire);
     let mut local_rebuild = false;
+    let mut maintenance = Instant::now();
 
     while !rt.stop.load(Ordering::Acquire) && !rt.is_drive_excluded(drive) {
         let cur_epoch = rt.rebuild_epoch.load(Ordering::Acquire);
@@ -765,7 +802,8 @@ fn watch_volume_usn(drive: char, mut journal_id: u64, mut next_usn: i64, rt: Ser
             if let Ok(mut guard) = rt.index.write() {
                 guard.indexing = true;
             }
-            if let Some(fresh) = scan_ntfs_volume(drive, &rt) {
+            if let Some(mut fresh) = scan_ntfs_volume(drive, &rt) {
+                fresh.finalize_scan();
                 journal_id = fresh.journal_id;
                 next_usn = fresh.next_usn;
                 if !rt.is_drive_excluded(drive) {
@@ -796,11 +834,15 @@ fn watch_volume_usn(drive: char, mut journal_id: u64, mut next_usn: i64, rt: Ser
             {
                 break;
             }
+            if maintenance.elapsed() >= Duration::from_secs(60) {
+                rt.compact_if_idle(drive);
+                maintenance = Instant::now();
+            }
             let rujd = READ_USN_JOURNAL_DATA_V0 {
                 StartUsn: next_usn,
                 ReasonMask: reason_mask,
                 ReturnOnlyOnClose: 0,
-                Timeout: 2_000_000, // 200ms kernel wait slice so stop/rebuild/exclude stays responsive
+                Timeout: 1, // READ_USN_JOURNAL_DATA_V0 uses seconds, not 100-ns ticks.
                 BytesToWaitFor: 1,
                 UsnJournalID: journal_id,
             };
@@ -930,7 +972,8 @@ fn scan_and_watch_drives(rt: &ServiceRuntime, drives: Vec<(char, bool)>) {
         };
 
         if is_ntfs {
-            if let Some(vol) = scan_ntfs_volume(up, rt) {
+            if let Some(mut vol) = scan_ntfs_volume(up, rt) {
+                vol.finalize_scan();
                 if rt.is_drive_excluded(up) {
                     continue;
                 }
@@ -944,7 +987,8 @@ fn scan_and_watch_drives(rt: &ServiceRuntime, drives: Vec<(char, bool)>) {
             }
         }
         // Non-NTFS (exFAT/FAT32/ReFS) or removable NTFS without USN Journal: directory-walk fallback.
-        if let Some(vol) = scan_non_ntfs_volume(up, rt) {
+        if let Some(mut vol) = scan_non_ntfs_volume(up, rt) {
+            vol.finalize_scan();
             if !rt.is_drive_excluded(up) {
                 if let Ok(mut guard) = rt.index.write() {
                     guard.replace_volume(vol);
@@ -1036,6 +1080,9 @@ fn handle_pipe_client(hpipe: HANDLE, rt: &ServiceRuntime) {
             limit,
             filter_noise,
         }) => {
+            if let Ok(mut last) = rt.last_query.lock() {
+                *last = Instant::now();
+            }
             if let Ok(guard) = rt.index.read() {
                 let (hits, elapsed_ms) = guard.search(&query, limit, filter_noise);
                 FileSearchResponse::Hits {

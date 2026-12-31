@@ -199,7 +199,7 @@ const SIDEBAR_GROUP_GAP: f32 = 11.0;
 fn tab_content_height(tab: SettingsTab) -> f32 {
     match tab {
         SettingsTab::Trigger => 540.0,
-        SettingsTab::Shortcuts => 436.0,
+        SettingsTab::Shortcuts => 492.0,
         SettingsTab::Appearance => 380.0,
         SettingsTab::DesktopWidgets => 560.0,
         SettingsTab::Notes => 520.0,
@@ -343,12 +343,12 @@ fn compact_rail_items() -> Vec<(SettingsTab, D2D_RECT_F)> {
 fn narrow_top_bar_items(win_w: f32) -> Vec<(SettingsTab, D2D_RECT_F)> {
     let n = ALL_TABS_ORDERED.len() as f32;
     let pad = 8.0;
-    let cell_w = ((win_w - pad * 2.0) / n).max(28.0);
+    let cell_w = (win_w - pad * 2.0) / (n + 1.0);
     ALL_TABS_ORDERED
         .iter()
         .enumerate()
         .map(|(i, &tab)| {
-            let l = pad + i as f32 * cell_w + 2.0;
+            let l = pad + (i + 1) as f32 * cell_w + 2.0;
             (
                 tab,
                 D2D_RECT_F {
@@ -666,6 +666,7 @@ enum HotkeyField {
     Open,
     Pause,
     FileSearch,
+    QuickNote,
 }
 
 const HOTKEY_CUSTOM_SENTINEL: &str = "__CUSTOM__";
@@ -702,6 +703,13 @@ const FILE_SEARCH_HOTKEY_PRESETS: [(&str, &str); 6] = [
     ("自定义按键…", HOTKEY_CUSTOM_SENTINEL),
 ];
 
+const QUICK_NOTE_PRESETS: [(&str, &str); 4] = [
+    ("Ctrl+Alt+N", "Ctrl+Alt+N"),
+    ("Alt+Shift+N", "Alt+Shift+N"),
+    ("禁用", "Off"),
+    ("自定义按键…", HOTKEY_CUSTOM_SENTINEL),
+];
+
 const THEME_SEGMENT_W: f32 = 228.0;
 const OPACITY_SLIDER_W: f32 = 176.0;
 const OPACITY_VAL_W: f32 = 46.0;
@@ -713,6 +721,7 @@ fn hotkey_presets(field: HotkeyField) -> &'static [(&'static str, &'static str)]
         HotkeyField::Open => &OPEN_HOTKEY_PRESETS,
         HotkeyField::Pause => &PAUSE_HOTKEY_PRESETS,
         HotkeyField::FileSearch => &FILE_SEARCH_HOTKEY_PRESETS,
+        HotkeyField::QuickNote => &QUICK_NOTE_PRESETS,
     }
 }
 
@@ -721,6 +730,7 @@ fn hotkey_row_y(field: HotkeyField) -> f32 {
         HotkeyField::Open => 62.0,
         HotkeyField::Pause => 118.0,
         HotkeyField::FileSearch => 174.0,
+        HotkeyField::QuickNote => 230.0,
     }
 }
 
@@ -2216,13 +2226,223 @@ fn push_config_update(st: &mut SettingsState) {
     }
 }
 
+// The native edit keeps Chinese IME composition, selection and clipboard shortcuts intact.
+mod settings_find {
+    use super::{SettingsTab, ALL_TABS_ORDERED};
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, HFONT};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    pub const EDIT: i32 = 9071;
+    pub const LIST: i32 = 9072;
+    pub const PICK: u32 = WM_APP + 910;
+    pub const CLOSE: u32 = WM_APP + 911;
+
+    fn keywords(tab: SettingsTab) -> &'static str {
+        use SettingsTab::*;
+        match tab {
+            Appearance => "外观 主题 深色 浅色 自启 开机 启动 布局",
+            Trigger => "顶部 触发 鼠标 悬停 hover 点击 隐藏 图标 位置 热区 提示条 胶囊",
+            Shortcuts => "快捷键 热键 粘贴 暂停 全局 hotkey 快速记录 OCR 截图",
+            DesktopWidgets => "桌面卡 组件 天气 网络 监测 日历 文字卡",
+            Notes => "便签 笔记 待办 markdown 回收站",
+            DesktopZones => "桌面分区 图标 整理",
+            FileSearch => "文件搜索 全盘 索引 磁盘 盘符 过滤 NTFS",
+            Notifications => "通知 消息 横幅 验证码 监听",
+            PopupBlocker => "弹窗 拦截 广告",
+            Storage => "存储 清理 容量 清空 历史 缩略图 导出 配额",
+            Privacy => "隐私 安全 加密 密码 敏感",
+            Perf => "性能 诊断 内存 动画 节能",
+            About => "关于 版本 更新 升级 下载 github",
+        }
+    }
+
+    fn matches(query: &str) -> Vec<SettingsTab> {
+        let query = query.trim().to_lowercase();
+        let mut tabs: Vec<_> = ALL_TABS_ORDERED.into_iter().filter(|&tab| {
+            let haystack = format!("{} {}", tab.label(), keywords(tab)).to_lowercase();
+            query.split_whitespace().all(|term| haystack.contains(term))
+        }).collect();
+        tabs.sort_by_key(|tab| !tab.label().to_lowercase().contains(&query));
+        tabs
+    }
+
+    #[test]
+    fn find_matches_shortcuts_and_file_index_by_keywords() {
+        assert_eq!(matches("快速记录"), vec![SettingsTab::Shortcuts]);
+        assert_eq!(matches("ntfs 索引"), vec![SettingsTab::FileSearch]);
+        assert!(matches("no-such-setting").is_empty());
+    }
+
+    unsafe fn results(hwnd: HWND) -> Vec<SettingsTab> {
+        let mut buf = [0u16; 81];
+        let n = GetDlgItemTextW(hwnd, EDIT, &mut buf);
+        matches(&String::from_utf16_lossy(&buf[..n as usize]))
+    }
+
+    pub unsafe fn refresh(hwnd: HWND) {
+        let Ok(list) = GetDlgItem(hwnd, LIST) else {return};
+        let tabs = results(hwnd);
+        let _ = SendMessageW(list, WM_SETREDRAW, WPARAM(0), LPARAM(0));
+        let _ = SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+        let append = |s: &str| {
+            let label: Vec<_> = s.encode_utf16().chain(Some(0)).collect();
+            let _ = SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(label.as_ptr() as isize));
+        };
+        for tab in &tabs { append(tab.label()); }
+        if tabs.is_empty() {
+            append("未找到设置，请换个关键词");
+        } else {
+            let _ = SendMessageW(list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+        }
+        let _ = SendMessageW(list, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(list, None, true);
+    }
+
+    pub unsafe fn selected(hwnd: HWND) -> Option<SettingsTab> {
+        let list = GetDlgItem(hwnd, LIST).ok()?;
+        let pos = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+        results(hwnd).get(pos as usize).copied()
+    }
+
+    pub unsafe fn close(hwnd: HWND) {
+        let Ok(edit) = GetDlgItem(hwnd, EDIT) else { return };
+        let font = SendMessageW(edit, WM_GETFONT, WPARAM(0), LPARAM(0)).0;
+        if let Ok(list) = GetDlgItem(hwnd, LIST) { let _ = DestroyWindow(list); }
+        let _ = DestroyWindow(edit);
+        if font != 0 { let _ = DeleteObject(HFONT(font as *mut _)); }
+    }
+
+    unsafe extern "system" fn edit_proc(edit: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, owner: usize) -> LRESULT {
+        let hwnd = HWND(owner as *mut _);
+        if msg == WM_KEYDOWN {
+            match wp.0 {
+                13 | 27 => {
+                    let _ = PostMessageW(hwnd, if wp.0 == 13 { PICK } else { CLOSE }, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                }
+                38 | 40 => {
+                    if let Ok(list) = GetDlgItem(hwnd, LIST) {
+                        let current = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                        let next = current + if wp.0 == 38 {-1} else {1};
+                        if next >= 0 {
+                            let _ = SendMessageW(list, LB_SETCURSEL, WPARAM(next as usize), LPARAM(0));
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+        if msg == WM_CHAR && matches!(wp.0, 13 | 27) {return LRESULT(0)}
+        DefSubclassProc(edit, msg, wp, lp)
+    }
+
+    pub unsafe fn open(hwnd: HWND) {
+        if let Ok(edit) = GetDlgItem(hwnd, EDIT) {
+            let _ = SetFocus(edit);
+            let _ = SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+            return;
+        }
+        let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let px = |dip: f32| (dip * scale).round() as i32;
+        let ctl = |class, id: i32, style, y, h| CreateWindowExW(
+            WS_EX_CLIENTEDGE, class, w!(""), WINDOW_STYLE(WS_CHILD.0 | style),
+            px(10.0), px(y), px(274.0), px(h), hwnd, HMENU(id as usize as *mut _),
+            GetModuleHandleW(None).unwrap_or_default(), None,
+        );
+        let Ok(edit) = ctl(w!("EDIT"), EDIT, ES_AUTOHSCROLL as u32, 10.0, 29.0) else { return };
+        let Ok(list) = ctl(w!("LISTBOX"), LIST, LBS_NOTIFY as u32 | WS_VSCROLL.0, 39.0, 212.0) else { close(hwnd); return };
+        let font = CreateFontW(-px(14.0),0,0,0,400,0,0,0,1,0,0,5,0,w!("Microsoft YaHei UI"));
+        for control in [edit,list] {
+            let _ = SendMessageW(control, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+            let _ = SetWindowPos(control, HWND_TOP, 0,0,0,0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        }
+        let _ = SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(80), LPARAM(0));
+        let _ = SendMessageW(edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(w!("搜索设置，回车打开").as_ptr() as isize));
+        let _ = SetWindowSubclass(edit, Some(edit_proc), 1, hwnd.0 as usize);
+        refresh(hwnd);
+        let _ = SetFocus(edit);
+    }
+
+    #[test]
+    fn settings_find_aliases_and_titles() {
+        assert_eq!(matches("磁盘 ntfs"), [SettingsTab::FileSearch]);
+        assert_eq!(matches("隐藏 图标"), [SettingsTab::Trigger]);
+        assert_eq!(matches("Markdown"), [SettingsTab::Notes]);
+        assert!(matches("not-a-setting").is_empty());
+        for tab in ALL_TABS_ORDERED { assert!(matches(tab.label()).contains(&tab)); }
+    }
+}
+
+unsafe fn navigate_settings(st: &mut SettingsState, next_tab: SettingsTab) {
+    set_interaction(st, SettingsInteraction::Idle);
+    st.tab = next_tab;
+    st.scroll_y = 0.0;
+    st.hover_widget = None;
+    if next_tab == SettingsTab::Storage {
+        st.clear_snap.feedback = None;
+        request_clear_preview(st);
+    } else if next_tab == SettingsTab::FileSearch {
+        let _ = PostMessageW(st.owner_hwnd, WM_SETTINGS_ACTION_FILE_SEARCH, WPARAM(4), LPARAM(0));
+    }
+    let _ = InvalidateRect(st.hwnd, None, false);
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_COMMAND, EN_CHANGE, LBN_SELCHANGE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX};
     match msg {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            use windows::Win32::Foundation::COLORREF;
+            use windows::Win32::Graphics::Gdi::{GetStockObject, SetBkColor, SetDCBrushColor, SetTextColor, DC_BRUSH, HDC};
+            let dark = SETTINGS_WIN.with(|slot| {
+                slot.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|st| resolve_dark(&st.config)))
+            });
+            if !dark {return DefWindowProcW(hwnd, msg, wparam, lparam)}
+            let dc = HDC(wparam.0 as *mut _);
+            let bg = COLORREF(0x002c2623);
+            let _ = SetBkColor(dc, bg);
+            let _ = SetTextColor(dc, COLORREF(0x00faf8f6));
+            let _ = SetDCBrushColor(dc, bg);
+            LRESULT(GetStockObject(DC_BRUSH).0 as isize)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as i32;
+            let code = (wparam.0 >> 16) as u32;
+            if id == settings_find::EDIT && code == EN_CHANGE {
+                settings_find::refresh(hwnd);
+            } else if id == settings_find::LIST && code == LBN_SELCHANGE {
+                let _ = PostMessageW(hwnd, settings_find::PICK, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        settings_find::PICK | settings_find::CLOSE => {
+            let target = settings_find::selected(hwnd);
+            if msg == settings_find::PICK && target.is_none() { return LRESULT(0); }
+            settings_find::close(hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+            if let Some(tab) = target.filter(|_| msg == settings_find::PICK) {
+                SETTINGS_WIN.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() { navigate_settings(st, tab); }
+                });
+                widget_detail_view::close(hwnd);
+                zone_editor_view::close(hwnd);
+                sync_notes_view_for_current_tab(hwnd);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_GETMINMAXINFO => {
             let mmi = lparam.0 as *mut MINMAXINFO;
             if !mmi.is_null() {
@@ -2313,6 +2533,7 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_SIZE => {
+            settings_find::close(hwnd);
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             if w > 0 && h > 0 {
@@ -2559,6 +2780,11 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u32;
+            if vk == b'F' as u32 && GetKeyState(VK_CONTROL.0 as i32) < 0
+                && SETTINGS_WIN.with(|slot| slot.borrow().as_ref().is_some_and(|st| st.recording_hotkey().is_none())) {
+                settings_find::open(hwnd);
+                return LRESULT(0);
+            }
             if vk == VK_ESCAPE.0 as u32 && widget_detail_view::is_open() {
                 widget_detail_view::close(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
@@ -2585,11 +2811,12 @@ unsafe extern "system" fn settings_wnd_proc(
                         let win = GetKeyState(VK_LWIN.0 as i32) < 0
                             || GetKeyState(VK_RWIN.0 as i32) < 0;
                         if !(ctrl || alt || shift || win)
-                            && matches!(field, HotkeyField::Pause | HotkeyField::FileSearch)
+                            && field != HotkeyField::Open
                             && (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32)
                         {
                             match field {
                                 HotkeyField::Pause => st.config.hotkey.pause = "Off".to_string(),
+                                HotkeyField::QuickNote => st.config.hotkey.quick_note = "Off".to_string(),
                                 HotkeyField::FileSearch => {
                                     st.config.hotkey.file_search = "Off".to_string()
                                 }
@@ -2605,6 +2832,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 HotkeyField::Open => st.config.hotkey.open = spec,
                                 HotkeyField::Pause => st.config.hotkey.pause = spec,
                                 HotkeyField::FileSearch => st.config.hotkey.file_search = spec,
+                                HotkeyField::QuickNote => st.config.hotkey.quick_note = spec,
                             }
                             set_interaction(st, SettingsInteraction::Idle);
                             push_config_update(st);
@@ -2628,6 +2856,19 @@ unsafe extern "system" fn settings_wnd_proc(
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let mut bounds = RECT::default();
+            let _ = GetClientRect(hwnd, &mut bounds);
+            let nav = compute_settings_layout(bounds.right as f32 / scale);
+            let search_right = if nav.viewport == SettingsViewport::Narrow {
+                narrow_top_bar_items(bounds.right as f32 / scale)[0].1.left - 2.0
+            } else {
+                nav.nav_w
+            };
+            if x < search_right && raw_y < 43.0 {
+                settings_find::open(hwnd);
+                return LRESULT(0);
+            }
+            settings_find::close(hwnd);
             let mut pending_launch: Option<WidgetLaunch> = None;
             let mut pending_close_detail = false;
             let mut pending_close_zone_editor = false;
@@ -2662,6 +2903,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 match field {
                                     HotkeyField::Open => st.config.hotkey.open = spec.to_string(),
                                     HotkeyField::Pause => st.config.hotkey.pause = spec.to_string(),
+                                    HotkeyField::QuickNote => st.config.hotkey.quick_note = spec.to_string(),
                                     HotkeyField::FileSearch => {
                                         st.config.hotkey.file_search = spec.to_string()
                                     }
@@ -2745,22 +2987,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             if zone_editor_view::is_open() {
                                 pending_close_zone_editor = true;
                             }
-                            st.tab = next_tab;
-                            st.scroll_y = 0.0;
-                            st.hover_widget = None;
+                            navigate_settings(st, next_tab);
                             pending_sync_notes = true;
-                            if next_tab == SettingsTab::Storage {
-                                st.clear_snap.feedback = None;
-                                request_clear_preview(st);
-                            } else if next_tab == SettingsTab::FileSearch {
-                                let _ = PostMessageW(
-                                    st.owner_hwnd,
-                                    WM_SETTINGS_ACTION_FILE_SEARCH,
-                                    WPARAM(4),
-                                    LPARAM(0),
-                                );
-                            }
-                            let _ = InvalidateRect(hwnd, None, false);
                         }
                         return;
                     }
@@ -2855,11 +3083,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                         }
                         SettingsTab::Shortcuts => match row {
-                            0 | 1 | 2 => {
+                            0..=3 => {
                                 let field = match row {
                                     0 => HotkeyField::Open,
                                     1 => HotkeyField::Pause,
-                                    _ => HotkeyField::FileSearch,
+                                    2 => HotkeyField::FileSearch,
+                                    _ => HotkeyField::QuickNote,
                                 };
                                 let ry = hotkey_row_y(field);
                                 let drop_r = hotkey_dropdown_rect(cr, ry);
@@ -2873,6 +3102,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                     set_interaction(st, next);
                                     let _ = InvalidateRect(hwnd, None, false);
                                 } else if rect_contains(drop_r, x, y) {
+                                    let bottom = hotkey_menu_rect(cr, field).bottom;
+                                    st.scroll_y = st.scroll_y.max(bottom + layout.top_bar_h + 4.0 - win_h);
                                     set_interaction(
                                         st,
                                         SettingsInteraction::HotkeyMenu {
@@ -2886,12 +3117,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                     let _ = InvalidateRect(hwnd, None, false);
                                 }
                             }
-                            3 => {
+                            4 => {
                                 set_hotkey_recording(st, None);
                                 st.config.hotkey.auto_paste = !st.config.hotkey.auto_paste;
                                 changed = true;
                             }
-                            4 => {
+                            5 => {
                                 set_hotkey_recording(st, None);
                                 st.config.performance.ocr_enabled =
                                     !st.config.performance.ocr_enabled;
@@ -3623,6 +3854,7 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            settings_find::close(hwnd);
             notes_view::close(hwnd);
             widget_detail_view::close(hwnd);
             zone_editor_view::close(hwnd);
@@ -3740,11 +3972,17 @@ fn paint_settings(st: &SettingsState) -> bool {
                     1.0,
                     None,
                 );
-                icons::draw_brand_mark_sized(rt, 18.0, 16.5, 14.5, &b_ink1, &b_accent, &b_ink2, stroke);
+                if let Some(ref bg) = b_nav_hover {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {left:10.0, top:10.0, right:SIDEBAR_W-10.0, bottom:40.0},
+                        radiusX: UiRadius::CONTROL, radiusY: UiRadius::CONTROL,
+                    }, bg);
+                }
+                icons::draw_kubai_icon(rt, KubaiIcon::Search, 18.0, 17.5, 14.5, &b_ink2, stroke, false);
                 draw_str(
                     rt,
                     &d2d.font_small,
-                    ZH.app_name,
+                    "搜索设置    Ctrl+F",
                     D2D_RECT_F { left: 38.0, top: 16.0, right: SIDEBAR_W - 10.0, bottom: 36.0 },
                     &b_ink3,
                 );
@@ -3860,7 +4098,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                     1.0,
                     None,
                 );
-                icons::draw_brand_mark_sized(rt, 18.5, 16.5, 15.0, &b_ink1, &b_accent, &b_ink2, stroke);
+                icons::draw_kubai_icon(rt, KubaiIcon::Search, 18.5, 16.5, 15.0, &b_ink2, stroke, false);
                 for (tab, rect) in compact_rail_items() {
                     let active = tab == st.tab;
                     let hovered = !active && st.hover_tab == Some(tab);
@@ -3905,7 +4143,10 @@ fn paint_settings(st: &SettingsState) -> bool {
                     1.0,
                     None,
                 );
-                for (tab, rect) in narrow_top_bar_items(win_w) {
+                let tabs = narrow_top_bar_items(win_w);
+                let search_x = (tabs[0].1.left + 6.0 - 14.5) * 0.5;
+                icons::draw_kubai_icon(rt, KubaiIcon::Search, search_x, 14.75, 14.5, &b_ink2, stroke, false);
+                for (tab, rect) in tabs {
                     let active = tab == st.tab;
                     let hovered = !active && st.hover_tab == Some(tab);
                     let rr = D2D1_ROUNDED_RECT {
@@ -4634,8 +4875,25 @@ fn paint_settings(st: &SettingsState) -> bool {
                     stroke,
                 );
 
+                let recording = st.recording_hotkey() == Some(HotkeyField::QuickNote);
+                let label = hotkey_display_label(&st.config.hotkey.quick_note);
+                let hint = if recording {
+                    "请按下组合键 · Backspace 禁用"
+                } else if label == "禁用" {
+                    "已禁用"
+                } else if st.hotkey_status.quick_note_registered {
+                    "直接新建便签"
+                } else {
+                    "已被占用，请更换"
+                };
+                draw_hotkey_dropdown_row(
+                    rt, d2d, cx, cr, hotkey_row_y(HotkeyField::QuickNote),
+                    "快速记录", hint, &label,
+                    st.hotkey_menu_field() == Some(HotkeyField::QuickNote), recording,
+                    &b_ink1, &b_ink2, &b_ink3, &b_hair, &b_sel, &b_accent, &b_white, stroke,
+                );
                 draw_switch_row(
-                    rt, d2d, cx, cr, 230.0,
+                    rt, d2d, cx, cr, 286.0,
                     "选中自动粘贴",
                     "切回原窗口并发送 Ctrl+V",
                     st.config.hotkey.auto_paste,
@@ -4643,7 +4901,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                 );
 
                 draw_switch_row(
-                    rt, d2d, cx, cr, 286.0,
+                    rt, d2d, cx, cr, 342.0,
                     "截图 OCR 搜图",
                     "离线识别截图文字",
                     st.config.performance.ocr_enabled,
@@ -4651,7 +4909,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                 );
 
                 draw_value_row(
-                    rt, d2d, cx, cr, 342.0,
+                    rt, d2d, cx, cr, 398.0,
                     "内置快捷键",
                     "Alt+1~9 快选 · Tab 分类 · Space 预览",
                     "已启用",
@@ -5879,6 +6137,7 @@ fn paint_settings(st: &SettingsState) -> bool {
                     HotkeyField::Open => st.config.hotkey.open.as_str(),
                     HotkeyField::Pause => st.config.hotkey.pause.as_str(),
                     HotkeyField::FileSearch => st.config.hotkey.file_search.as_str(),
+                    HotkeyField::QuickNote => st.config.hotkey.quick_note.as_str(),
                 };
                 draw_hotkey_dropdown_menu(
                     rt,
@@ -7818,7 +8077,7 @@ mod tests {
     #[test]
     fn hotkey_dropdown_hit_testing_matches_menu_geometry() {
         let cr = CLIENT_W_DIP as f32 - 28.0;
-        for field in [HotkeyField::Open, HotkeyField::Pause, HotkeyField::FileSearch] {
+        for field in [HotkeyField::Open, HotkeyField::Pause, HotkeyField::FileSearch, HotkeyField::QuickNote] {
             let menu = hotkey_menu_rect(cr, field);
             let mid_x = (menu.left + menu.right) * 0.5;
             assert_eq!(hotkey_menu_item_at(cr, field, mid_x, menu.top - 1.0), None);

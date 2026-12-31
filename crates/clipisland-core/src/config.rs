@@ -366,6 +366,7 @@ pub struct HotkeyConfig {
     pub pause: String,
     #[serde(default = "default_file_search_hotkey")]
     pub file_search: String,
+    pub quick_note: String,
     #[serde(default = "default_true")]
     pub auto_paste: bool,
 }
@@ -380,6 +381,7 @@ impl Default for HotkeyConfig {
             open: "Alt+V".into(),
             pause: "Ctrl+Shift+Alt+V".into(),
             file_search: default_file_search_hotkey(),
+            quick_note: "Off".into(),
             auto_paste: true,
         }
     }
@@ -727,6 +729,14 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_hotkeys_keep_user_bindings_and_do_not_claim_quick_note() {
+        let cfg: HotkeyConfig = serde_json::from_str(r#"{"open":"Alt+Q","file_search":"Off"}"#).unwrap();
+        assert_eq!(cfg.open, "Alt+Q");
+        assert_eq!(cfg.file_search, "Off");
+        assert_eq!(cfg.quick_note, "Off");
+    }
 
     #[test]
     fn appearance_defaults_to_opaque_light_and_clamps_opacity() {

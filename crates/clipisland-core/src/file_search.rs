@@ -181,6 +181,9 @@ pub struct VolumeIndex {
     pending_parent_frns: Vec<u64>,
     finalized: bool,
     live_count: usize,
+    live_name_bytes: usize,
+    ancestry_dirty: bool,
+    revision: u64,
 }
 
 impl VolumeIndex {
@@ -188,15 +191,7 @@ impl VolumeIndex {
         Self {
             drive: drive.to_ascii_uppercase(),
             root_frn,
-            journal_id: 0,
-            next_usn: 0,
-            entries: Vec::new(),
-            arena: Vec::new(),
-            sorted_frns: Vec::new(),
-            extra_frn_to_idx: HashMap::new(),
-            pending_parent_frns: Vec::new(),
-            finalized: false,
-            live_count: 0,
+            ..Self::default()
         }
     }
 
@@ -204,15 +199,11 @@ impl VolumeIndex {
         Self {
             drive: drive.to_ascii_uppercase(),
             root_frn,
-            journal_id: 0,
-            next_usn: 0,
             entries: Vec::with_capacity(est_entries),
             arena: Vec::with_capacity(est_entries.saturating_mul(22)),
             sorted_frns: Vec::with_capacity(est_entries),
-            extra_frn_to_idx: HashMap::new(),
             pending_parent_frns: Vec::with_capacity(est_entries),
-            finalized: false,
-            live_count: 0,
+            ..Self::default()
         }
     }
 
@@ -249,11 +240,28 @@ impl VolumeIndex {
         if name.is_empty() || name.len() > u16::MAX as usize {
             return;
         }
-        let name_off = match u32::try_from(self.arena.len()) {
-            Ok(v) => v,
-            Err(_) => return,
+        let old = self.lookup_frn(frn);
+        // Reuse storage for equal/shorter renames (also covers redundant USN close events).
+        let name_off = if let Some(prev) = old
+            .map(|idx| self.entries[idx as usize])
+            .filter(|e| name.len() <= e.name_len as usize)
+        {
+            let start = prev.name_off as usize;
+            self.arena[start..start + name.len()].copy_from_slice(name.as_bytes());
+            prev.name_off
+        } else {
+            let start = self.arena.len();
+            if start > u32::MAX as usize - name.len() {
+                return;
+            }
+            // A single post-scan append mustn't double a multi-million-file buffer.
+            if self.finalized && self.arena.capacity() - start < name.len() {
+                self.arena
+                    .reserve_exact((start / 32).clamp(4096, 4 << 20).max(name.len()));
+            }
+            self.arena.extend_from_slice(name.as_bytes());
+            start as u32
         };
-        self.arena.extend_from_slice(name.as_bytes());
 
         let mut flags = 0u8;
         if is_dir {
@@ -301,17 +309,28 @@ impl VolumeIndex {
             flags,
         };
 
-        if let Some(idx) = self.lookup_frn(frn) {
+        if let Some(idx) = old {
             let slot = &mut self.entries[idx as usize];
             if (slot.flags & FLAG_DELETED) != 0 {
                 self.live_count += 1;
+            } else {
+                self.live_name_bytes -= slot.name_len as usize;
             }
+            if is_dir && (slot.flags ^ flags) & FLAG_NOISE_ANCESTOR != 0 {
+                self.ancestry_dirty = true;
+            }
+            self.live_name_bytes += name.len();
             *slot = entry;
         } else if let Ok(idx) = u32::try_from(self.entries.len()) {
             if idx < PARENT_ROOT {
+                if self.entries.len() == self.entries.capacity() {
+                    self.entries
+                        .reserve_exact((self.entries.len() / 32).clamp(128, 131072));
+                }
                 self.entries.push(entry);
                 self.extra_frn_to_idx.insert(frn, idx);
                 self.live_count += 1;
+                self.live_name_bytes += name.len();
             }
         }
     }
@@ -381,7 +400,19 @@ impl VolumeIndex {
         }
         // Free temporary parent_frn vector immediately.
         self.pending_parent_frns = Vec::new();
+        self.live_name_bytes = self.entries.iter().map(|e| e.name_len as usize).sum();
+        self.refresh_ancestry();
 
+        // Reclaim all geometric Vec growth slack (typically 25–40% of total RAM).
+        self.entries.shrink_to_fit();
+        self.arena.shrink_to_fit();
+        self.sorted_frns.shrink_to_fit();
+        self.extra_frn_to_idx.shrink_to_fit();
+    }
+
+    fn refresh_ancestry(&mut self) {
+        let len = self.entries.len();
+        self.ancestry_dirty = false;
         // O(N) iterative cycle-safe propagation of FLAG_NOISE_ANCESTOR.
         // state: 0 = unvisited, 1 = on current path (cycle guard), 2 = clean, 3 = noisy
         let mut state = vec![0u8; len];
@@ -412,9 +443,6 @@ impl VolumeIndex {
                 }
                 state[cur] = 1;
                 chain.push(cur);
-                if chain.len() >= 64 {
-                    break;
-                }
                 let p = self.entries[cur].parent_idx;
                 if p == PARENT_ROOT || p == PARENT_UNKNOWN {
                     break;
@@ -429,12 +457,6 @@ impl VolumeIndex {
                 }
             }
         }
-
-        // Reclaim all geometric Vec growth slack (typically 25–40% of total RAM).
-        self.entries.shrink_to_fit();
-        self.arena.shrink_to_fit();
-        self.sorted_frns.shrink_to_fit();
-        self.extra_frn_to_idx.shrink_to_fit();
     }
 
     /// Marks `frn` as deleted (tombstone) in O(log N) / O(1) time.
@@ -444,6 +466,7 @@ impl VolumeIndex {
             if (slot.flags & FLAG_DELETED) == 0 {
                 slot.flags |= FLAG_DELETED;
                 self.live_count = self.live_count.saturating_sub(1);
+                self.live_name_bytes -= slot.name_len as usize;
             }
         }
     }
@@ -458,12 +481,87 @@ impl VolumeIndex {
         std::str::from_utf8(&self.arena[start..end]).unwrap_or("")
     }
 
+    // A subtree can move without a USN event for each descendant. Until the next
+    // idle pass, consult current parent links only for actual filename matches.
+    fn has_noisy_parent(&self, entry: &FileEntry) -> bool {
+        let mut parent = entry.parent_idx;
+        for _ in 0..64 {
+            let Some(p) = self.entries.get(parent as usize) else {
+                return parent != PARENT_ROOT;
+            };
+            if p.flags & (FLAG_NOISE_NAME | FLAG_DELETED) != 0 {
+                return true;
+            }
+            parent = p.parent_idx;
+        }
+        parent != PARENT_ROOT
+    }
+
+    fn needs_compaction(&self) -> bool {
+        let tombstones = self.entries.len() - self.live_count;
+        let waste = self.arena.len() - self.live_name_bytes + tombstones * 20;
+        self.ancestry_dirty || waste >= (self.approx_mem_bytes() / 8).clamp(256 << 10, 32 << 20)
+    }
+
+    // Preserve the sorted FRN prefix and the USN tail separately. Renumbering via
+    // an old -> new slot table avoids a second MFT scan, sorting or path parsing.
+    fn compacted(&self) -> Self {
+        let mut packed = Self {
+            drive: self.drive,
+            root_frn: self.root_frn,
+            journal_id: self.journal_id,
+            next_usn: self.next_usn,
+            entries: Vec::with_capacity(self.live_count),
+            arena: Vec::with_capacity(self.live_name_bytes),
+            sorted_frns: Vec::with_capacity(self.live_count.min(self.sorted_frns.len())),
+            finalized: true,
+            live_count: self.live_count,
+            live_name_bytes: self.live_name_bytes,
+            revision: self.revision,
+            ..Self::default()
+        };
+        let mut remap = vec![PARENT_UNKNOWN; self.entries.len()];
+        for (i, &old) in self.entries.iter().enumerate() {
+            if old.flags & FLAG_DELETED != 0 {
+                continue;
+            }
+            remap[i] = packed.entries.len() as u32;
+            if let Some(&frn) = self.sorted_frns.get(i) {
+                packed.sorted_frns.push(frn);
+            }
+            let mut new = old;
+            new.name_off = packed.arena.len() as u32;
+            if new.flags & FLAG_NOISE_NAME == 0 {
+                new.flags &= !FLAG_NOISE_ANCESTOR;
+            }
+            packed
+                .arena
+                .extend_from_slice(self.entry_name(&old).as_bytes());
+            packed.entries.push(new);
+        }
+        for (&frn, &idx) in &self.extra_frn_to_idx {
+            let new = remap[idx as usize];
+            if new != PARENT_UNKNOWN {
+                packed.extra_frn_to_idx.insert(frn, new);
+            }
+        }
+        for e in &mut packed.entries {
+            if let Some(&idx) = remap.get(e.parent_idx as usize) {
+                e.parent_idx = idx;
+            }
+        }
+        drop(remap);
+        packed.sorted_frns.shrink_to_fit();
+        packed.refresh_ancestry();
+        packed
+    }
+
     /// Reconstructs `(full_path, parent_dir, has_noise_ancestor)` by walking `parent_idx` up to
     /// the volume root using direct array indexing (zero HashMap lookups). Guards against cycles
     /// with a fixed depth cap (64).
     fn reconstruct_path(&self, e: &FileEntry) -> Option<(String, String, bool)> {
         let mut parts: Vec<&str> = Vec::with_capacity(8);
-        let mut noise_ancestor = (e.flags & (FLAG_NOISE_NAME | FLAG_NOISE_ANCESTOR)) != 0;
+        let mut noise_ancestor = e.flags & FLAG_NOISE_NAME != 0;
         let name = self.entry_name(e);
         if name.is_empty() {
             return None;
@@ -480,7 +578,7 @@ impl VolumeIndex {
             if (pe.flags & FLAG_DELETED) != 0 {
                 return None;
             }
-            if (pe.flags & (FLAG_NOISE_NAME | FLAG_NOISE_ANCESTOR)) != 0 {
+            if pe.flags & FLAG_NOISE_NAME != 0 {
                 noise_ancestor = true;
             }
             let pname = self.entry_name(pe);
@@ -526,6 +624,7 @@ impl VolumeIndex {
 #[derive(Debug, Default)]
 pub struct CompactFileIndex {
     volumes: Vec<VolumeIndex>,
+    revision: u64,
     available_volumes: Vec<char>,
     pub indexing: bool,
 }
@@ -604,6 +703,8 @@ impl CompactFileIndex {
 
     pub fn replace_volume(&mut self, mut vol: VolumeIndex) {
         vol.finalize_scan();
+        self.revision = self.revision.wrapping_add(1);
+        vol.revision = self.revision;
         let d = vol.drive;
         if let Some(existing) = self.volumes.iter_mut().find(|v| v.drive == d) {
             *existing = vol;
@@ -627,6 +728,27 @@ impl CompactFileIndex {
         self.volumes.iter().map(|v| v.drive).collect()
     }
 
+    /// Build under a shared lock so searches can proceed. Publish only if no
+    /// journal updates, rescans or exclusions invalidated this snapshot.
+    pub fn prepare_compaction(&self, drive: char) -> Option<VolumeIndex> {
+        self.volumes
+            .iter()
+            .find(|v| v.drive == drive && v.needs_compaction())
+            .map(VolumeIndex::compacted)
+    }
+
+    pub fn install_compaction(&mut self, packed: VolumeIndex) -> bool {
+        let Some(slot) = self
+            .volumes
+            .iter_mut()
+            .find(|v| v.drive == packed.drive && v.revision == packed.revision)
+        else {
+            return false;
+        };
+        *slot = packed;
+        true
+    }
+
     pub fn apply_usn_upsert(
         &mut self,
         drive: char,
@@ -638,6 +760,8 @@ impl CompactFileIndex {
         let d = drive.to_ascii_uppercase();
         if let Some(v) = self.volumes.iter_mut().find(|v| v.drive == d) {
             v.upsert(frn, parent_frn, name, is_dir);
+            self.revision = self.revision.wrapping_add(1);
+            v.revision = self.revision;
         }
     }
 
@@ -645,6 +769,8 @@ impl CompactFileIndex {
         let d = drive.to_ascii_uppercase();
         if let Some(v) = self.volumes.iter_mut().find(|v| v.drive == d) {
             v.remove(frn);
+            self.revision = self.revision.wrapping_add(1);
+            v.revision = self.revision;
         }
     }
 
@@ -774,7 +900,10 @@ fn search_volume_candidates(
         if (e.flags & FLAG_DELETED) != 0 {
             continue;
         }
-        if filter_noise && (e.flags & (FLAG_NOISE_NAME | FLAG_NOISE_ANCESTOR)) != 0 {
+        if filter_noise
+            && (e.flags & FLAG_NOISE_NAME != 0
+                || (!vol.ancestry_dirty && e.flags & FLAG_NOISE_ANCESTOR != 0))
+        {
             continue;
         }
         let name = vol.entry_name(e);
@@ -814,7 +943,7 @@ fn search_volume_candidates(
                 break;
             }
         }
-        if !matched {
+        if !matched || (filter_noise && vol.ancestry_dirty && vol.has_noisy_parent(e)) {
             continue;
         }
 
@@ -1240,6 +1369,75 @@ mod tests {
 
         let ascii_ranges = highlight_match_ranges_utf16("Clip_Search_Design.md", "csd");
         assert_eq!(ascii_ranges, vec![(0, 1), (5, 1), (12, 1)]);
+    }
+
+    #[test]
+    fn moving_subtrees_changes_noise_filter_before_and_after_idle_compaction() {
+        let mut idx = sample_index();
+        idx.apply_usn_upsert('C', 20, 11, "Documents", true);
+        assert_eq!(idx.search("合同 .pdf", 20, true).0.len(), 2);
+        idx.apply_usn_upsert('C', 40, 11, ".git", true);
+        idx.apply_usn_upsert('C', 12, 40, "Desktop", true);
+        let visible = idx.search("合同 .pdf", 20, true).0;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(
+            visible[0].path,
+            r"C:\Users\Alice\Documents\项目合同_2026.pdf"
+        );
+        assert_eq!(idx.search("合同 .pdf", 20, false).0.len(), 2);
+        let packed = idx.prepare_compaction('C').unwrap();
+        assert!(idx.install_compaction(packed));
+        assert_eq!(idx.search("合同 .pdf", 20, true).0[0].path, visible[0].path);
+        assert_eq!(idx.search("csd", 20, true).0.len(), 0);
+        idx.apply_usn_upsert('C', 12, 11, "Desktop", true);
+        assert_eq!(idx.search("csd", 20, true).0.len(), 1);
+    }
+
+    #[test]
+    fn rename_reuses_name_space_and_compaction_remaps_live_frns() {
+        let mut idx = sample_index();
+        let before = idx.volumes[0].arena.len();
+        for n in 0..10_000 {
+            idx.apply_usn_upsert('C', 13, 12, &format!("sample{n:04}.pdf"), false);
+        }
+        assert_eq!(idx.volumes[0].arena.len(), before);
+        idx.apply_usn_delete('C', 13);
+        idx.apply_usn_upsert('C', 50, 12, "Project", true);
+        idx.apply_usn_upsert('C', 51, 50, "notes.txt", false);
+        for n in 100..12_100 {
+            idx.apply_usn_upsert('C', n, 50, "temporary.dat", false);
+            idx.apply_usn_delete('C', n);
+        }
+        let live = idx.total_files();
+        let packed = idx.prepare_compaction('C').unwrap();
+        assert!(packed.approx_mem_bytes() < idx.volumes[0].approx_mem_bytes() / 10);
+        assert_eq!(packed.arena.len(), packed.live_name_bytes);
+        assert_eq!(packed.entries.len(), packed.live_count);
+        assert!(idx.install_compaction(packed));
+        assert_eq!(idx.total_files(), live);
+        assert!(idx.prepare_compaction('C').is_none());
+        idx.apply_usn_upsert('C', 50, 12, "Work", true);
+        assert_eq!(
+            idx.search("notes.txt", 10, true).0[0].path,
+            r"C:\Users\Alice\Desktop\Work\notes.txt"
+        );
+        idx.apply_usn_delete('C', 14);
+        assert!(idx.search("csd", 10, true).0.is_empty());
+        assert_eq!(idx.search("d: report .pdf", 10, true).0.len(), 1);
+    }
+
+    #[test]
+    fn maintenance_does_not_revert_new_usn_events_or_restore_an_excluded_drive() {
+        let mut idx = sample_index();
+        idx.apply_usn_upsert('C', 20, 11, "Documents", true);
+        let packed = idx.prepare_compaction('C').unwrap();
+        idx.apply_usn_delete('C', 21);
+        assert!(!idx.install_compaction(packed));
+        assert_eq!(idx.search("合同 .pdf", 20, true).0.len(), 1);
+        let packed = idx.prepare_compaction('C').unwrap();
+        idx.remove_volume('C');
+        assert!(!idx.install_compaction(packed));
+        assert_eq!(idx.indexed_drives(), vec!['D']);
     }
 
     #[test]

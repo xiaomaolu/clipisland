@@ -1,2 +1,24 @@
-1 ICON "assets/clipisland.ico"
-1 24 "clipisland.manifest"
+1 ICON "@ICON@"
+1 24 "@MANIFEST@"
+1 VERSIONINFO
+FILEVERSION @NUMERIC@,0
+PRODUCTVERSION @NUMERIC@,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "ClipIsland\0"
+            VALUE "FileVersion", "@VERSION@.0\0"
+            VALUE "OriginalFilename", "clipisland.exe\0"
+            VALUE "ProductName", "ClipIsland\0"
+            VALUE "ProductVersion", "@VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

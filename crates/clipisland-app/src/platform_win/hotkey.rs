@@ -8,12 +8,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 pub const HOTKEY_ID_OPEN: i32 = 1;
 pub const HOTKEY_ID_PAUSE: i32 = 2;
 pub const HOTKEY_ID_FILE_SEARCH: i32 = 3;
+pub const HOTKEY_ID_QUICK_NOTE: i32 = 4;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HotkeyRegistrationStatus {
     pub open_registered: bool,
     pub pause_registered: bool,
     pub file_search_registered: bool,
+    pub quick_note_registered: bool,
+}
+
+impl HotkeyRegistrationStatus {
+    pub fn has_conflict(self) -> bool {
+        !(self.open_registered && self.pause_registered
+            && self.file_search_registered && self.quick_note_registered)
+    }
 }
 
 /// Parses a human-readable hotkey string such as `"Alt+V"`, `"Ctrl+Shift+V"`, `"Win+Shift+V"`,
@@ -180,6 +189,9 @@ pub fn register_configured_hotkeys(hwnd: HWND, cfg: &HotkeyConfig) -> HotkeyRegi
             open_registered: open_ok,
             pause_registered: pause_ok,
             file_search_registered: file_search_ok,
+            quick_note_registered: parse_hotkey_spec(&cfg.quick_note).is_none_or(|(mods, vk)| {
+                RegisterHotKey(hwnd, HOTKEY_ID_QUICK_NOTE, HOT_KEY_MODIFIERS(mods), vk).is_ok()
+            }),
         }
     }
 }
@@ -189,6 +201,7 @@ pub fn unregister_all_hotkeys(hwnd: HWND) {
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID_OPEN);
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID_PAUSE);
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID_FILE_SEARCH);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_NOTE);
     }
 }
 
