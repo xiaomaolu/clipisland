@@ -4,8 +4,10 @@
 //! `cfg.height`. Desktop cards and the settings detail preview call the exact same function,
 //! guaranteeing pixel-consistent WYSIWYG. Typography uses `ThemePalette` / `TypographyContext`.
 
+use crate::kubai_icons::KubaiIcon;
 use crate::platform_win::d2d_kit;
 use crate::platform_win::element_art::draw_element_art;
+use crate::platform_win::icons;
 use crate::platform_win::markdown_render::{render_markdown_box, MdRenderOutcome, MdRenderStyle};
 use crate::platform_win::typography::TypographyContext;
 use crate::platform_win::{island_window, net_monitor, sys_monitor, weather_monitor};
@@ -14,8 +16,8 @@ use clipisland_core::calendar::{
 };
 use clipisland_core::widgets::{
     format_data_size, format_speed_rate, hex_to_rgba, network_content_top, network_section_weights,
-    DesktopWidgetConfig, LatencyDisplay, LossDisplay, TrafficMode, WidgetKind, NET_SECTION_CHART,
-    NET_SECTION_INFO, NET_SECTION_LATENCY, NET_SECTION_LOSS, NET_SECTION_SPEED,
+    DesktopWidgetConfig, LatencyDisplay, LossDisplay, TrafficMode, WidgetKind, WidgetLayer,
+    NET_SECTION_CHART, NET_SECTION_INFO, NET_SECTION_LATENCY, NET_SECTION_LOSS, NET_SECTION_SPEED,
     NET_SECTION_TRAFFIC, NETWORK_BOTTOM_MARGIN, NETWORK_SECTION_GAP,
 };
 use std::collections::HashMap;
@@ -1046,11 +1048,137 @@ unsafe fn draw_loss_blocks(
     }
 }
 
-/// Sticky-note-specific live rendering options (scroll position and in-place edit mode).
+/// Rich-text formatting operations shared between the desktop sticky card top bar and Settings editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickyFormatOp {
+    Bold,
+    Italic,
+    Strike,
+    Heading,
+    Bullet,
+    Todo,
+    Code,
+    Link,
+}
+
+/// Curated 5-color quick-switch sticky note themes `(label, bg_hex, text_hex, accent_hex)`.
+pub const STICKY_QUICK_THEMES: &[(&str, &str, &str, &str)] = &[
+    ("深邃黑曜", "#181A1F", "#F3F4F6", "#5B9BF8"),
+    ("暖阳便签", "#FEF3C7", "#292524", "#D97706"),
+    ("清新薄荷", "#DCFCE7", "#14532D", "#16A34A"),
+    ("晴空浅蓝", "#DBEAFE", "#1E3A8A", "#2563EB"),
+    ("柔雾樱粉", "#FCE7F3", "#831843", "#DB2777"),
+];
+
+/// Draws a crisp Direct2D vector/typographic rich-text formatting icon centered inside `box_r`.
+pub unsafe fn draw_rich_format_glyph(
+    rt: &ID2D1RenderTarget,
+    typo: &TypographyContext,
+    box_r: D2D_RECT_F,
+    op: StickyFormatOp,
+    fg: &ID2D1SolidColorBrush,
+    accent: &ID2D1SolidColorBrush,
+) {
+    let cx = (box_r.left + box_r.right) * 0.5;
+    let cy = (box_r.top + box_r.bottom) * 0.5;
+    match op {
+        StickyFormatOp::Bold => {
+            if let Some(fmt) = d2d_kit::cached_text_format(
+                typo,
+                d2d_kit::CachedFontKind::UiBold,
+                12.0,
+                d2d_kit::CachedAlign::CenterMiddle,
+                false,
+            ) {
+                d2d_kit::draw_text_clipped(rt, &fmt, "B", box_r, fg);
+            }
+        }
+        StickyFormatOp::Italic => {
+            // Crisp slanted serif italic "I"
+            rt.DrawLine(pt(cx - 2.0, cy - 4.5), pt(cx + 3.0, cy - 4.5), fg, 1.3, None);
+            rt.DrawLine(pt(cx + 0.8, cy - 4.5), pt(cx - 0.8, cy + 4.5), fg, 1.4, None);
+            rt.DrawLine(pt(cx - 3.0, cy + 4.5), pt(cx + 2.0, cy + 4.5), fg, 1.3, None);
+        }
+        StickyFormatOp::Strike => {
+            if let Some(fmt) = d2d_kit::cached_text_format(
+                typo,
+                d2d_kit::CachedFontKind::UiSemiBold,
+                11.5,
+                d2d_kit::CachedAlign::CenterMiddle,
+                false,
+            ) {
+                d2d_kit::draw_text_clipped(rt, &fmt, "S", box_r, fg);
+            }
+            rt.DrawLine(pt(cx - 5.0, cy + 0.2), pt(cx + 5.0, cy + 0.2), fg, 1.25, None);
+        }
+        StickyFormatOp::Heading => {
+            if let Some(fmt) = d2d_kit::cached_text_format(
+                typo,
+                d2d_kit::CachedFontKind::UiBold,
+                11.5,
+                d2d_kit::CachedAlign::CenterMiddle,
+                false,
+            ) {
+                d2d_kit::draw_text_clipped(rt, &fmt, "H", box_r, fg);
+            }
+        }
+        StickyFormatOp::Bullet => {
+            for dy in [-3.0f32, 3.0] {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(cx - 4.5, cy + dy),
+                        radiusX: 1.3,
+                        radiusY: 1.3,
+                    },
+                    fg,
+                );
+                rt.DrawLine(pt(cx - 1.5, cy + dy), pt(cx + 5.5, cy + dy), fg, 1.35, None);
+            }
+        }
+        StickyFormatOp::Todo => {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0),
+                radiusX: 2.2,
+                radiusY: 2.2,
+            };
+            rt.DrawRoundedRectangle(&rr, accent, 1.35, None);
+            rt.DrawLine(pt(cx - 2.6, cy + 0.1), pt(cx - 0.5, cy + 2.3), accent, 1.4, None);
+            rt.DrawLine(pt(cx - 0.5, cy + 2.3), pt(cx + 2.9, cy - 2.2), accent, 1.4, None);
+        }
+        StickyFormatOp::Code => {
+            // Crisp `< >` code brackets
+            rt.DrawLine(pt(cx - 2.2, cy - 3.6), pt(cx - 5.6, cy), fg, 1.35, None);
+            rt.DrawLine(pt(cx - 5.6, cy), pt(cx - 2.2, cy + 3.6), fg, 1.35, None);
+            rt.DrawLine(pt(cx + 2.2, cy - 3.6), pt(cx + 5.6, cy), fg, 1.35, None);
+            rt.DrawLine(pt(cx + 5.6, cy), pt(cx + 2.2, cy + 3.6), fg, 1.35, None);
+            rt.DrawLine(pt(cx + 1.1, cy - 4.0), pt(cx - 1.1, cy + 4.0), fg, 1.15, None);
+        }
+        StickyFormatOp::Link => {
+            let l_pill = D2D1_ROUNDED_RECT {
+                rect: rect(cx - 6.0, cy - 2.6, cx + 0.6, cy + 2.6),
+                radiusX: 2.4,
+                radiusY: 2.4,
+            };
+            let r_pill = D2D1_ROUNDED_RECT {
+                rect: rect(cx - 0.6, cy - 2.6, cx + 6.0, cy + 2.6),
+                radiusX: 2.4,
+                radiusY: 2.4,
+            };
+            rt.DrawRoundedRectangle(&l_pill, fg, 1.25, None);
+            rt.DrawRoundedRectangle(&r_pill, fg, 1.25, None);
+        }
+    }
+}
+
+/// Live desktop card rendering options (Markdown scroll, in-place edit state, and hover controls).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StickyRenderOpts {
     pub scroll_y: f32,
     pub editing_in_place: bool,
+    pub card_hovered: bool,
+    pub close_hovered: bool,
+    pub pin_hovered: bool,
+    pub fmt_hovered: Option<StickyFormatOp>,
 }
 
 fn sticky_display_header_title(cfg: &DesktopWidgetConfig) -> String {
@@ -1147,68 +1275,134 @@ unsafe fn draw_card_core(
     } else {
         None
     };
-    // Clean pure-typography header band (zero decorative bars or status dots).
-    if has_header {
-        let title_top = oy + 19.0;
-        let title_line_h = cfg.title_size * 1.8;
-        if let Ok(tf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, cfg.title_size) {
-            let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            if let Some(b_t) = mk_brush(rt, title_col) {
-                let header_title = if cfg.kind.is_weather() && live.weather.ready && !live.weather.city.is_empty() {
-                    format!("{} · {}", live.weather.city, live.weather.condition_label)
-                } else if let Some(ref sh) = sticky_hdr {
-                    sh.clone()
-                } else {
-                    cfg.effective_title()
-                };
-                draw_text(rt, &tf, &header_title, rect(cl, title_top, cr - 96.0, title_top + title_line_h), &b_t, 0);
+    let sticky_todo_counts = if cfg.kind.is_sticky_note() {
+        let (mut done, mut total) = (0usize, 0usize);
+        for line in cfg.body.lines() {
+            let tr = line.trim_start();
+            if tr.starts_with("- [x] ") || tr.starts_with("- [X] ") {
+                done += 1;
+                total += 1;
+            } else if tr.starts_with("- [ ] ") {
+                total += 1;
             }
         }
-        let header_right: Option<String> = match cfg.kind {
-            WidgetKind::Network => Some(if cfg.show_traffic {
-                traffic_mode_badge(cfg)
-            } else {
-                let sec = cfg.refresh_interval_ms as f32 / 1000.0;
-                format!("{sec:.1}s")
-            }),
-            WidgetKind::SystemMonitor if cfg.show_uptime => {
-                if live.sys.has_sample {
-                    Some(format!("运行 {}", sys_monitor::format_uptime(live.sys.uptime_secs)))
-                } else {
-                    None
+        (done, total)
+    } else {
+        (0, 0)
+    };
+
+    // Clean pure-typography header band — switches to top rich-text formatting icon bar while
+    // editing a Sticky Note in-place.
+    if has_header {
+        if cfg.kind.is_sticky_note() && sticky.editing_in_place {
+            let fmt_btns = sticky_format_bar_rects(cfg);
+            let b_fg = mk_brush(rt, [text_col[0], text_col[1], text_col[2], text_col[3] * 0.85]);
+            let b_acc = mk_brush(rt, [accent[0], accent[1], accent[2], accent[3] * 0.95]);
+            let b_bg_soft = mk_brush(rt, [text_col[0], text_col[1], text_col[2], 0.06 * opacity]);
+            let b_bg_hov = mk_brush(rt, [accent[0], accent[1], accent[2], 0.20 * opacity]);
+            if let (Some(ref fg), Some(ref acc)) = (b_fg, b_acc) {
+                for (r, op) in fmt_btns {
+                    let dr = rect(ox + r.0, oy + r.1, ox + r.2, oy + r.3);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: dr,
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    };
+                    if sticky.fmt_hovered == Some(op) {
+                        if let Some(ref bh) = b_bg_hov {
+                            rt.FillRoundedRectangle(&rr, bh);
+                        }
+                    } else if let Some(ref bs) = b_bg_soft {
+                        rt.FillRoundedRectangle(&rr, bs);
+                    }
+                    draw_rich_format_glyph(rt, typo, dr, op, fg, acc);
                 }
             }
-            WidgetKind::StickyNote => {
-                let (mut done, mut total) = (0usize, 0usize);
-                for line in cfg.body.lines() {
-                    let tr = line.trim_start();
-                    if tr.starts_with("- [x] ") || tr.starts_with("- [X] ") {
-                        done += 1;
-                        total += 1;
-                    } else if tr.starts_with("- [ ] ") {
-                        total += 1;
+        } else {
+            let title_top = oy + 19.0;
+            let title_line_h = cfg.title_size * 1.8;
+            if let Ok(tf) = ui_fmt(typo, DWRITE_FONT_WEIGHT_SEMI_BOLD, cfg.title_size) {
+                let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                if let Some(b_t) = mk_brush(rt, title_col) {
+                    let header_title = if cfg.kind.is_weather() && live.weather.ready && !live.weather.city.is_empty() {
+                        format!("{} · {}", live.weather.city, live.weather.condition_label)
+                    } else if let Some(ref sh) = sticky_hdr {
+                        sh.clone()
+                    } else {
+                        cfg.effective_title()
+                    };
+                    draw_text(rt, &tf, &header_title, rect(cl, title_top, cr - 96.0, title_top + title_line_h), &b_t, 0);
+                }
+            }
+            let header_right: Option<String> = match cfg.kind {
+                WidgetKind::Network => Some(if cfg.show_traffic {
+                    traffic_mode_badge(cfg)
+                } else {
+                    let sec = cfg.refresh_interval_ms as f32 / 1000.0;
+                    format!("{sec:.1}s")
+                }),
+                WidgetKind::SystemMonitor if cfg.show_uptime => {
+                    if live.sys.has_sample {
+                        Some(format!("运行 {}", sys_monitor::format_uptime(live.sys.uptime_secs)))
+                    } else {
+                        None
                     }
                 }
-                if total > 0 { Some(format!("{done}/{total}")) } else { None }
-            }
-            WidgetKind::Weather => Some(if cfg.weather_fahrenheit { "°F".to_string() } else { "°C".to_string() }),
-            _ => None,
-        };
-        if let Some(badge) = header_right {
-            if let (Ok(bf), Some(b_btxt)) = (
-                ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 11.0),
-                mk_brush(rt, [title_col[0], title_col[1], title_col[2], title_col[3] * 0.90]),
-            ) {
-                let _ = bf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                let _ = bf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                draw_text(rt, &bf, &badge, rect(cr - 104.0, title_top + 1.0, cr, title_top + title_line_h), &b_btxt, 1);
+                WidgetKind::StickyNote => {
+                    let (done, total) = sticky_todo_counts;
+                    if total > 0 { Some(format!("{done}/{total}")) } else { None }
+                }
+                WidgetKind::Weather => Some(if cfg.weather_fahrenheit { "°F".to_string() } else { "°C".to_string() }),
+                _ => None,
+            };
+            if let Some(badge) = header_right {
+                if let (Ok(bf), Some(b_btxt)) = (
+                    ui_fmt(typo, DWRITE_FONT_WEIGHT_NORMAL, 11.0),
+                    mk_brush(rt, [title_col[0], title_col[1], title_col[2], title_col[3] * 0.90]),
+                ) {
+                    let _ = bf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    let _ = bf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    let shift = if sticky.card_hovered {
+                        if card_pin_btn_rect_local(cfg).is_some() {
+                            52.0
+                        } else if card_close_btn_rect_local(cfg).is_some() {
+                            26.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    let badge_right = cr - shift;
+                    draw_text(rt, &bf, &badge, rect(badge_right - 104.0, title_top + 1.0, badge_right, title_top + title_line_h), &b_btxt, 1);
+                }
             }
         }
-        // Subtle 1px structural hairline between header and body.
+        // Subtle 1px structural hairline between header and body (+ 2px todo progress fill).
         let sep_y = oy + network_content_top(cfg) - 7.5;
         if let Some(b_sep) = mk_brush(rt, hairline_col) {
             rt.DrawLine(pt(cl, sep_y), pt(cr, sep_y), &b_sep, 1.0, None);
+        }
+        let (done, total) = sticky_todo_counts;
+        if total > 0 && !sticky.editing_in_place {
+            let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+            if frac > 0.001 {
+                let prog_col = if done == total {
+                    [0.16, 0.72, 0.42, 0.85 * opacity]
+                } else {
+                    [accent[0], accent[1], accent[2], 0.85 * opacity]
+                };
+                if let Some(b_prog) = mk_brush(rt, prog_col) {
+                    let prog_w = ((cr - cl) * frac).max(4.0);
+                    let prr = D2D1_ROUNDED_RECT {
+                        rect: rect(cl, sep_y - 1.0, cl + prog_w, sep_y + 1.0),
+                        radiusX: 1.0,
+                        radiusY: 1.0,
+                    };
+                    rt.FillRoundedRectangle(&prr, &b_prog);
+                }
+            }
         }
     }
 
@@ -1423,13 +1617,196 @@ unsafe fn draw_card_core(
             );
         }
     }
+    if sticky.card_hovered && !sticky.editing_in_place {
+        if let Some(pb) = card_pin_btn_rect_local(cfg) {
+            let is_topmost = cfg.layer == WidgetLayer::TopMost;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect(ox + pb.0, oy + pb.1, ox + pb.2, oy + pb.3),
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            let bg = if is_topmost {
+                [accent[0], accent[1], accent[2], if sticky.pin_hovered { 0.28 } else { 0.18 } * opacity]
+            } else if sticky.pin_hovered {
+                [text_col[0], text_col[1], text_col[2], 0.14 * opacity]
+            } else {
+                [text_col[0], text_col[1], text_col[2], 0.08 * opacity]
+            };
+            let fg = if is_topmost {
+                [accent[0], accent[1], accent[2], 0.95 * opacity]
+            } else if sticky.pin_hovered {
+                [text_col[0], text_col[1], text_col[2], 0.92 * opacity]
+            } else {
+                [text_col[0], text_col[1], text_col[2], 0.65 * opacity]
+            };
+            if let Some(b_bg) = mk_brush(rt, bg) {
+                rt.FillRoundedRectangle(&rr, &b_bg);
+            }
+            if let Some(b_fg) = mk_brush(rt, fg) {
+                icons::draw_kubai_icon(
+                    rt,
+                    KubaiIcon::Pin,
+                    ox + pb.0 + 4.5,
+                    oy + pb.1 + 4.5,
+                    13.0,
+                    &b_fg,
+                    None,
+                    is_topmost,
+                );
+            }
+        }
+        if let Some(cb) = card_close_btn_rect_local(cfg) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect(ox + cb.0, oy + cb.1, ox + cb.2, oy + cb.3),
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            let bg = if sticky.close_hovered {
+                [0.94, 0.27, 0.27, 0.22 * opacity]
+            } else {
+                [text_col[0], text_col[1], text_col[2], 0.08 * opacity]
+            };
+            let fg = if sticky.close_hovered {
+                [0.96, 0.34, 0.34, 0.95 * opacity]
+            } else {
+                [text_col[0], text_col[1], text_col[2], 0.65 * opacity]
+            };
+            if let Some(b_bg) = mk_brush(rt, bg) {
+                rt.FillRoundedRectangle(&rr, &b_bg);
+            }
+            if let Some(b_fg) = mk_brush(rt, fg) {
+                let cx = ox + (cb.0 + cb.2) * 0.5;
+                let cy = oy + (cb.1 + cb.3) * 0.5;
+                let r = 4.0;
+                rt.DrawLine(pt(cx - r, cy - r), pt(cx + r, cy + r), &b_fg, 1.4, None);
+                rt.DrawLine(pt(cx + r, cy - r), pt(cx - r, cy + r), &b_fg, 1.4, None);
+            }
+        }
+    }
     md_outcome
 }
 
-/// Draws magnetic alignment guides for a card being moved or resized.
+/// Top-right hover close (`×`) button rectangle `(left, top, right, bottom)` in card-local DIPs.
+pub fn card_close_btn_rect_local(cfg: &DesktopWidgetConfig) -> Option<(f32, f32, f32, f32)> {
+    if cfg.width < 150 || cfg.height < 80 {
+        return None;
+    }
+    let plan = compute_layout(cfg);
+    let btn_s = 22.0;
+    let right = (plan.content_right + 4.0).min(cfg.width as f32 - 12.0);
+    let top = 14.0;
+    Some((right - btn_s, top, right, top + btn_s))
+}
+
+/// Top-right hover Pin-TopMost button rectangle `(left, top, right, bottom)` immediately left of `×`.
+pub fn card_pin_btn_rect_local(cfg: &DesktopWidgetConfig) -> Option<(f32, f32, f32, f32)> {
+    if cfg.width < 180 || cfg.height < 80 {
+        return None;
+    }
+    let cb = card_close_btn_rect_local(cfg)?;
+    let btn_s = 22.0;
+    let right = cb.0 - 4.0;
+    Some((right - btn_s, cb.1, right, cb.3))
+}
+
+/// Whether card-local DIP point `(lx, ly)` hits the top-right hover close (`×`) button.
+pub fn card_close_hit(cfg: &DesktopWidgetConfig, lx: f32, ly: f32) -> bool {
+    let Some((l, t, r, b)) = card_close_btn_rect_local(cfg) else {
+        return false;
+    };
+    lx >= l && lx <= r && ly >= t && ly <= b
+}
+
+/// Whether card-local DIP point `(lx, ly)` hits the top-right hover Pin-TopMost button.
+pub fn card_pin_hit(cfg: &DesktopWidgetConfig, lx: f32, ly: f32) -> bool {
+    let Some((l, t, r, b)) = card_pin_btn_rect_local(cfg) else {
+        return false;
+    };
+    lx >= l && lx <= r && ly >= t && ly <= b
+}
+
+/// Top rich-text formatting toolbar button rects in card-local DIPs (visible while editing in-place).
+pub fn sticky_format_bar_rects(cfg: &DesktopWidgetConfig) -> Vec<((f32, f32, f32, f32), StickyFormatOp)> {
+    if !cfg.kind.is_sticky_note() || cfg.title.trim().is_empty() {
+        return Vec::new();
+    }
+    let plan = compute_layout(cfg);
+    let all = [
+        StickyFormatOp::Bold,
+        StickyFormatOp::Italic,
+        StickyFormatOp::Strike,
+        StickyFormatOp::Heading,
+        StickyFormatOp::Bullet,
+        StickyFormatOp::Todo,
+        StickyFormatOp::Code,
+        StickyFormatOp::Link,
+    ];
+    let btn_w = 24.0;
+    let btn_h = 22.0;
+    let gap = 4.0;
+    let top = 14.0;
+    let mut x = plan.content_left;
+    let mut out = Vec::with_capacity(all.len());
+    for op in all {
+        if x + btn_w > plan.content_right + 2.0 {
+            break;
+        }
+        out.push(((x, top, x + btn_w, top + btn_h), op));
+        x += btn_w + gap;
+    }
+    out
+}
+
+/// Hit-tests the Sticky Note top formatting bar in card-local DIPs.
+pub fn sticky_format_bar_hit(cfg: &DesktopWidgetConfig, lx: f32, ly: f32) -> Option<StickyFormatOp> {
+    for ((l, t, r, b), op) in sticky_format_bar_rects(cfg) {
+        if lx >= l && lx <= r && ly >= t && ly <= b {
+            return Some(op);
+        }
+    }
+    None
+}
+
+/// Quick 5-color theme swatch rects in the bottom-left of a Sticky Note card during in-place edit.
+pub fn sticky_color_swatch_rects(cfg: &DesktopWidgetConfig) -> Vec<((f32, f32, f32, f32), usize)> {
+    let Some((add, _)) = sticky_action_rects(cfg) else {
+        return Vec::new();
+    };
+    let plan = compute_layout(cfg);
+    let avail = add.0 - 8.0 - plan.content_left;
+    let dot_d = 13.0;
+    let gap = 6.0;
+    if avail < dot_d * 3.0 {
+        return Vec::new();
+    }
+    let cy = (add.1 + add.3) * 0.5;
+    let top = cy - dot_d * 0.5;
+    let mut x = plan.content_left;
+    let mut out = Vec::with_capacity(STICKY_QUICK_THEMES.len());
+    for idx in 0..STICKY_QUICK_THEMES.len() {
+        if x + dot_d > add.0 - 6.0 {
+            break;
+        }
+        out.push(((x, top, x + dot_d, top + dot_d), idx));
+        x += dot_d + gap;
+    }
+    out
+}
+
+/// Hit-tests the bottom-left quick color swatch dots in card-local DIPs.
+pub fn sticky_color_swatch_hit(cfg: &DesktopWidgetConfig, lx: f32, ly: f32) -> Option<usize> {
+    for ((l, t, r, b), idx) in sticky_color_swatch_rects(cfg) {
+        if lx >= l - 2.0 && lx <= r + 2.0 && ly >= t - 3.0 && ly <= b + 3.0 {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Draws subtle magnetic alignment guides for a card actively being dragged or resized.
 ///
-/// `guide_x` / `guide_y` are card-local DIP positions of the snapped edge or center line.
-/// The guides are drawn over the finished card and cleared when the drag ends.
+/// Edge snaps draw along the outer card rim; center snaps draw short exterior rim ticks instead of
+/// slicing a line through the middle of the card content.
 pub unsafe fn draw_alignment_guides(
     rt: &ID2D1RenderTarget,
     cfg: &DesktopWidgetConfig,
@@ -1442,18 +1819,32 @@ pub unsafe fn draw_alignment_guides(
         return;
     }
     let accent = hex_to_rgba(&cfg.accent_color, [0.36, 0.61, 0.97], 0.90);
-    let Some(brush) = mk_brush(rt, [accent[0], accent[1], accent[2], 0.62]) else {
+    let Some(brush) = mk_brush(rt, [accent[0], accent[1], accent[2], 0.52]) else {
         return;
     };
     let w = cfg.width as f32;
     let h = cfg.height as f32;
     if let Some(gx) = guide_x {
-        let x = ox + gx.clamp(0.0, w);
-        rt.DrawLine(pt(x, oy), pt(x, oy + h), &brush, 1.6, None);
+        let clamped = gx.clamp(0.0, w);
+        let x = ox + clamped;
+        if clamped <= 4.0 || clamped >= w - 4.0 {
+            rt.DrawLine(pt(x, oy + 6.0), pt(x, oy + h - 6.0), &brush, 1.5, None);
+        } else {
+            // Center snap: short exterior ticks at top & bottom rims (never across card content).
+            rt.DrawLine(pt(x, oy - 7.0), pt(x, oy + 3.0), &brush, 1.5, None);
+            rt.DrawLine(pt(x, oy + h - 3.0), pt(x, oy + h + 7.0), &brush, 1.5, None);
+        }
     }
     if let Some(gy) = guide_y {
-        let y = oy + gy.clamp(0.0, h);
-        rt.DrawLine(pt(ox, y), pt(ox + w, y), &brush, 1.6, None);
+        let clamped = gy.clamp(0.0, h);
+        let y = oy + clamped;
+        if clamped <= 4.0 || clamped >= h - 4.0 {
+            rt.DrawLine(pt(ox + 6.0, y), pt(ox + w - 6.0, y), &brush, 1.5, None);
+        } else {
+            // Center snap: short exterior ticks at left & right rims (never across card content).
+            rt.DrawLine(pt(ox - 7.0, y), pt(ox + 3.0, y), &brush, 1.5, None);
+            rt.DrawLine(pt(ox + w - 3.0, y), pt(ox + w + 7.0, y), &brush, 1.5, None);
+        }
     }
 }
 
@@ -1550,26 +1941,65 @@ unsafe fn draw_sticky_action_buttons(
     };
     let b_done_bg = mk_brush(rt, done_bg);
 
-    // Subtle left hint while editing in-place (`MD · 自动保存`).
-    if editing_in_place && labels {
-        let hint_r = rect(
-            ox + plan.content_left,
-            oy + add.1 + 4.5,
-            ox + add.0 - 8.0,
-            oy + add.3,
-        );
-        if hint_r.right > hint_r.left + 32.0 {
-            if let (Some(fmt), Some(b_hint)) = (
-                d2d_kit::cached_text_format(
-                    typo,
-                    d2d_kit::CachedFontKind::UiNormal,
-                    10.5,
-                    d2d_kit::CachedAlign::Leading,
-                    false,
-                ),
-                mk_brush(rt, [text_col[0], text_col[1], text_col[2], text_col[3] * 0.48]),
-            ) {
-                d2d_kit::draw_text_clipped(rt, &fmt, "MD · 自动保存", hint_r, &b_hint);
+    // Quick 5-color theme swatch dots while editing in-place (fallback to subtle hint on narrow cards).
+    if editing_in_place {
+        let swatches = sticky_color_swatch_rects(cfg);
+        if !swatches.is_empty() {
+            for (sr, idx) in swatches {
+                let (_, bg_hex, _, _) = STICKY_QUICK_THEMES[idx];
+                let sw_col = hex_to_rgba(bg_hex, [0.2, 0.2, 0.2], opacity);
+                let cx = ox + (sr.0 + sr.2) * 0.5;
+                let cy = oy + (sr.1 + sr.3) * 0.5;
+                let rad = (sr.2 - sr.0) * 0.5;
+                if let Some(b_sw) = mk_brush(rt, sw_col) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: pt(cx, cy),
+                            radiusX: rad,
+                            radiusY: rad,
+                        },
+                        &b_sw,
+                    );
+                }
+                let active = cfg.bg_color.eq_ignore_ascii_case(bg_hex);
+                let ring_col = if active {
+                    [accent[0], accent[1], accent[2], 0.95 * opacity]
+                } else {
+                    [text_col[0], text_col[1], text_col[2], 0.26 * opacity]
+                };
+                if let Some(b_ring) = mk_brush(rt, ring_col) {
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: pt(cx, cy),
+                            radiusX: if active { rad + 1.4 } else { rad },
+                            radiusY: if active { rad + 1.4 } else { rad },
+                        },
+                        &b_ring,
+                        if active { 1.6 } else { 1.0 },
+                        None,
+                    );
+                }
+            }
+        } else if labels {
+            let hint_r = rect(
+                ox + plan.content_left,
+                oy + add.1 + 4.5,
+                ox + add.0 - 8.0,
+                oy + add.3,
+            );
+            if hint_r.right > hint_r.left + 32.0 {
+                if let (Some(fmt), Some(b_hint)) = (
+                    d2d_kit::cached_text_format(
+                        typo,
+                        d2d_kit::CachedFontKind::UiNormal,
+                        10.5,
+                        d2d_kit::CachedAlign::Leading,
+                        false,
+                    ),
+                    mk_brush(rt, [text_col[0], text_col[1], text_col[2], text_col[3] * 0.48]),
+                ) {
+                    d2d_kit::draw_text_clipped(rt, &fmt, "MD · 自动保存", hint_r, &b_hint);
+                }
             }
         }
     }

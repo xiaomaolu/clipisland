@@ -259,7 +259,19 @@ pub fn parse_markdown(body: &str, skip_leading_h1_matching: Option<&str>) -> Vec
             continue;
         }
 
-        // Normal paragraph line
+        // Normal paragraph line: also omit if it duplicates the header title on line 0 and more
+        // content follows, so plain-text first-line titles don't repeat directly under the header.
+        let is_first_plain = blocks.is_empty() && !lines[..i].iter().any(|l| !l.trim().is_empty());
+        if is_first_plain {
+            if let Some(card_title) = skip_leading_h1_matching {
+                let clean_t = card_title.trim();
+                let has_more = lines[i + 1..].iter().any(|l| !l.trim().is_empty());
+                if has_more && !clean_t.is_empty() && trimmed.eq_ignore_ascii_case(clean_t) {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
         blocks.push(MdBlock::Paragraph {
             line_idx: i,
             runs: parse_inline(raw),
@@ -670,6 +682,107 @@ pub fn markdown_enter_op(
     None
 }
 
+/// Toggles unordered bullet (`- `) on the line containing `cursor_u16`.
+pub fn toggle_bullet_on_current_line(text: &str, cursor_u16: usize) -> (String, usize) {
+    let byte_pos = utf16_to_utf8_offset(text, cursor_u16);
+    let line_start = text[..byte_pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end_raw = text[byte_pos..]
+        .find('\n')
+        .map(|rel| byte_pos + rel)
+        .unwrap_or(text.len());
+    let line_end = if line_end_raw > line_start && text.as_bytes()[line_end_raw - 1] == b'\r' {
+        line_end_raw - 1
+    } else {
+        line_end_raw
+    };
+    let line = &text[line_start..line_end];
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+
+    let (new_line, delta_u16): (String, isize) = if let Some(rest) = trimmed
+        .strip_prefix("- [ ] ")
+        .or_else(|| trimmed.strip_prefix("- [x] "))
+        .or_else(|| trimmed.strip_prefix("- [X] "))
+    {
+        (format!("{indent}- {rest}"), -4)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        (format!("{indent}{rest}"), -2)
+    } else {
+        (format!("{indent}- {trimmed}"), 2)
+    };
+    let mut out = String::with_capacity(text.len() + 4);
+    out.push_str(&text[..line_start]);
+    out.push_str(&new_line);
+    out.push_str(&text[line_end..]);
+    let new_cursor = (cursor_u16 as isize + delta_u16).max(0) as usize;
+    (out, new_cursor)
+}
+
+/// Inserts or wraps a Markdown link `[label](https://)` and selects `https://` for quick paste.
+pub fn insert_link_markdown(
+    text: &str,
+    start_u16: usize,
+    end_u16: usize,
+) -> (String, usize, usize) {
+    let (lo_u16, hi_u16) = if start_u16 <= end_u16 {
+        (start_u16, end_u16)
+    } else {
+        (end_u16, start_u16)
+    };
+    let lo = utf16_to_utf8_offset(text, lo_u16);
+    let hi = utf16_to_utf8_offset(text, hi_u16);
+    let selected = &text[lo..hi];
+    let label = if selected.is_empty() { "链接" } else { selected };
+    let url = "https://";
+    let inserted = format!("[{label}]({url})");
+    let label_u16 = label.encode_utf16().count();
+    let url_start = lo_u16 + 1 + label_u16 + 2;
+    let url_end = url_start + url.encode_utf16().count();
+
+    let mut out = String::with_capacity(text.len() + inserted.len());
+    out.push_str(&text[..lo]);
+    out.push_str(&inserted);
+    out.push_str(&text[hi..]);
+    (out, url_start, url_end)
+}
+
+/// Indents or outdents the current line by 2 spaces (`Tab` / `Shift+Tab`), CRLF-safe.
+pub fn indent_current_line(text: &str, cursor_u16: usize, outdent: bool) -> (String, usize) {
+    let byte_pos = utf16_to_utf8_offset(text, cursor_u16);
+    let line_start = text[..byte_pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end_raw = text[byte_pos..]
+        .find('\n')
+        .map(|rel| byte_pos + rel)
+        .unwrap_or(text.len());
+    let line_end = if line_end_raw > line_start && text.as_bytes()[line_end_raw - 1] == b'\r' {
+        line_end_raw - 1
+    } else {
+        line_end_raw
+    };
+    let line = &text[line_start..line_end];
+
+    let (new_line, delta_u16): (String, isize) = if outdent {
+        if let Some(rest) = line.strip_prefix("  ") {
+            (rest.to_string(), -2)
+        } else if let Some(rest) = line.strip_prefix('\t').or_else(|| line.strip_prefix(' ')) {
+            (rest.to_string(), -1)
+        } else {
+            return (text.to_string(), cursor_u16);
+        }
+    } else {
+        (format!("  {line}"), 2)
+    };
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push_str(&text[..line_start]);
+    out.push_str(&new_line);
+    out.push_str(&text[line_end..]);
+    let new_cursor = (cursor_u16 as isize + delta_u16).max(0) as usize;
+    (out, new_cursor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,6 +827,15 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert!(matches!(blocks[0], MdBlock::Todo { checked: false, line_idx: 1, .. }));
         assert!(matches!(blocks[1], MdBlock::Todo { checked: true, line_idx: 2, .. }));
+
+        // Plain first-line title also deduplicates when followed by more content, but not on 1-line notes.
+        let plain_multi = "测试\n## 你好\n- [ ] 项";
+        let blocks2 = parse_markdown(plain_multi, Some("测试"));
+        assert_eq!(blocks2.len(), 2);
+        assert!(matches!(blocks2[0], MdBlock::Heading { level: 2, line_idx: 1, .. }));
+        assert!(matches!(blocks2[1], MdBlock::Todo { line_idx: 2, .. }));
+        let plain_single = parse_markdown("测试", Some("测试"));
+        assert_eq!(plain_single.len(), 1);
     }
 
     #[test]
@@ -776,5 +898,22 @@ mod tests {
         assert_eq!(h2, "## 标题");
         let (h3, _) = cycle_heading_on_current_line(&h2, c2);
         assert_eq!(h3, "标题");
+    }
+
+    #[test]
+    fn bullet_link_and_indent_helpers_work_cleanly() {
+        let (b1, c1) = toggle_bullet_on_current_line("清单项", 1);
+        assert_eq!(b1, "- 清单项");
+        let (b2, _) = toggle_bullet_on_current_line(&b1, c1);
+        assert_eq!(b2, "清单项");
+
+        let (l1, s, e) = insert_link_markdown("点击这里查看", 2, 4);
+        assert_eq!(l1, "点击[这里](https://)查看");
+        assert_eq!((s, e), (7, 15));
+
+        let (ind, ci) = indent_current_line("a\r\n- 项", 5, false);
+        assert_eq!(ind, "a\r\n  - 项");
+        let (outd, _) = indent_current_line(&ind, ci, true);
+        assert_eq!(outd, "a\r\n- 项");
     }
 }

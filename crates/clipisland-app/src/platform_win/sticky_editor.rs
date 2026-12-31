@@ -13,10 +13,11 @@
 //! - `Ctrl+B` bold, `Ctrl+I` italic, `Ctrl+Shift+T` toggle checklist, `Esc` / `Ctrl+Enter` finish
 //! - Silent commit & instant return to rendered Markdown on click-outside (`WA_INACTIVE`)
 
+use crate::platform_win::widget_card_view::StickyFormatOp;
 use crate::platform_win::{desktop_widgets, island_window, widget_card_view};
 use clipisland_core::markdown::{
-    cycle_heading_on_current_line, markdown_enter_op, toggle_todo_on_current_line,
-    wrap_selection_markdown,
+    cycle_heading_on_current_line, indent_current_line, insert_link_markdown, markdown_enter_op,
+    toggle_bullet_on_current_line, toggle_todo_on_current_line, wrap_selection_markdown,
 };
 use clipisland_core::widgets::{
     hex_to_rgba, ChecklistEnterOp, DesktopWidgetConfig, DesktopWidgetsConfig, WidgetLayer,
@@ -38,7 +39,7 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -221,6 +222,79 @@ pub fn append_todo_for_card(card: HWND) {
                 if !host.0.is_null() && IsWindow(host).as_bool() {
                     let _ = SetTimer(host, TIMER_AUTOSAVE, AUTOSAVE_DEBOUNCE_MS, None);
                 }
+            }
+        }
+    }
+}
+
+/// Applies a rich-text formatting toolbar operation to the active in-place editor for `card`,
+/// keeping keyboard focus intact and arming live autosave.
+pub fn apply_format_for_card(card: HWND, op: StickyFormatOp) {
+    let handles = EDITOR.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|s| s.card_hwnd == card).map(|s| (s.host, s.edit)))
+    });
+    if let Some((host, edit)) = handles {
+        unsafe {
+            if !edit.0.is_null() && IsWindow(edit).as_bool() {
+                apply_format_op(edit, op);
+                if !host.0.is_null() && IsWindow(host).as_bool() {
+                    let _ = SetTimer(host, TIMER_AUTOSAVE, AUTOSAVE_DEBOUNCE_MS, None);
+                }
+            }
+        }
+    }
+}
+
+/// Live-recolors the active in-place editor overlay when the user clicks a quick color swatch dot
+/// on the card's bottom bar, without closing the editor or losing cursor position.
+pub fn update_colors_for_card(card: HWND, bg_hex: &str, text_hex: &str) {
+    let bg_f = hex_to_rgba(bg_hex, [0.08, 0.08, 0.09], 1.0);
+    let fg_f = hex_to_rgba(text_hex, [0.95, 0.95, 0.96], 1.0);
+    let dark = 0.299 * bg_f[0] + 0.587 * bg_f[1] + 0.114 * bg_f[2] < 0.54;
+    let bg = rgb_to_colorref([bg_f[0], bg_f[1], bg_f[2]]);
+    let fg = rgb_to_colorref([fg_f[0], fg_f[1], fg_f[2]]);
+    unsafe {
+        let new_brush = CreateSolidBrush(bg);
+        if new_brush.0.is_null() {
+            return;
+        }
+        let updated = EDITOR.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let s = guard.as_mut().filter(|s| s.card_hwnd == card)?;
+            let old_brush = s.brush;
+            s.brush = new_brush;
+            s.bg = bg;
+            s.fg = fg;
+            Some((s.host, s.edit, old_brush))
+        });
+        match updated {
+            Some((host, edit, old_brush)) => {
+                if !old_brush.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(old_brush.0));
+                }
+                if !edit.0.is_null() && IsWindow(edit).as_bool() {
+                    let _ = SetWindowTheme(
+                        edit,
+                        if dark {
+                            w!("DarkMode_Explorer")
+                        } else {
+                            w!("Explorer")
+                        },
+                        PCWSTR::null(),
+                    );
+                    let _ = InvalidateRect(edit, None, true);
+                    let _ = SetFocus(edit);
+                }
+                if !host.0.is_null() && IsWindow(host).as_bool() {
+                    let _ = InvalidateRect(host, None, true);
+                }
+            }
+            None => {
+                let _ = DeleteObject(HGDIOBJ(new_brush.0));
             }
         }
     }
@@ -682,38 +756,16 @@ unsafe extern "system" fn edit_subclass_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_KEYDOWN {
-        let vk = wparam.0 as u32;
-        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-        if vk == VK_RETURN.0 as u32 {
-            if ctrl {
+        match handle_rich_keydown(hwnd, wparam.0 as u32) {
+            RichKeyAction::Commit => {
                 post_commit_close_for_edit(hwnd);
                 return LRESULT(0);
             }
-            if !ime_composing(hwnd) && try_continue_markdown_list(hwnd) {
-                return LRESULT(0);
-            }
-        } else if vk == VK_ESCAPE.0 as u32 {
-            post_commit_close_for_edit(hwnd);
-            return LRESULT(0);
-        } else if ctrl && !ime_composing(hwnd) {
-            if vk == b'B' as u32 && !shift {
-                apply_wrap_shortcut(hwnd, "**");
-                return LRESULT(0);
-            } else if vk == b'I' as u32 && !shift {
-                apply_wrap_shortcut(hwnd, "*");
-                return LRESULT(0);
-            } else if vk == b'T' as u32 && shift {
-                apply_toggle_todo_shortcut(hwnd);
-                return LRESULT(0);
-            }
+            RichKeyAction::Consumed => return LRESULT(0),
+            RichKeyAction::PassThrough => {}
         }
-    } else if msg == WM_CHAR {
-        // Swallow control characters emitted by Ctrl+B (0x02), Ctrl+I (0x09 tab!), Ctrl+Shift+T (0x14).
-        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-        if ctrl && matches!(wparam.0, 0x02 | 0x09 | 0x14) {
-            return LRESULT(0);
-        }
+    } else if msg == WM_CHAR && should_swallow_rich_char(wparam.0) {
+        return LRESULT(0);
     }
     let old = EDITOR.with(|cell| {
         cell.try_borrow()
@@ -748,6 +800,82 @@ unsafe fn post_commit_close_for_edit(edit: HWND) {
 // ---------------------------------------------------------------------------
 // Shared Win32 EDIT helpers (reused by Settings → Notes in-place editor)
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RichKeyAction {
+    Commit,
+    Consumed,
+    PassThrough,
+}
+
+/// Shared keyboard shortcut handler for Markdown/rich-text `EDIT` controls:
+/// `Ctrl+Enter`/`Esc` commit, `Enter` list continuation, `Tab`/`Shift+Tab` 2-space indent,
+/// `Ctrl+B` bold, `Ctrl+I` italic, `Ctrl+Shift+X` strike, `Ctrl+E` code, `Ctrl+K` link,
+/// `Ctrl+Shift+T` checklist toggle.
+pub(crate) unsafe fn handle_rich_keydown(edit: HWND, vk: u32) -> RichKeyAction {
+    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+    if vk == VK_RETURN.0 as u32 {
+        if ctrl {
+            return RichKeyAction::Commit;
+        }
+        if !ime_composing(edit) && try_continue_markdown_list(edit) {
+            return RichKeyAction::Consumed;
+        }
+        return RichKeyAction::PassThrough;
+    }
+    if vk == VK_ESCAPE.0 as u32 {
+        return RichKeyAction::Commit;
+    }
+    if vk == VK_TAB.0 as u32 && !ctrl && !ime_composing(edit) {
+        apply_indent_shortcut(edit, shift);
+        return RichKeyAction::Consumed;
+    }
+    if ctrl && !ime_composing(edit) {
+        if vk == b'B' as u32 && !shift {
+            apply_format_op(edit, StickyFormatOp::Bold);
+            return RichKeyAction::Consumed;
+        } else if vk == b'I' as u32 && !shift {
+            apply_format_op(edit, StickyFormatOp::Italic);
+            return RichKeyAction::Consumed;
+        } else if vk == b'X' as u32 && shift {
+            apply_format_op(edit, StickyFormatOp::Strike);
+            return RichKeyAction::Consumed;
+        } else if vk == b'E' as u32 && !shift {
+            apply_format_op(edit, StickyFormatOp::Code);
+            return RichKeyAction::Consumed;
+        } else if vk == b'K' as u32 && !shift {
+            apply_format_op(edit, StickyFormatOp::Link);
+            return RichKeyAction::Consumed;
+        } else if vk == b'T' as u32 && shift {
+            apply_format_op(edit, StickyFormatOp::Todo);
+            return RichKeyAction::Consumed;
+        }
+    }
+    RichKeyAction::PassThrough
+}
+
+/// Swallows control characters emitted by intercepted rich-text shortcuts and Tab (`0x09`).
+pub(crate) unsafe fn should_swallow_rich_char(ch: usize) -> bool {
+    if ch == 0x09 {
+        return true;
+    }
+    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+    ctrl && matches!(ch, 0x02 | 0x05 | 0x0B | 0x14 | 0x18)
+}
+
+pub(crate) unsafe fn apply_format_op(edit: HWND, op: StickyFormatOp) {
+    match op {
+        StickyFormatOp::Bold => apply_wrap_shortcut(edit, "**"),
+        StickyFormatOp::Italic => apply_wrap_shortcut(edit, "*"),
+        StickyFormatOp::Strike => apply_wrap_shortcut(edit, "~~"),
+        StickyFormatOp::Heading => apply_cycle_heading_shortcut(edit),
+        StickyFormatOp::Bullet => apply_toggle_bullet_shortcut(edit),
+        StickyFormatOp::Todo => apply_toggle_todo_shortcut(edit),
+        StickyFormatOp::Code => apply_wrap_shortcut(edit, "`"),
+        StickyFormatOp::Link => apply_insert_link_shortcut(edit),
+    }
+}
 
 pub(crate) unsafe fn read_edit_text(edit: HWND) -> String {
     let len = SendMessageW(edit, 0x000E, WPARAM(0), LPARAM(0)).0.max(0) as usize;
@@ -837,6 +965,21 @@ pub(crate) unsafe fn apply_toggle_todo_shortcut(edit: HWND) {
     let _ = SetFocus(edit);
 }
 
+pub(crate) unsafe fn apply_toggle_bullet_shortcut(edit: HWND) {
+    let text = read_edit_text(edit);
+    let mut start_u32: u32 = 0;
+    let mut end_u32: u32 = 0;
+    let _ = SendMessageW(
+        edit,
+        EM_GETSEL,
+        WPARAM(&mut start_u32 as *mut u32 as usize),
+        LPARAM(&mut end_u32 as *mut u32 as isize),
+    );
+    let (next, nc) = toggle_bullet_on_current_line(&text, start_u32 as usize);
+    replace_edit_all_undoable(edit, &next, nc, nc);
+    let _ = SetFocus(edit);
+}
+
 pub(crate) unsafe fn apply_cycle_heading_shortcut(edit: HWND) {
     let text = read_edit_text(edit);
     let mut start_u32: u32 = 0;
@@ -849,6 +992,38 @@ pub(crate) unsafe fn apply_cycle_heading_shortcut(edit: HWND) {
     );
     let (next, nc) = cycle_heading_on_current_line(&text, start_u32 as usize);
     replace_edit_all_undoable(edit, &next, nc, nc);
+    let _ = SetFocus(edit);
+}
+
+pub(crate) unsafe fn apply_insert_link_shortcut(edit: HWND) {
+    let text = read_edit_text(edit);
+    let mut start_u32: u32 = 0;
+    let mut end_u32: u32 = 0;
+    let _ = SendMessageW(
+        edit,
+        EM_GETSEL,
+        WPARAM(&mut start_u32 as *mut u32 as usize),
+        LPARAM(&mut end_u32 as *mut u32 as isize),
+    );
+    let (next, ns, ne) = insert_link_markdown(&text, start_u32 as usize, end_u32 as usize);
+    replace_edit_all_undoable(edit, &next, ns, ne);
+    let _ = SetFocus(edit);
+}
+
+pub(crate) unsafe fn apply_indent_shortcut(edit: HWND, outdent: bool) {
+    let text = read_edit_text(edit);
+    let mut start_u32: u32 = 0;
+    let mut end_u32: u32 = 0;
+    let _ = SendMessageW(
+        edit,
+        EM_GETSEL,
+        WPARAM(&mut start_u32 as *mut u32 as usize),
+        LPARAM(&mut end_u32 as *mut u32 as isize),
+    );
+    let (next, nc) = indent_current_line(&text, start_u32 as usize, outdent);
+    if next != text {
+        replace_edit_all_undoable(edit, &next, nc, nc);
+    }
     let _ = SetFocus(edit);
 }
 

@@ -24,8 +24,10 @@ use crate::platform_win::markdown_render::{MdHitTarget, MdRenderOutcome};
 use crate::platform_win::sticky_editor;
 use crate::platform_win::typography::TypographyContext;
 use crate::platform_win::widget_card_view::{
-    calendar_card_hit, draw_alignment_guides, draw_card_sticky, live_data_for, sticky_action_hit,
-    sticky_body_rect_local, CalendarCardHit, CardLiveData, StickyCardAction, StickyRenderOpts,
+    calendar_card_hit, card_close_hit, card_pin_hit, draw_alignment_guides, draw_card_sticky,
+    live_data_for, sticky_action_hit, sticky_body_rect_local, sticky_color_swatch_hit,
+    sticky_format_bar_hit, CalendarCardHit, CardLiveData, StickyCardAction, StickyFormatOp,
+    StickyRenderOpts, STICKY_QUICK_THEMES,
 };
 use clipisland_core::calendar::{
     format_day_key, shift_month, today_local_ymd, PRESET_DAY_TAGS,
@@ -46,8 +48,12 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_LBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
     GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
@@ -89,6 +95,7 @@ const MENU_EDIT_CONTENT: usize = 0x10C;
 const MENU_ADD_TODO: usize = 0x10D;
 const MENU_ADD_CALENDAR: usize = 0x10E;
 const MENU_MANAGE_NOTES: usize = 0x114;
+const MENU_COPY_STICKY: usize = 0x115;
 
 struct WidgetSurface {
     _factory: ID2D1Factory,
@@ -134,6 +141,11 @@ struct WidgetCtx {
     cal_sel_d: u32,
     md_scroll_y: f32,
     md_outcome: MdRenderOutcome,
+    hovered: bool,
+    close_hovered: bool,
+    pin_hovered: bool,
+    fmt_hovered: Option<StickyFormatOp>,
+    tracking_mouse: bool,
 }
 
 struct WidgetEntry {
@@ -402,7 +414,9 @@ impl WidgetCtx {
         let dpi = scale_of(self.hwnd);
         let dpi_changed = (dpi - self.dpi).abs() > 0.001;
         self.dpi = dpi;
+        let mut had_guides = false;
         if self.drag.is_none() {
+            had_guides = self.guide_x.is_some() || self.guide_y.is_some();
             self.guide_x = None;
             self.guide_y = None;
         }
@@ -413,6 +427,11 @@ impl WidgetCtx {
         }
 
         if !want_visible {
+            self.hovered = false;
+            self.close_hovered = false;
+            self.pin_hovered = false;
+            self.fmt_hovered = None;
+            self.tracking_mouse = false;
             sticky_editor::discard_for_card(self.hwnd);
             if self.shown {
                 unsafe {
@@ -426,7 +445,7 @@ impl WidgetCtx {
             return;
         }
 
-        if changed || dpi_changed || old_low != low_power || !self.rendered {
+        if changed || dpi_changed || old_low != low_power || !self.rendered || had_guides {
             self.render();
         }
         if !self.shown {
@@ -548,15 +567,24 @@ impl WidgetCtx {
                 StickyRenderOpts {
                     scroll_y: self.md_scroll_y,
                     editing_in_place,
+                    card_hovered: self.hovered && self.drag.is_none(),
+                    close_hovered: self.close_hovered && self.drag.is_none(),
+                    pin_hovered: self.pin_hovered && self.drag.is_none(),
+                    fmt_hovered: if editing_in_place { self.fmt_hovered } else { None },
                 },
             );
+            let (gx, gy) = if self.drag.is_some() {
+                (self.guide_x, self.guide_y)
+            } else {
+                (None, None)
+            };
             draw_alignment_guides(
                 &rt,
                 &self.cfg,
                 SHADOW_PAD_X,
                 SHADOW_PAD_TOP,
-                self.guide_x,
-                self.guide_y,
+                gx,
+                gy,
             );
             let _ = rt.EndDraw(None, None);
             out
@@ -639,6 +667,11 @@ unsafe fn create_widget(cfg: &DesktopWidgetConfig, low_power: bool, visible: boo
         cal_sel_d: td,
         md_scroll_y: 0.0,
         md_outcome: MdRenderOutcome::default(),
+        hovered: false,
+        close_hovered: false,
+        pin_hovered: false,
+        fmt_hovered: None,
+        tracking_mouse: false,
     });
     let raw = Box::into_raw(ctx);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
@@ -682,9 +715,19 @@ fn cursor_for_hit(lx: f32, ly: f32, ctx: &WidgetCtx) -> PCWSTR {
     } else if top || bottom {
         IDC_SIZENS
     } else if lx >= 0.0 && ly >= 0.0 && lx <= cfg.width as f32 && ly <= cfg.height as f32 {
-        if cfg.kind.is_sticky_note()
-            && (sticky_action_hit(cfg, lx, ly).is_some() || ctx.md_outcome.hit_test(lx, ly).is_some())
-        {
+        let editing = cfg.kind.is_sticky_note() && sticky_editor::is_editing_for(ctx.hwnd);
+        let interactive = if editing {
+            sticky_format_bar_hit(cfg, lx, ly).is_some()
+                || sticky_color_swatch_hit(cfg, lx, ly).is_some()
+                || sticky_action_hit(cfg, lx, ly).is_some()
+        } else {
+            card_close_hit(cfg, lx, ly)
+                || card_pin_hit(cfg, lx, ly)
+                || (cfg.kind.is_sticky_note()
+                    && (sticky_action_hit(cfg, lx, ly).is_some()
+                        || ctx.md_outcome.hit_test(lx, ly).is_some()))
+        };
+        if interactive {
             IDC_HAND
         } else {
             IDC_SIZEALL
@@ -1115,6 +1158,9 @@ fn show_context_menu(hwnd: HWND) {
             MenuEntry::action(MENU_ADD_TODO, "新建待办事项").with_icon(KubaiIcon::ListChecks),
         );
         entries.push(
+            MenuEntry::action(MENU_COPY_STICKY, "复制便签内容").with_icon(KubaiIcon::Clipboard),
+        );
+        entries.push(
             MenuEntry::action(MENU_MANAGE_NOTES, "管理全部便签…").with_icon(KubaiIcon::FileText),
         );
         entries.push(MenuEntry::Separator);
@@ -1163,7 +1209,9 @@ fn show_context_menu(hwnd: HWND) {
     let cmd =
         d2d_menu::show_popup_menu(hwnd, None, island_window::current_ui_dark_mode(), false, &entries);
     if cmd != 0 {
-        if is_sticky && (cmd == MENU_EDIT_CONTENT || cmd == MENU_ADD_TODO) {
+        if is_sticky
+            && (cmd == MENU_EDIT_CONTENT || cmd == MENU_ADD_TODO || cmd == MENU_COPY_STICKY)
+        {
             handle_inline_menu_command(hwnd, cmd);
         } else {
             handle_menu_command(&id, &weather_city, cmd);
@@ -1233,6 +1281,12 @@ fn handle_inline_menu_command(card_hwnd: HWND, cmd: usize) {
                     let body = cfg_snapshot.body;
                     let _ = island_window::update_desktop_widget(&id, move |w| w.body = body);
                 }
+            }
+        }
+        MENU_COPY_STICKY => {
+            let body = unsafe { ctx_mut(card_hwnd) }.map(|ctx| ctx.cfg.body.clone());
+            if let Some(body) = body {
+                let _ = island_window::copy_text_to_clipboard(&body);
             }
         }
         _ => {}
@@ -1310,6 +1364,8 @@ enum LButtonAction {
         line_idx: usize,
     },
     StickyOpenUrl(String),
+    CloseCard(String),
+    TogglePinLayer(String),
 }
 
 enum DblClickAction {
@@ -1334,8 +1390,8 @@ unsafe extern "system" fn widget_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if !ptr.is_null() {
                 let ctx = Box::from_raw(ptr);
-                if let Some(ref surf) = ctx.surface {
-                    let target: ID2D1RenderTarget = surf.surface.rt.clone().into();
+                if let Some(ref surface) = ctx.surface {
+                    let target: ID2D1RenderTarget = surface.surface.rt.clone().into();
                     d2d_kit::release_render_target_brushes(&target);
                 }
                 drop(ctx);
@@ -1369,21 +1425,61 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_LBUTTONDOWN => {
             let is_sticky = ctx_mut(hwnd).is_some_and(|ctx| ctx.cfg.kind.is_sticky_note());
             if is_sticky && sticky_editor::is_editing_for(hwnd) {
-                let hit_action = ctx_mut(hwnd).and_then(|ctx| {
-                    let (lx, ly) = card_local_dip(ctx, lparam);
-                    sticky_action_hit(&ctx.cfg, lx, ly)
-                });
-                match hit_action {
-                    Some(StickyCardAction::AddTodo) => {
+                enum EditBarHit {
+                    Format(StickyFormatOp),
+                    Color(usize),
+                    Action(StickyCardAction),
+                    Outside,
+                }
+                let hit = ctx_mut(hwnd)
+                    .map(|ctx| {
+                        let (lx, ly) = card_local_dip(ctx, lparam);
+                        if let Some(op) = sticky_format_bar_hit(&ctx.cfg, lx, ly) {
+                            EditBarHit::Format(op)
+                        } else if let Some(idx) = sticky_color_swatch_hit(&ctx.cfg, lx, ly) {
+                            EditBarHit::Color(idx)
+                        } else if let Some(act) = sticky_action_hit(&ctx.cfg, lx, ly) {
+                            EditBarHit::Action(act)
+                        } else {
+                            EditBarHit::Outside
+                        }
+                    })
+                    .unwrap_or(EditBarHit::Outside);
+                match hit {
+                    EditBarHit::Format(op) => {
+                        sticky_editor::apply_format_for_card(hwnd, op);
+                        return LRESULT(0);
+                    }
+                    EditBarHit::Color(idx) => {
+                        if let Some(&(_, bg_hex, text_hex, accent_hex)) =
+                            STICKY_QUICK_THEMES.get(idx)
+                        {
+                            let card_id = ctx_mut(hwnd).map(|ctx| {
+                                ctx.cfg.bg_color = bg_hex.to_string();
+                                ctx.cfg.text_color = text_hex.to_string();
+                                ctx.cfg.accent_color = accent_hex.to_string();
+                                ctx.render();
+                                ctx.id.clone()
+                            });
+                            sticky_editor::update_colors_for_card(hwnd, bg_hex, text_hex);
+                            if let Some(cid) = card_id {
+                                island_window::update_sticky_card_colors_live(
+                                    &cid, bg_hex, text_hex, accent_hex,
+                                );
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                    EditBarHit::Action(StickyCardAction::AddTodo) => {
                         sticky_editor::append_todo_for_card(hwnd);
                         return LRESULT(0);
                     }
-                    Some(StickyCardAction::Edit) => {
+                    EditBarHit::Action(StickyCardAction::Edit) => {
                         // Bottom-right button shows "完成" during in-place edit: commit & close cleanly.
                         sticky_editor::finish_for_card(hwnd);
                         return LRESULT(0);
                     }
-                    None => {
+                    EditBarHit::Outside => {
                         // Commit before acquiring `ctx_mut(hwnd)` so nested `desktop_widgets::sync`
                         // can never alias `&mut WidgetCtx`.
                         sticky_editor::finish_for_card(hwnd);
@@ -1391,8 +1487,12 @@ unsafe extern "system" fn widget_wnd_proc(
                 }
             }
             let action = if let Some(ctx) = ctx_mut(hwnd) {
-                if ctx.cfg.kind.is_calendar() {
-                    let (lx, ly) = card_local_dip(ctx, lparam);
+                let (lx, ly) = card_local_dip(ctx, lparam);
+                if card_close_hit(&ctx.cfg, lx, ly) {
+                    LButtonAction::CloseCard(ctx.id.clone())
+                } else if card_pin_hit(&ctx.cfg, lx, ly) {
+                    LButtonAction::TogglePinLayer(ctx.id.clone())
+                } else if ctx.cfg.kind.is_calendar() {
                     if let Some(hit) = calendar_card_hit(&ctx.cfg, ctx.cal_view_year, ctx.cal_view_month, lx, ly) {
                         match hit {
                             CalendarCardHit::PrevMonth => {
@@ -1430,7 +1530,6 @@ unsafe extern "system" fn widget_wnd_proc(
                         LButtonAction::Handled
                     }
                 } else if ctx.cfg.kind.is_sticky_note() {
-                    let (lx, ly) = card_local_dip(ctx, lparam);
                     if let Some(act) = sticky_action_hit(&ctx.cfg, lx, ly) {
                         match act {
                             StickyCardAction::AddTodo => {
@@ -1500,13 +1599,29 @@ unsafe extern "system" fn widget_wnd_proc(
                 LButtonAction::StickyOpenUrl(url) => {
                     let _ = open_url_in_browser(&url);
                 }
+                LButtonAction::CloseCard(id) => {
+                    sticky_editor::finish_for_card(hwnd);
+                    let _ = island_window::update_desktop_widget(&id, |w| {
+                        w.visible = false;
+                    });
+                }
+                LButtonAction::TogglePinLayer(id) => {
+                    let _ = island_window::update_desktop_widget(&id, |w| {
+                        w.layer = match w.layer {
+                            WidgetLayer::TopMost => WidgetLayer::Desktop,
+                            WidgetLayer::Desktop => WidgetLayer::TopMost,
+                        };
+                    });
+                }
             }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
             let action = if let Some(ctx) = ctx_mut(hwnd) {
                 let (lx, ly) = card_local_dip(ctx, lparam);
-                if ctx.cfg.kind.is_calendar() {
+                if card_close_hit(&ctx.cfg, lx, ly) || card_pin_hit(&ctx.cfg, lx, ly) {
+                    DblClickAction::None
+                } else if ctx.cfg.kind.is_calendar() {
                     if let Some(CalendarCardHit::DayCell(y, m, d)) =
                         calendar_card_hit(&ctx.cfg, ctx.cal_view_year, ctx.cal_view_month, lx, ly)
                     {
@@ -1550,9 +1665,69 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let mut need_track = false;
             if let Some(ctx) = ctx_mut(hwnd) {
                 if ctx.drag.is_some() {
-                    update_drag(ctx);
+                    let lbtn_down = (GetKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                    if !lbtn_down {
+                        // Guard against a missed WM_LBUTTONUP / abandoned capture leaving guides stuck.
+                        let _ = end_drag(ctx);
+                    } else {
+                        update_drag(ctx);
+                    }
+                } else {
+                    if !ctx.tracking_mouse {
+                        ctx.tracking_mouse = true;
+                        need_track = true;
+                    }
+                    let (lx, ly) = card_local_dip(ctx, lparam);
+                    let in_card = lx >= 0.0
+                        && ly >= 0.0
+                        && lx <= ctx.cfg.width as f32
+                        && ly <= ctx.cfg.height as f32;
+                    let editing =
+                        ctx.cfg.kind.is_sticky_note() && sticky_editor::is_editing_for(hwnd);
+                    let in_close = in_card && !editing && card_close_hit(&ctx.cfg, lx, ly);
+                    let in_pin = in_card && !editing && card_pin_hit(&ctx.cfg, lx, ly);
+                    let next_fmt = if in_card && editing {
+                        sticky_format_bar_hit(&ctx.cfg, lx, ly)
+                    } else {
+                        None
+                    };
+                    if ctx.hovered != in_card
+                        || ctx.close_hovered != in_close
+                        || ctx.pin_hovered != in_pin
+                        || ctx.fmt_hovered != next_fmt
+                    {
+                        ctx.hovered = in_card;
+                        ctx.close_hovered = in_close;
+                        ctx.pin_hovered = in_pin;
+                        ctx.fmt_hovered = next_fmt;
+                        ctx.render();
+                    }
+                }
+            }
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if let Some(ctx) = ctx_mut(hwnd) {
+                ctx.tracking_mouse = false;
+                if ctx.hovered || ctx.close_hovered || ctx.pin_hovered || ctx.fmt_hovered.is_some()
+                {
+                    ctx.hovered = false;
+                    ctx.close_hovered = false;
+                    ctx.pin_hovered = false;
+                    ctx.fmt_hovered = None;
+                    ctx.render();
                 }
             }
             LRESULT(0)
