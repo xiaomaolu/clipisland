@@ -42,6 +42,17 @@ pub fn release_factory_cache(factory: &ID2D1Factory) {
     });
 }
 
+/// Drops every cached icon geometry/factory reference on the calling thread.
+///
+/// Called on the UI thread immediately before process exit so Direct2D objects are released
+/// while d2d1/dxgi are still fully loaded, instead of from thread-local destructors during
+/// `ExitProcess` (which raises the DXGI 0x87A exception on shutdown).
+pub fn release_thread_caches() {
+    ICON_CACHE.with(|cache| {
+        cache.borrow_mut().clear();
+    });
+}
+
 /// Creates a shared Direct2D stroke style with smooth rounded caps & joins matching
 /// Kubai Icons' Line style (`stroke-linecap="round"`, `stroke-linejoin="round"`).
 pub fn create_round_stroke_style(factory: &ID2D1Factory) -> Option<ID2D1StrokeStyle> {

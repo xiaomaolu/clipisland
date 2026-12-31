@@ -86,6 +86,19 @@ pub fn release_render_target_brushes(rt: &ID2D1RenderTarget) {
     });
 }
 
+/// Drops all thread-local brush and text-format caches on the calling thread.
+///
+/// Must run on the UI thread before process exit; otherwise the COM objects are released by
+/// thread-local destructors during `ExitProcess`, which can crash Direct2D/DXGI (0x87A).
+pub fn release_thread_caches() {
+    BRUSH_POOLS.with(|pools| {
+        pools.borrow_mut().clear();
+    });
+    TEXT_FORMATS.with(|formats| {
+        formats.borrow_mut().clear();
+    });
+}
+
 /// Returns a cached solid-color brush bound to `rt`, avoiding per-frame COM allocations.
 pub unsafe fn cached_brush(
     rt: &ID2D1RenderTarget,

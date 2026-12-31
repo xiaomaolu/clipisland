@@ -459,6 +459,13 @@ thread_local! {
     static LAST_PICKED: RefCell<Option<PopupWindowSnapshot>> = const { RefCell::new(None) };
 }
 
+/// Drops any open popup-picker Direct2D surface on the UI thread before process exit.
+pub fn release_thread_picker() {
+    PICKER.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+}
+
 /// Takes the snapshot captured by the user in the crosshair window picker (`WM_POPUP_PICKED`).
 pub fn take_picked_popup_snapshot() -> Option<PopupWindowSnapshot> {
     LAST_PICKED.with(|slot| slot.borrow_mut().take())

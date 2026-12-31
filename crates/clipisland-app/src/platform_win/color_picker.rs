@@ -112,6 +112,13 @@ thread_local! {
     static PICKER: RefCell<Option<PickerState>> = const { RefCell::new(None) };
 }
 
+/// Drops any open picker's Direct2D resources on the UI thread before process exit.
+pub fn release_thread_state() {
+    PICKER.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+}
+
 fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
