@@ -32,14 +32,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindow,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow,
-    TranslateMessage, IDC_ARROW, MA_ACTIVATE, MSG, SW_SHOW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    ShowWindow, TranslateMessage, GWL_EXSTYLE, IDC_ARROW, MA_ACTIVATE, MSG, SW_SHOW,
     WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCLBUTTONDOWN,
     WM_NCRBUTTONDOWN, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const MENU_CLASS: PCWSTR = w!("ClipIslandD2dPopupMenuWnd");
@@ -450,6 +450,16 @@ pub fn show_popup_menu(
     if entries.is_empty() {
         return 0;
     }
+    // Only one synchronous popup loop may own the thread-local `ACTIVE_MENU` state. A nested
+    // invocation (for example from a click dispatched by the outer loop) must not overwrite it:
+    // doing so orphans the outer topmost window and leaves it impossible to dismiss.
+    let already_open = ACTIVE_MENU.with(|slot| match slot.try_borrow() {
+        Ok(guard) => guard.is_some(),
+        Err(_) => true,
+    });
+    if already_open {
+        return 0;
+    }
     let anchor = screen_pt.unwrap_or_else(|| {
         let mut pt = POINT::default();
         unsafe {
@@ -495,6 +505,18 @@ pub fn show_popup_menu(
         work,
         prefer_above,
     );
+    // Desktop cards and organizer zones are `WS_EX_NOACTIVATE` overlay windows. They must not be
+    // used as the foreground owner: `SetForegroundWindow` rejects them, and the old fallback
+    // attached our input queue to whatever window happened to be foreground. On an idle desktop
+    // that is Explorer, where `SetForegroundWindow` then waits on the shell's activation
+    // processing and can stall both the app and system input. The right-click that opened this
+    // menu already grants our process foreground permission, so activate only the menu itself.
+    let owner_noactivate = if owner.is_invalid() {
+        false
+    } else {
+        let ex_style = unsafe { GetWindowLongPtrW(owner, GWL_EXSTYLE) } as usize;
+        (ex_style & WS_EX_NOACTIVATE.0 as usize) != 0
+    };
 
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -528,42 +550,48 @@ pub fn show_popup_menu(
         }
         disable_dwm_frame(hwnd);
 
-        ACTIVE_MENU.with(|slot| {
-            if let Ok(mut guard) = slot.try_borrow_mut() {
-                *guard = Some(ActiveMenu {
-                    hwnd,
-                    dark,
-                    low_power: false,
-                    scale,
-                    dst_x,
-                    dst_y,
-                    card_w,
-                    card_h,
-                    has_left_gutter,
-                    hover: MenuHit::None,
-                    armed_confirm: None,
-                    selected_id: 0,
-                    tracking_mouse: false,
-                    ready: false,
-                    done: false,
-                    entries: owned,
-                });
-            }
+        let inserted = ACTIVE_MENU.with(|slot| {
+            let Ok(mut guard) = slot.try_borrow_mut() else {
+                return false;
+            };
+            *guard = Some(ActiveMenu {
+                hwnd,
+                dark,
+                low_power: false,
+                scale,
+                dst_x,
+                dst_y,
+                card_w,
+                card_h,
+                has_left_gutter,
+                hover: MenuHit::None,
+                armed_confirm: None,
+                selected_id: 0,
+                tracking_mouse: false,
+                ready: false,
+                done: false,
+                entries: owned,
+            });
+            true
         });
+        if !inserted {
+            let _ = DestroyWindow(hwnd);
+            return 0;
+        }
 
         render_active_menu();
         // Standard tray-menu foreground handshake: make the tray owner foreground first,
         // then show and focus the popup. If the foreground lock still blocks the switch
         // (common when the tray callback arrives from Explorer rather than direct input),
         // temporarily attach to the foreground thread and retry.
-        if !owner.is_invalid() {
+        if !owner.is_invalid() && !owner_noactivate {
             let _ = SetForegroundWindow(owner);
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
-        if GetForegroundWindow() != hwnd {
+        if GetForegroundWindow() != hwnd && !owner_noactivate {
             let fg = GetForegroundWindow();
             if !fg.is_invalid() {
                 let fg_thread = GetWindowThreadProcessId(fg, None);
@@ -623,16 +651,21 @@ pub fn show_popup_menu(
 
         // Release ACTIVE_MENU borrow BEFORE calling DestroyWindow — DestroyWindow synchronously
         // dispatches WM_NCACTIVATE / WM_KILLFOCUS -> close_active_menu -> borrow_mut().
-        let taken = ACTIVE_MENU.with(|slot| slot.try_borrow_mut().ok().and_then(|mut g| g.take()));
-        let result = match taken {
-            Some(m) => {
-                if IsWindow(m.hwnd).as_bool() {
-                    let _ = DestroyWindow(m.hwnd);
-                }
-                m.selected_id
+        let taken = ACTIVE_MENU.with(|slot| {
+            let Ok(mut guard) = slot.try_borrow_mut() else {
+                return None;
+            };
+            if guard.as_ref().is_some_and(|m| m.hwnd == hwnd) {
+                guard.take()
+            } else {
+                None
             }
-            None => 0,
-        };
+        });
+        let result = taken.map(|m| m.selected_id).unwrap_or(0);
+        // Always clean up this invocation's window, even if the thread-local state was lost.
+        if IsWindow(hwnd).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
 
         if let Some(code) = quit_code {
             PostQuitMessage(code);
@@ -1059,7 +1092,9 @@ fn render_active_menu() {
     }
 
     RENDERER.with(|slot| {
-        let mut guard = slot.borrow_mut();
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            return;
+        };
         let Some(ref mut ren) = *guard else {
             return;
         };
@@ -1487,6 +1522,44 @@ unsafe fn draw_vector_checkmark(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_popup_menu_is_rejected_without_overwriting_active_state() {
+        ACTIVE_MENU.with(|slot| {
+            *slot.borrow_mut() = Some(ActiveMenu {
+                hwnd: HWND::default(),
+                dark: false,
+                low_power: false,
+                scale: 1.0,
+                dst_x: 0,
+                dst_y: 0,
+                card_w: 220.0,
+                card_h: 120.0,
+                has_left_gutter: false,
+                hover: MenuHit::None,
+                armed_confirm: None,
+                selected_id: 0,
+                tracking_mouse: false,
+                ready: false,
+                done: false,
+                entries: Vec::new(),
+            });
+        });
+
+        let cmd = show_popup_menu(
+            HWND::default(),
+            None,
+            false,
+            false,
+            &[MenuEntry::action(1, "打开")],
+        );
+        assert_eq!(cmd, 0);
+        let still_active = ACTIVE_MENU.with(|slot| slot.borrow().is_some());
+        assert!(still_active, "nested call must not replace the active menu");
+        ACTIVE_MENU.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
 
     #[test]
     fn prune_separators_strips_leading_trailing_and_consecutive_dividers() {

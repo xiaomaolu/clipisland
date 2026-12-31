@@ -50,9 +50,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
     GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, LoadIconW,
-    MA_NOACTIVATE, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    PostMessageW, MA_NOACTIVATE, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow,
     CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOWNOACTIVATE, WINDOWPOS, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND,
+    SW_SHOWNOACTIVATE, WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
     WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -67,6 +68,9 @@ const WIDGET_CLASS: PCWSTR = w!("ClipIslandDesktopWidgetClass");
 const EDGE_DIP: f32 = 7.0;
 /// Magnetic snapping threshold for desktop card move/resize, in DIPs.
 const SNAP_DIP: f32 = 8.0;
+/// Posted after `WM_RBUTTONUP` returns so the modal popup loop never runs inside the card's
+/// right-button window procedure.
+const WM_APP_WIDGET_CONTEXT_MENU: u32 = WM_APP + 0x21;
 
 const MENU_EDIT: usize = 0x101;
 const MENU_TOGGLE_THROUGH: usize = 0x102;
@@ -1516,6 +1520,13 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_RBUTTONUP => {
             sticky_editor::finish_for_card(hwnd);
+            // Defer the popup: `show_popup_menu` runs its own message loop and performs a
+            // foreground handshake. Entering that synchronously from this callback re-enters the
+            // card's window procedure with activation/focus messages.
+            let _ = PostMessageW(hwnd, WM_APP_WIDGET_CONTEXT_MENU, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        WM_APP_WIDGET_CONTEXT_MENU => {
             show_context_menu(hwnd);
             LRESULT(0)
         }
