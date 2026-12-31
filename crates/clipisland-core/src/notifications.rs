@@ -609,11 +609,14 @@ pub fn parse_window_attention_summary(app_name: &str, window_title: &str) -> (St
     let mut cleaned = t.as_str();
     for sep in [" - ", " — ", " – ", " | "] {
         let suffix = format!("{sep}{app_name}");
-        if cleaned.len() > suffix.len()
-            && cleaned[cleaned.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
-        {
-            cleaned = cleaned[..cleaned.len() - suffix.len()].trim();
-            break;
+        if cleaned.len() > suffix.len() {
+            let cut = cleaned.len() - suffix.len();
+            // Window titles are arbitrary UTF-8 (Explorer can include U+200B). Never slice by
+            // byte length without first proving the cut is on a character boundary.
+            if cleaned.is_char_boundary(cut) && cleaned[cut..].eq_ignore_ascii_case(&suffix) {
+                cleaned = cleaned[..cut].trim();
+                break;
+            }
         }
     }
     // Also strip leading app name if remaining is pure unread badge like "Telegram (5)" -> "(5)"
@@ -1755,5 +1758,18 @@ mod tests {
         assert_eq!(feed.items().len(), 1);
         assert_eq!(feed.items()[0].app_name, "微信");
         assert!(!feed.prune_disallowed_apps(|app| !app.eq_ignore_ascii_case("chrome")));
+    }
+
+    #[test]
+    fn window_attention_summary_is_utf8_safe_with_zero_width_space() {
+        // Regression: a shell-attention window title can contain a zero-width space. The old
+        // byte-length suffix check sliced at byte 86, inside the 3-byte U+200B character.
+        let title = format!("{}\u{200b}{}", "a".repeat(85), "a".repeat(4));
+        let (headline, body) = parse_window_attention_summary("App", &title);
+        assert_eq!(headline, title);
+        assert!(body.contains("App"));
+
+        let (headline, _) = parse_window_attention_summary("App", "Hello - App");
+        assert_eq!(headline, "Hello");
     }
 }
