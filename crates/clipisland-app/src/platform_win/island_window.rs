@@ -3349,22 +3349,8 @@ fn run_clipboard_context_menu_deferred(idx: usize, anchor: Option<POINT>) {
         latest_note.map(|(id, _)| id)
     };
     if selected_cmd == CMD_NOTE_TODO && todo_lines >= 2 {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            MessageBoxW, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST,
-        };
         let (total, preview) = notes::format_todo_confirm_preview(&todo_converted, 8);
-        let msg = format!("将按行拆分为 {total} 条待办并新建便签：\n\n{preview}\n\n确认创建？");
-        let text_w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
-        let cap_w: Vec<u16> = "转为待办便签".encode_utf16().chain(std::iter::once(0)).collect();
-        let res = unsafe {
-            MessageBoxW(
-                hwnd,
-                PCWSTR(text_w.as_ptr()),
-                PCWSTR(cap_w.as_ptr()),
-                MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
-            )
-        };
-        if res != IDOK {
+        if !capture::confirm_todo_split(total, &preview) {
             return;
         }
     }

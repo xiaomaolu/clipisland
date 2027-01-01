@@ -71,7 +71,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, ICON_BIG,
     ICON_SMALL, IDC_ARROW, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
-    WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WINDOW_EX_STYLE, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_CAPTION,
     WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
@@ -2228,21 +2229,66 @@ fn push_config_update(st: &mut SettingsState) {
 
 // The native edit keeps Chinese IME composition, selection and clipboard shortcuts intact.
 mod settings_find {
-    use super::{SettingsTab, ALL_TABS_ORDERED};
-    use windows::core::w;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, HFONT};
+    use super::{
+        c, compute_settings_layout, draw_str, mk_brush, resolve_dark, SettingsTab, ALL_TABS_ORDERED,
+        SETTINGS_WIN,
+    };
+    use crate::kubai_icons::KubaiIcon;
+    use crate::platform_win::{d2d_kit, icons, sticky_editor, typography::TypographyContext};
+    use crate::ui_model::{ThemePalette, UiRadius};
+    use windows::core::{w, PCWSTR};
+    use windows::Foundation::Numerics::Matrix3x2;
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+        D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    };
+    use windows::Win32::Graphics::DirectWrite::{
+        IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, GetDC,
+        InvalidateRect, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL};
+    use windows::Win32::UI::Controls::{
+        SetWindowTheme, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE,
+    };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    };
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem,
+        GetDlgItemTextW, GetParent, GetWindowLongPtrW, GetWindowTextLengthW, IsWindow, LoadCursorW,
+        PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowPos,
+        SetWindowTextW, ShowWindow, EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA,
+        HMENU, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR,
+        WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WS_CHILD,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
+    };
 
-    pub const EDIT: i32 = 9071;
-    pub const LIST: i32 = 9072;
+    const FIND_CLASS: PCWSTR = w!("ClipIslandSettingsFindClass");
+    const EDIT: i32 = 9071;
     pub const PICK: u32 = WM_APP + 910;
     pub const CLOSE: u32 = WM_APP + 911;
+
+    const POPUP_W: f32 = 286.0;
+    const PAD: f32 = 10.0;
+    const SEARCH_H: f32 = 32.0;
+    const DIVIDER_Y: f32 = 48.0;
+    const LIST_TOP: f32 = 54.0;
+    const ROW_H: f32 = 33.0;
+    const MAX_VISIBLE_ROWS: usize = 7;
+    const FOOTER_PAD: f32 = 8.0;
 
     fn keywords(tab: SettingsTab) -> &'static str {
         use SettingsTab::*;
@@ -2263,12 +2309,26 @@ mod settings_find {
         }
     }
 
+    fn group_label(tab: SettingsTab) -> &'static str {
+        use SettingsTab::*;
+        match tab {
+            Appearance | Trigger | Shortcuts => "基础设置",
+            DesktopWidgets | Notes | DesktopZones | FileSearch | Notifications | PopupBlocker => {
+                "桌面与效率"
+            }
+            Storage | Privacy | Perf | About => "系统与存储",
+        }
+    }
+
     fn matches(query: &str) -> Vec<SettingsTab> {
         let query = query.trim().to_lowercase();
-        let mut tabs: Vec<_> = ALL_TABS_ORDERED.into_iter().filter(|&tab| {
-            let haystack = format!("{} {}", tab.label(), keywords(tab)).to_lowercase();
-            query.split_whitespace().all(|term| haystack.contains(term))
-        }).collect();
+        let mut tabs: Vec<_> = ALL_TABS_ORDERED
+            .into_iter()
+            .filter(|&tab| {
+                let haystack = format!("{} {}", tab.label(), keywords(tab)).to_lowercase();
+                query.split_whitespace().all(|term| haystack.contains(term))
+            })
+            .collect();
         tabs.sort_by_key(|tab| !tab.label().to_lowercase().contains(&query));
         tabs
     }
@@ -2280,59 +2340,258 @@ mod settings_find {
         assert!(matches("no-such-setting").is_empty());
     }
 
-    unsafe fn results(hwnd: HWND) -> Vec<SettingsTab> {
+    struct FindD2d {
+        _factory: ID2D1Factory,
+        rt: ID2D1HwndRenderTarget,
+        font_title: IDWriteTextFormat,
+        font_small: IDWriteTextFormat,
+        round_stroke: Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
+    }
+
+    struct FindState {
+        owner_hwnd: HWND,
+        dark: bool,
+        scale: f32,
+        width_dip: f32,
+        height_dip: f32,
+        font: HFONT,
+        field_brush: HBRUSH,
+        query: String,
+        results: Vec<SettingsTab>,
+        selected_idx: usize,
+        hover_idx: Option<usize>,
+        hover_clear: bool,
+        hover_search: bool,
+        scroll: usize,
+        tracking_mouse: bool,
+        closing: bool,
+        picked_tab: Option<SettingsTab>,
+        d2d: Option<FindD2d>,
+    }
+
+    std::thread_local! {
+        static FIND_HWND: std::cell::RefCell<Option<HWND>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn state(hwnd: HWND) -> Option<&'static FindState> {
+        unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const FindState;
+            if ptr.is_null() {
+                None
+            } else {
+                Some(&*ptr)
+            }
+        }
+    }
+
+    fn state_mut(hwnd: HWND) -> Option<&'static mut FindState> {
+        unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FindState;
+            if ptr.is_null() {
+                None
+            } else {
+                Some(&mut *ptr)
+            }
+        }
+    }
+
+    fn search_bg_rgb(dark: bool) -> [f32; 3] {
+        if dark {
+            [0.145, 0.155, 0.178]
+        } else {
+            [0.955, 0.962, 0.975]
+        }
+    }
+
+    fn rgb_to_colorref(rgb: [f32; 3]) -> COLORREF {
+        let r = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let g = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let b = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+        COLORREF(r | (g << 8) | (b << 16))
+    }
+
+    fn popup_height_dip(results_len: usize) -> f32 {
+        let vis_rows = results_len.clamp(1, MAX_VISIBLE_ROWS) as f32;
+        LIST_TOP + vis_rows * ROW_H + FOOTER_PAD
+    }
+
+    unsafe fn init_find_d2d(hwnd: HWND) -> windows::core::Result<FindD2d> {
+        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let typo = TypographyContext::shared()?;
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let rt = factory.CreateHwndRenderTarget(
+            &D2D1_RENDER_TARGET_PROPERTIES::default(),
+            &D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: (rc.right - rc.left).max(1) as u32,
+                    height: (rc.bottom - rc.top).max(1) as u32,
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+            },
+        )?;
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi > 0 {
+            rt.SetDpi(dpi as f32, dpi as f32);
+        }
+        let mk = |size: f32, weight| -> windows::core::Result<IDWriteTextFormat> {
+            let f = typo.create_ui_format(weight, size)?;
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            typo.apply_ellipsis_trimming(&f);
+            Ok(f)
+        };
+        let font_title = mk(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let font_small = mk(11.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let round_stroke = icons::create_round_stroke_style(&factory);
+        Ok(FindD2d {
+            _factory: factory,
+            rt,
+            font_title,
+            font_small,
+            round_stroke,
+        })
+    }
+
+    unsafe fn sync_popup_height_if_changed(hwnd: HWND) {
+        let resize_info = state_mut(hwnd).and_then(|st| {
+            let h_dip = popup_height_dip(st.results.len());
+            if (h_dip - st.height_dip).abs() <= 0.5 {
+                return None;
+            }
+            st.height_dip = h_dip;
+            Some((st.scale, st.width_dip, h_dip))
+        });
+        let Some((scale, w_dip, h_dip)) = resize_info else {
+            return;
+        };
+        let px = |dip: f32| (dip * scale).round() as i32;
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            px(10.0),
+            px(10.0),
+            px(w_dip),
+            px(h_dip),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        if let Some(st) = state(hwnd) {
+            if let Some(ref d2d) = st.d2d {
+                let _ = d2d.rt.Resize(&D2D_SIZE_U {
+                    width: px(w_dip).max(1) as u32,
+                    height: px(h_dip).max(1) as u32,
+                });
+            }
+        }
+    }
+
+    unsafe fn refresh(hwnd: HWND) {
+        if state(hwnd).is_none_or(|st| st.closing) {
+            return;
+        }
         let mut buf = [0u16; 81];
         let n = GetDlgItemTextW(hwnd, EDIT, &mut buf);
-        matches(&String::from_utf16_lossy(&buf[..n as usize]))
-    }
-
-    pub unsafe fn refresh(hwnd: HWND) {
-        let Ok(list) = GetDlgItem(hwnd, LIST) else {return};
-        let tabs = results(hwnd);
-        let _ = SendMessageW(list, WM_SETREDRAW, WPARAM(0), LPARAM(0));
-        let _ = SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-        let append = |s: &str| {
-            let label: Vec<_> = s.encode_utf16().chain(Some(0)).collect();
-            let _ = SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(label.as_ptr() as isize));
-        };
-        for tab in &tabs { append(tab.label()); }
-        if tabs.is_empty() {
-            append("未找到设置，请换个关键词");
-        } else {
-            let _ = SendMessageW(list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+        let query = String::from_utf16_lossy(&buf[..n as usize]);
+        let next_results = matches(&query);
+        if let Some(st) = state_mut(hwnd) {
+            st.query = query;
+            st.results = next_results;
+            st.selected_idx = 0;
+            st.scroll = 0;
+            st.hover_idx = None;
         }
-        let _ = SendMessageW(list, WM_SETREDRAW, WPARAM(1), LPARAM(0));
-        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(list, None, true);
+        sync_popup_height_if_changed(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
     }
 
-    pub unsafe fn selected(hwnd: HWND) -> Option<SettingsTab> {
-        let list = GetDlgItem(hwnd, LIST).ok()?;
-        let pos = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-        results(hwnd).get(pos as usize).copied()
+    pub unsafe fn selected(owner_hwnd: HWND) -> Option<SettingsTab> {
+        let find_hwnd = FIND_HWND.with(|s| s.try_borrow().ok().and_then(|g| *g))?;
+        if !IsWindow(find_hwnd).as_bool() {
+            return None;
+        }
+        let st = state(find_hwnd)?;
+        if st.owner_hwnd != owner_hwnd {
+            return None;
+        }
+        st.picked_tab.or_else(|| st.results.get(st.selected_idx).copied())
     }
 
-    pub unsafe fn close(hwnd: HWND) {
-        let Ok(edit) = GetDlgItem(hwnd, EDIT) else { return };
-        let font = SendMessageW(edit, WM_GETFONT, WPARAM(0), LPARAM(0)).0;
-        if let Ok(list) = GetDlgItem(hwnd, LIST) { let _ = DestroyWindow(list); }
-        let _ = DestroyWindow(edit);
-        if font != 0 { let _ = DeleteObject(HFONT(font as *mut _)); }
+    pub unsafe fn close(owner_hwnd: HWND) {
+        let find_hwnd = FIND_HWND.with(|s| {
+            let Ok(mut guard) = s.try_borrow_mut() else {
+                return None;
+            };
+            let fh = (*guard)?;
+            if !IsWindow(fh).as_bool() || state(fh).is_some_and(|st| st.owner_hwnd == owner_hwnd) {
+                *guard = None;
+                Some(fh)
+            } else {
+                None
+            }
+        });
+        if let Some(fh) = find_hwnd {
+            if IsWindow(fh).as_bool() {
+                if let Some(st) = state_mut(fh) {
+                    st.closing = true;
+                }
+                if let Ok(edit) = GetDlgItem(fh, EDIT) {
+                    let _ = RemoveWindowSubclass(edit, Some(edit_proc), 1);
+                }
+                let _ = DestroyWindow(fh);
+            }
+        }
     }
 
-    unsafe extern "system" fn edit_proc(edit: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, owner: usize) -> LRESULT {
-        let hwnd = HWND(owner as *mut _);
+    unsafe extern "system" fn edit_proc(
+        edit: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        _: usize,
+        find_hwnd_raw: usize,
+    ) -> LRESULT {
+        let find_hwnd = HWND(find_hwnd_raw as *mut _);
         if msg == WM_KEYDOWN {
             match wp.0 {
-                13 | 27 => {
-                    let _ = PostMessageW(hwnd, if wp.0 == 13 { PICK } else { CLOSE }, WPARAM(0), LPARAM(0));
+                13 => {
+                    if let Some(st) = state_mut(find_hwnd) {
+                        if !st.closing {
+                            st.picked_tab = st.results.get(st.selected_idx).copied();
+                            if st.picked_tab.is_some() {
+                                st.closing = true;
+                                let _ = PostMessageW(st.owner_hwnd, PICK, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                27 => {
+                    if let Some(st) = state_mut(find_hwnd) {
+                        if !st.closing {
+                            st.closing = true;
+                            let _ = PostMessageW(st.owner_hwnd, CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
                     return LRESULT(0);
                 }
                 38 | 40 => {
-                    if let Ok(list) = GetDlgItem(hwnd, LIST) {
-                        let current = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                        let next = current + if wp.0 == 38 {-1} else {1};
-                        if next >= 0 {
-                            let _ = SendMessageW(list, LB_SETCURSEL, WPARAM(next as usize), LPARAM(0));
+                    if let Some(st) = state_mut(find_hwnd) {
+                        let len = st.results.len();
+                        if len > 0 {
+                            if wp.0 == 38 {
+                                st.selected_idx = st.selected_idx.saturating_sub(1);
+                                if st.selected_idx < st.scroll {
+                                    st.scroll = st.selected_idx;
+                                }
+                            } else {
+                                st.selected_idx = (st.selected_idx + 1).min(len - 1);
+                                if st.selected_idx >= st.scroll + MAX_VISIBLE_ROWS {
+                                    st.scroll = st.selected_idx + 1 - MAX_VISIBLE_ROWS;
+                                }
+                            }
+                            let _ = InvalidateRect(find_hwnd, None, false);
                         }
                     }
                     return LRESULT(0);
@@ -2340,35 +2599,714 @@ mod settings_find {
                 _ => {}
             }
         }
-        if msg == WM_CHAR && matches!(wp.0, 13 | 27) {return LRESULT(0)}
-        DefSubclassProc(edit, msg, wp, lp)
+        if msg == WM_CHAR && matches!(wp.0, 13 | 27) {
+            return LRESULT(0);
+        }
+        let res = DefSubclassProc(edit, msg, wp, lp);
+        if msg == WM_PAINT
+            && GetWindowTextLengthW(edit) == 0
+            && !sticky_editor::ime_composing(edit)
+        {
+            if let Some(st) = state(find_hwnd) {
+                let hdc = GetDC(edit);
+                if !hdc.0.is_null() {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(edit, &mut rc);
+                    rc.left += 2;
+                    let old_font = SelectObject(hdc, st.font);
+                    let _ = SetBkMode(hdc, TRANSPARENT);
+                    let pal = if st.dark {
+                        ThemePalette::DARK
+                    } else {
+                        ThemePalette::LIGHT
+                    };
+                    let _ = SetTextColor(
+                        hdc,
+                        rgb_to_colorref([pal.ink_muted[0], pal.ink_muted[1], pal.ink_muted[2]]),
+                    );
+                    let mut cue: Vec<u16> = "搜索设置，回车打开".encode_utf16().collect();
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut cue,
+                        &mut rc,
+                        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                    let _ = SelectObject(hdc, old_font);
+                    let _ = ReleaseDC(edit, hdc);
+                }
+            }
+        }
+        res
     }
 
-    pub unsafe fn open(hwnd: HWND) {
-        if let Ok(edit) = GetDlgItem(hwnd, EDIT) {
+    unsafe fn paint_find(st: &FindState) -> bool {
+        let Some(ref d2d) = st.d2d else {
+            return false;
+        };
+        let rt = &d2d.rt;
+        let sz = rt.GetSize();
+        let w = sz.width.max(1.0);
+        let h = sz.height.max(1.0);
+        let pal = if st.dark {
+            ThemePalette::DARK
+        } else {
+            ThemePalette::LIGHT
+        };
+
+        rt.BeginDraw();
+        rt.SetTransform(&Matrix3x2::identity());
+        let bg_col = if st.dark {
+            [0.105, 0.112, 0.130, 1.0]
+        } else {
+            [0.992, 0.994, 0.998, 1.0]
+        };
+        rt.Clear(Some(&c(bg_col)));
+
+        let Some(b_ink1) = mk_brush(rt, pal.ink_primary) else {
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
+        };
+        let Some(b_ink2) = mk_brush(rt, pal.ink_secondary) else {
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
+        };
+        let Some(b_ink3) = mk_brush(rt, pal.ink_muted) else {
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
+        };
+        let Some(b_hair) = mk_brush(rt, pal.hairline) else {
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
+        };
+        let Some(b_accent) = mk_brush(rt, pal.accent) else {
+            return d2d_kit::is_device_lost(&rt.EndDraw(None, None));
+        };
+
+        // Outer border
+        let outer_border = if st.dark {
+            [1.0, 1.0, 1.0, 0.16]
+        } else {
+            [0.059, 0.090, 0.165, 0.15]
+        };
+        if let Some(b_ob) = mk_brush(rt, outer_border) {
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.5,
+                        top: 0.5,
+                        right: w - 0.5,
+                        bottom: h - 0.5,
+                    },
+                    radiusX: UiRadius::CARD,
+                    radiusY: UiRadius::CARD,
+                },
+                &b_ob,
+                1.0,
+                None,
+            );
+        }
+
+        // Search input box
+        let s_rect = D2D_RECT_F {
+            left: PAD,
+            top: PAD,
+            right: w - PAD,
+            bottom: PAD + SEARCH_H,
+        };
+        let s_rr = D2D1_ROUNDED_RECT {
+            rect: s_rect,
+            radiusX: UiRadius::CONTROL,
+            radiusY: UiRadius::CONTROL,
+        };
+        let [sr, sg, sb] = search_bg_rgb(st.dark);
+        if let Some(b_sbg) = mk_brush(rt, [sr, sg, sb, 1.0]) {
+            rt.FillRoundedRectangle(&s_rr, &b_sbg);
+        }
+        if let Some(b_sb) = mk_brush(rt, [pal.accent[0], pal.accent[1], pal.accent[2], 0.72]) {
+            rt.DrawRoundedRectangle(&s_rr, &b_sb, 1.2, None);
+        }
+        let rt_base: ID2D1RenderTarget = rt.clone().into();
+        icons::draw_kubai_icon(
+            &rt_base,
+            KubaiIcon::Search,
+            PAD + 9.0,
+            PAD + 9.0,
+            14.0,
+            &b_ink2,
+            d2d.round_stroke.as_ref(),
+            false,
+        );
+        if !st.query.is_empty() {
+            let clr_brush = if st.hover_clear { &b_ink1 } else { &b_ink3 };
+            icons::draw_kubai_icon(
+                &rt_base,
+                KubaiIcon::Close,
+                w - PAD - 20.0,
+                PAD + 9.5,
+                13.0,
+                clr_brush,
+                d2d.round_stroke.as_ref(),
+                false,
+            );
+        }
+
+        // Hairline divider
+        rt.DrawLine(
+            D2D_POINT_2F { x: PAD, y: DIVIDER_Y },
+            D2D_POINT_2F {
+                x: w - PAD,
+                y: DIVIDER_Y,
+            },
+            &b_hair,
+            1.0,
+            None,
+        );
+
+        // Results list
+        if st.results.is_empty() {
+            draw_str(
+                rt,
+                &d2d.font_small,
+                "未找到匹配设置，请换个关键词",
+                D2D_RECT_F {
+                    left: PAD + 8.0,
+                    top: LIST_TOP,
+                    right: w - PAD - 8.0,
+                    bottom: LIST_TOP + ROW_H,
+                },
+                &b_ink3,
+            );
+        } else {
+            let need_sb = st.results.len() > MAX_VISIBLE_ROWS;
+            let row_r = w - PAD - if need_sb { 7.0 } else { 0.0 };
+            let end = (st.scroll + MAX_VISIBLE_ROWS).min(st.results.len());
+            for (vis_i, &tab) in st.results[st.scroll..end].iter().enumerate() {
+                let actual_idx = st.scroll + vis_i;
+                let rt_top = LIST_TOP + vis_i as f32 * ROW_H;
+                let row_rect = D2D_RECT_F {
+                    left: PAD,
+                    top: rt_top + 1.5,
+                    right: row_r,
+                    bottom: rt_top + ROW_H - 1.5,
+                };
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: row_rect,
+                    radiusX: UiRadius::CONTROL,
+                    radiusY: UiRadius::CONTROL,
+                };
+                let selected = actual_idx == st.selected_idx;
+                let hovered = st.hover_idx == Some(actual_idx);
+                if selected {
+                    if let Some(b_sel) = mk_brush(
+                        rt,
+                        [
+                            pal.accent[0],
+                            pal.accent[1],
+                            pal.accent[2],
+                            if st.dark { 0.18 } else { 0.12 },
+                        ],
+                    ) {
+                        rt.FillRoundedRectangle(&rr, &b_sel);
+                    }
+                    if let Some(b_sb) =
+                        mk_brush(rt, [pal.accent[0], pal.accent[1], pal.accent[2], 0.45])
+                    {
+                        rt.DrawRoundedRectangle(&rr, &b_sb, 1.0, None);
+                    }
+                } else if hovered {
+                    if let Some(b_hov) = mk_brush(rt, pal.row_hover) {
+                        rt.FillRoundedRectangle(&rr, &b_hov);
+                    }
+                }
+
+                icons::draw_kubai_icon(
+                    &rt_base,
+                    tab.icon(),
+                    row_rect.left + 9.0,
+                    row_rect.top + 8.0,
+                    14.0,
+                    if selected { &b_accent } else { &b_ink2 },
+                    d2d.round_stroke.as_ref(),
+                    false,
+                );
+                draw_str(
+                    rt,
+                    &d2d.font_title,
+                    tab.label(),
+                    D2D_RECT_F {
+                        left: row_rect.left + 30.0,
+                        top: row_rect.top,
+                        right: row_rect.right - 72.0,
+                        bottom: row_rect.bottom,
+                    },
+                    &b_ink1,
+                );
+                let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                draw_str(
+                    rt,
+                    &d2d.font_small,
+                    group_label(tab),
+                    D2D_RECT_F {
+                        left: row_rect.right - 72.0,
+                        top: row_rect.top,
+                        right: row_rect.right - 8.0,
+                        bottom: row_rect.bottom,
+                    },
+                    &b_ink3,
+                );
+                let _ = d2d.font_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+
+            if need_sb {
+                let track_top = LIST_TOP + 2.0;
+                let track_h = (MAX_VISIBLE_ROWS as f32 * ROW_H - 4.0).max(24.0);
+                let total = st.results.len() as f32;
+                let thumb_h =
+                    ((MAX_VISIBLE_ROWS as f32 / total) * track_h).clamp(20.0, track_h * 0.8);
+                let max_s = (st.results.len() - MAX_VISIBLE_ROWS) as f32;
+                let frac = (st.scroll as f32 / max_s.max(1.0)).clamp(0.0, 1.0);
+                let thumb_y = track_top + frac * (track_h - thumb_h);
+                let thumb_rgba = if st.dark {
+                    [1.0, 1.0, 1.0, 0.24]
+                } else {
+                    [0.06, 0.09, 0.16, 0.20]
+                };
+                if let Some(b_thumb) = mk_brush(rt, thumb_rgba) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: w - 6.5,
+                                top: thumb_y,
+                                right: w - 3.0,
+                                bottom: thumb_y + thumb_h,
+                            },
+                            radiusX: 1.75,
+                            radiusY: 1.75,
+                        },
+                        &b_thumb,
+                    );
+                }
+            }
+        }
+
+        d2d_kit::is_device_lost(&rt.EndDraw(None, None))
+    }
+
+    unsafe extern "system" fn find_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let mut need_recreate = false;
+                if let Some(st) = state(hwnd) {
+                    if paint_find(st) {
+                        need_recreate = true;
+                    }
+                }
+                let _ = EndPaint(hwnd, &ps);
+                if need_recreate {
+                    if let Some(st) = state_mut(hwnd) {
+                        if let Some(old) = st.d2d.take() {
+                            let target: ID2D1RenderTarget = old.rt.clone().into();
+                            d2d_kit::release_render_target_brushes(&target);
+                            icons::release_factory_cache(&old._factory);
+                        }
+                        st.d2d = init_find_d2d(hwnd).ok();
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT => {
+                if let Some(st) = state(hwnd) {
+                    let hdc = HDC(wparam.0 as *mut _);
+                    let pal = if st.dark {
+                        ThemePalette::DARK
+                    } else {
+                        ThemePalette::LIGHT
+                    };
+                    let _ = SetBkColor(hdc, rgb_to_colorref(search_bg_rgb(st.dark)));
+                    let _ = SetTextColor(
+                        hdc,
+                        rgb_to_colorref([
+                            pal.ink_primary[0],
+                            pal.ink_primary[1],
+                            pal.ink_primary[2],
+                        ]),
+                    );
+                    return LRESULT(st.field_brush.0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if id == EDIT && code == EN_CHANGE {
+                    refresh(hwnd);
+                } else if id == EDIT && code == EN_KILLFOCUS {
+                    let focused = GetFocus();
+                    let edit = GetDlgItem(hwnd, EDIT).unwrap_or_default();
+                    let stayed_inside = focused == hwnd || focused == edit;
+                    if !stayed_inside {
+                        if let Some(st) = state_mut(hwnd) {
+                            if !st.closing && st.picked_tab.is_none() {
+                                st.closing = true;
+                                let _ = PostMessageW(st.owner_hwnd, CLOSE, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let mut need_track = false;
+                let mut dirty = false;
+                if let Some(st) = state_mut(hwnd) {
+                    if !st.tracking_mouse {
+                        st.tracking_mouse = true;
+                        need_track = true;
+                    }
+                    let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
+                    let next_clear = !st.query.is_empty()
+                        && x >= st.width_dip - PAD - 26.0
+                        && x <= st.width_dip - PAD
+                        && y >= PAD
+                        && y <= PAD + SEARCH_H;
+                    let next_search = !next_clear
+                        && x >= PAD
+                        && x <= st.width_dip - PAD
+                        && y >= PAD
+                        && y <= PAD + SEARCH_H;
+                    let next_row = if y >= LIST_TOP && x >= PAD && x <= st.width_dip - PAD {
+                        let rel = ((y - LIST_TOP) / ROW_H).floor() as isize;
+                        if rel >= 0 && (rel as usize) < MAX_VISIBLE_ROWS {
+                            let idx = st.scroll + rel as usize;
+                            if idx < st.results.len() {
+                                Some(idx)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if st.hover_clear != next_clear
+                        || st.hover_search != next_search
+                        || st.hover_idx != next_row
+                    {
+                        st.hover_clear = next_clear;
+                        st.hover_search = next_search;
+                        st.hover_idx = next_row;
+                        dirty = true;
+                    }
+                }
+                if need_track {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                if dirty {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                if let Some(st) = state_mut(hwnd) {
+                    st.tracking_mouse = false;
+                    if st.hover_idx.is_some() || st.hover_clear || st.hover_search {
+                        st.hover_idx = None;
+                        st.hover_clear = false;
+                        st.hover_search = false;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                let hit_child = (lparam.0 & 0xFFFF) as u16;
+                if hit_child == 1 {
+                    let cur_id = state(hwnd)
+                        .map(|st| {
+                            if st.hover_clear || st.hover_idx.is_some() {
+                                IDC_HAND
+                            } else if st.hover_search {
+                                IDC_IBEAM
+                            } else {
+                                IDC_ARROW
+                            }
+                        })
+                        .unwrap_or(IDC_ARROW);
+                    if let Ok(cur) = LoadCursorW(None, cur_id) {
+                        SetCursor(cur);
+                        return LRESULT(1);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                if let Some(st) = state_mut(hwnd) {
+                    let max_s = st.results.len().saturating_sub(MAX_VISIBLE_ROWS);
+                    if max_s > 0 {
+                        let next = if delta > 0 {
+                            st.scroll.saturating_sub(1)
+                        } else {
+                            (st.scroll + 1).min(max_s)
+                        };
+                        if next != st.scroll {
+                            st.scroll = next;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let mut clear_query = false;
+                let mut focus_edit = false;
+                let mut pick_owner = None;
+                if let Some(st) = state_mut(hwnd) {
+                    if st.closing {
+                        return LRESULT(0);
+                    }
+                    let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
+                    if !st.query.is_empty()
+                        && x >= st.width_dip - PAD - 26.0
+                        && x <= st.width_dip - PAD
+                        && y >= PAD
+                        && y <= PAD + SEARCH_H
+                    {
+                        clear_query = true;
+                        focus_edit = true;
+                    } else if x >= PAD
+                        && x <= st.width_dip - PAD
+                        && y >= PAD
+                        && y <= PAD + SEARCH_H
+                    {
+                        focus_edit = true;
+                    } else if y >= LIST_TOP && x >= PAD && x <= st.width_dip - PAD {
+                        let rel = ((y - LIST_TOP) / ROW_H).floor() as isize;
+                        if rel >= 0 && (rel as usize) < MAX_VISIBLE_ROWS {
+                            let idx = st.scroll + rel as usize;
+                            if let Some(&tab) = st.results.get(idx) {
+                                st.selected_idx = idx;
+                                st.picked_tab = Some(tab);
+                                st.closing = true;
+                                pick_owner = Some(st.owner_hwnd);
+                            }
+                        }
+                    }
+                }
+                if clear_query {
+                    if let Ok(edit) = GetDlgItem(hwnd, EDIT) {
+                        let _ = SetWindowTextW(edit, w!(""));
+                    }
+                }
+                if focus_edit {
+                    if let Ok(edit) = GetDlgItem(hwnd, EDIT) {
+                        let _ = SetFocus(edit);
+                    }
+                }
+                if let Some(owner) = pick_owner {
+                    let _ = PostMessageW(owner, PICK, WPARAM(0), LPARAM(0));
+                }
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                if let Ok(edit) = GetDlgItem(hwnd, EDIT) {
+                    let _ = RemoveWindowSubclass(edit, Some(edit_proc), 1);
+                }
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FindState;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if !ptr.is_null() {
+                    let st = Box::from_raw(ptr);
+                    if let Some(ref d2d) = st.d2d {
+                        let target: ID2D1RenderTarget = d2d.rt.clone().into();
+                        d2d_kit::release_render_target_brushes(&target);
+                        icons::release_factory_cache(&d2d._factory);
+                    }
+                    if !st.font.0.is_null() {
+                        let _ = DeleteObject(st.font);
+                    }
+                    if !st.field_brush.0.is_null() {
+                        let _ = DeleteObject(st.field_brush);
+                    }
+                    drop(st);
+                }
+                FIND_HWND.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if guard.is_some_and(|h| h == hwnd) {
+                            *guard = None;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub unsafe fn open(owner_hwnd: HWND) {
+        let existing = FIND_HWND.with(|s| s.try_borrow().ok().and_then(|g| *g));
+        if let Some(existing) = existing {
+            if IsWindow(existing).as_bool()
+                && GetParent(existing).ok() == Some(owner_hwnd)
+                && state(existing).is_some_and(|st| !st.closing)
+            {
+                if let Ok(edit) = GetDlgItem(existing, EDIT) {
+                    let _ = SetFocus(edit);
+                    let _ = SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                }
+                return;
+            }
+        }
+        close(owner_hwnd);
+
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return;
+        };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(find_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: FIND_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let scale = GetDpiForWindow(owner_hwnd).max(96) as f32 / 96.0;
+        let mut crc = RECT::default();
+        let _ = GetClientRect(owner_hwnd, &mut crc);
+        let client_w = (crc.right - crc.left).max(1) as f32 / scale;
+        let _ = compute_settings_layout(client_w);
+        let width_dip = POPUP_W.min((client_w - 20.0).max(220.0));
+        let dark = SETTINGS_WIN.with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .is_some_and(|s| s.as_ref().is_some_and(|st| resolve_dark(&st.config)))
+        });
+        let init_results = matches("");
+        let px = |dip: f32| (dip * scale).round() as i32;
+        let h_dip = popup_height_dip(init_results.len());
+
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            FIND_CLASS,
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            px(10.0),
+            px(10.0),
+            px(width_dip),
+            px(h_dip),
+            owner_hwnd,
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+
+        let font = CreateFontW(
+            -px(13.0),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w!("Microsoft YaHei UI"),
+        );
+        let field_brush = CreateSolidBrush(rgb_to_colorref(search_bg_rgb(dark)));
+        let st = Box::new(FindState {
+            owner_hwnd,
+            dark,
+            scale,
+            width_dip,
+            height_dip: h_dip,
+            font,
+            field_brush,
+            query: String::new(),
+            results: init_results,
+            selected_idx: 0,
+            hover_idx: None,
+            hover_clear: false,
+            hover_search: false,
+            scroll: 0,
+            tracking_mouse: false,
+            closing: false,
+            picked_tab: None,
+            d2d: init_find_d2d(hwnd).ok(),
+        });
+        let ptr = Box::into_raw(st);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        FIND_HWND.with(|s| {
+            if let Ok(mut guard) = s.try_borrow_mut() {
+                *guard = Some(hwnd);
+            }
+        });
+
+        let edit_w = (width_dip - PAD * 2.0 - 52.0).max(80.0);
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            w!(""),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
+            px(PAD + 28.0),
+            px(PAD + 7.0),
+            px(edit_w),
+            px(18.0),
+            hwnd,
+            HMENU(EDIT as usize as *mut _),
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if !edit.is_invalid() {
+            let _ = SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+            let _ = SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(80), LPARAM(0));
+            let _ = SetWindowTheme(
+                edit,
+                if dark {
+                    w!("DarkMode_Explorer")
+                } else {
+                    w!("Explorer")
+                },
+                PCWSTR::null(),
+            );
+            let _ = SetWindowSubclass(edit, Some(edit_proc), 1, hwnd.0 as usize);
+            let _ = ShowWindow(edit, SW_SHOW);
             let _ = SetFocus(edit);
-            let _ = SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            close(owner_hwnd);
             return;
         }
-        let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let px = |dip: f32| (dip * scale).round() as i32;
-        let ctl = |class, id: i32, style, y, h| CreateWindowExW(
-            WS_EX_CLIENTEDGE, class, w!(""), WINDOW_STYLE(WS_CHILD.0 | style),
-            px(10.0), px(y), px(274.0), px(h), hwnd, HMENU(id as usize as *mut _),
-            GetModuleHandleW(None).unwrap_or_default(), None,
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        let Ok(edit) = ctl(w!("EDIT"), EDIT, ES_AUTOHSCROLL as u32, 10.0, 29.0) else { return };
-        let Ok(list) = ctl(w!("LISTBOX"), LIST, LBS_NOTIFY as u32 | WS_VSCROLL.0, 39.0, 212.0) else { close(hwnd); return };
-        let font = CreateFontW(-px(14.0),0,0,0,400,0,0,0,1,0,0,5,0,w!("Microsoft YaHei UI"));
-        for control in [edit,list] {
-            let _ = SendMessageW(control, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
-            let _ = SetWindowPos(control, HWND_TOP, 0,0,0,0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-        }
-        let _ = SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(80), LPARAM(0));
-        let _ = SendMessageW(edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(w!("搜索设置，回车打开").as_ptr() as isize));
-        let _ = SetWindowSubclass(edit, Some(edit_proc), 1, hwnd.0 as usize);
-        refresh(hwnd);
-        let _ = SetFocus(edit);
+        let _ = InvalidateRect(hwnd, None, false);
     }
 
     #[test]
@@ -2377,7 +3315,9 @@ mod settings_find {
         assert_eq!(matches("隐藏 图标"), [SettingsTab::Trigger]);
         assert_eq!(matches("Markdown"), [SettingsTab::Notes]);
         assert!(matches("not-a-setting").is_empty());
-        for tab in ALL_TABS_ORDERED { assert!(matches(tab.label()).contains(&tab)); }
+        for tab in ALL_TABS_ORDERED {
+            assert!(matches(tab.label()).contains(&tab));
+        }
     }
 }
 
@@ -2401,40 +3341,27 @@ unsafe extern "system" fn settings_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{WM_COMMAND, EN_CHANGE, LBN_SELCHANGE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX};
     match msg {
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            use windows::Win32::Foundation::COLORREF;
-            use windows::Win32::Graphics::Gdi::{GetStockObject, SetBkColor, SetDCBrushColor, SetTextColor, DC_BRUSH, HDC};
-            let dark = SETTINGS_WIN.with(|slot| {
-                slot.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|st| resolve_dark(&st.config)))
-            });
-            if !dark {return DefWindowProcW(hwnd, msg, wparam, lparam)}
-            let dc = HDC(wparam.0 as *mut _);
-            let bg = COLORREF(0x002c2623);
-            let _ = SetBkColor(dc, bg);
-            let _ = SetTextColor(dc, COLORREF(0x00faf8f6));
-            let _ = SetDCBrushColor(dc, bg);
-            LRESULT(GetStockObject(DC_BRUSH).0 as isize)
-        }
-        WM_COMMAND => {
-            let id = (wparam.0 & 0xffff) as i32;
-            let code = (wparam.0 >> 16) as u32;
-            if id == settings_find::EDIT && code == EN_CHANGE {
-                settings_find::refresh(hwnd);
-            } else if id == settings_find::LIST && code == LBN_SELCHANGE {
-                let _ = PostMessageW(hwnd, settings_find::PICK, WPARAM(0), LPARAM(0));
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                settings_find::close(hwnd);
             }
-            LRESULT(0)
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         settings_find::PICK | settings_find::CLOSE => {
             let target = settings_find::selected(hwnd);
-            if msg == settings_find::PICK && target.is_none() { return LRESULT(0); }
+            if msg == settings_find::PICK && target.is_none() {
+                return LRESULT(0);
+            }
             settings_find::close(hwnd);
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
             if let Some(tab) = target.filter(|_| msg == settings_find::PICK) {
                 SETTINGS_WIN.with(|slot| {
-                    if let Some(st) = slot.borrow_mut().as_mut() { navigate_settings(st, tab); }
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            navigate_settings(st, tab);
+                        }
+                    }
                 });
                 widget_detail_view::close(hwnd);
                 zone_editor_view::close(hwnd);
@@ -2476,9 +3403,11 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_CLEAR_CONFIRM {
                 SETTINGS_WIN.with(|slot| {
-                    if let Some(ref mut st) = *slot.borrow_mut() {
-                        cancel_clear_confirm(st);
-                        let _ = InvalidateRect(hwnd, None, false);
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ref mut st) = *guard {
+                            cancel_clear_confirm(st);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 });
             }
@@ -2487,44 +3416,46 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
             SETTINGS_WIN.with(|slot| {
-                if let Some(ref mut st) = *slot.borrow_mut() {
-                    if st.tab == SettingsTab::Storage && st.is_source_menu_open() {
-                        let total_rows = 1 + st.clear_snap.sources.len();
-                        let max_scroll = total_rows.saturating_sub(CLEAR_SOURCE_MENU_MAX_ROWS);
-                        if max_scroll > 0 {
-                            if let SettingsInteraction::SourceMenu { ref mut scroll, .. } = st.interaction {
-                                let next = if delta > 0 {
-                                    scroll.saturating_sub(1)
-                                } else {
-                                    (*scroll + 1).min(max_scroll)
-                                };
-                                if next != *scroll {
-                                    *scroll = next;
-                                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut st) = *guard {
+                        if st.tab == SettingsTab::Storage && st.is_source_menu_open() {
+                            let total_rows = 1 + st.clear_snap.sources.len();
+                            let max_scroll = total_rows.saturating_sub(CLEAR_SOURCE_MENU_MAX_ROWS);
+                            if max_scroll > 0 {
+                                if let SettingsInteraction::SourceMenu { ref mut scroll, .. } = st.interaction {
+                                    let next = if delta > 0 {
+                                        scroll.saturating_sub(1)
+                                    } else {
+                                        (*scroll + 1).min(max_scroll)
+                                    };
+                                    if next != *scroll {
+                                        *scroll = next;
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
                                 }
                             }
-                        }
-                    } else if !widget_detail_view::is_open()
-                        && !zone_editor_view::is_open()
-                        && !notes_view::is_open()
-                    {
-                        let (client_w, win_h) = st
-                            .d2d
-                            .as_ref()
-                            .map(|d| {
-                                let sz = d.rt.GetSize();
-                                (sz.width, sz.height)
-                            })
-                            .unwrap_or((CLIENT_W_DIP as f32, CLIENT_H_DIP as f32));
-                        let layout = compute_settings_layout(client_w);
-                        let max_scroll =
-                            max_scroll_for_tab_cfg(st.tab, &st.config, win_h, layout.top_bar_h);
-                        if max_scroll > 0.0 {
-                            let step = (delta as f32 / 120.0) * 44.0;
-                            let next = (st.scroll_y - step).clamp(0.0, max_scroll);
-                            if (next - st.scroll_y).abs() > 0.25 {
-                                st.scroll_y = next;
-                                let _ = InvalidateRect(hwnd, None, false);
+                        } else if !widget_detail_view::is_open()
+                            && !zone_editor_view::is_open()
+                            && !notes_view::is_open()
+                        {
+                            let (client_w, win_h) = st
+                                .d2d
+                                .as_ref()
+                                .map(|d| {
+                                    let sz = d.rt.GetSize();
+                                    (sz.width, sz.height)
+                                })
+                                .unwrap_or((CLIENT_W_DIP as f32, CLIENT_H_DIP as f32));
+                            let layout = compute_settings_layout(client_w);
+                            let max_scroll =
+                                max_scroll_for_tab_cfg(st.tab, &st.config, win_h, layout.top_bar_h);
+                            if max_scroll > 0.0 {
+                                let step = (delta as f32 / 120.0) * 44.0;
+                                let next = (st.scroll_y - step).clamp(0.0, max_scroll);
+                                if (next - st.scroll_y).abs() > 0.25 {
+                                    st.scroll_y = next;
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
                             }
                         }
                     }
@@ -2573,6 +3504,7 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            settings_find::close(hwnd);
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             let suggested = lparam.0 as *const RECT;
             if !suggested.is_null() {
@@ -2589,18 +3521,20 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             let mut client_w = CLIENT_W_DIP as f32;
             SETTINGS_WIN.with(|slot| {
-                if let Some(ref st) = *slot.borrow() {
-                    if let Some(ref d2d) = st.d2d {
-                        if new_dpi > 0 {
-                            d2d.rt.SetDpi(new_dpi as f32, new_dpi as f32);
+                if let Ok(guard) = slot.try_borrow() {
+                    if let Some(ref st) = *guard {
+                        if let Some(ref d2d) = st.d2d {
+                            if new_dpi > 0 {
+                                d2d.rt.SetDpi(new_dpi as f32, new_dpi as f32);
+                            }
+                            let mut rc = RECT::default();
+                            let _ = GetClientRect(hwnd, &mut rc);
+                            let _ = d2d.rt.Resize(&D2D_SIZE_U {
+                                width: (rc.right - rc.left).max(1) as u32,
+                                height: (rc.bottom - rc.top).max(1) as u32,
+                            });
+                            client_w = d2d.rt.GetSize().width;
                         }
-                        let mut rc = RECT::default();
-                        let _ = GetClientRect(hwnd, &mut rc);
-                        let _ = d2d.rt.Resize(&D2D_SIZE_U {
-                            width: (rc.right - rc.left).max(1) as u32,
-                            height: (rc.bottom - rc.top).max(1) as u32,
-                        });
-                        client_w = d2d.rt.GetSize().width;
                     }
                 }
             });
@@ -2618,7 +3552,10 @@ unsafe extern "system" fn settings_wnd_proc(
             let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let mut need_track = false;
             SETTINGS_WIN.with(|slot| {
-                if let Some(ref mut st) = *slot.borrow_mut() {
+                let Ok(mut guard) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ref mut st) = *guard {
                     if !st.tracking_mouse {
                         st.tracking_mouse = true;
                         need_track = true;
@@ -2780,8 +3717,14 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u32;
-            if vk == b'F' as u32 && GetKeyState(VK_CONTROL.0 as i32) < 0
-                && SETTINGS_WIN.with(|slot| slot.borrow().as_ref().is_some_and(|st| st.recording_hotkey().is_none())) {
+            if vk == b'F' as u32
+                && GetKeyState(VK_CONTROL.0 as i32) < 0
+                && SETTINGS_WIN.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .is_some_and(|g| g.as_ref().is_some_and(|st| st.recording_hotkey().is_none()))
+                })
+            {
                 settings_find::open(hwnd);
                 return LRESULT(0);
             }
@@ -2797,7 +3740,10 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             let mut handled = false;
             SETTINGS_WIN.with(|slot| {
-                if let Some(ref mut st) = *slot.borrow_mut() {
+                let Ok(mut guard) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ref mut st) = *guard {
                     if let Some(field) = st.recording_hotkey() {
                         handled = true;
                         if vk == VK_ESCAPE.0 as u32 {
@@ -2877,7 +3823,10 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut pending_edge_bar_color_pick: Option<String> = None;
 
             SETTINGS_WIN.with(|slot| {
-                if let Some(ref mut st) = *slot.borrow_mut() {
+                let Ok(mut guard) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ref mut st) = *guard {
                     let (client_w, win_h) = st
                         .d2d
                         .as_ref()
@@ -3748,7 +4697,11 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             if let Some((cfg, dark)) = pending_zone_editor {
                 let win_w = SETTINGS_WIN
-                    .with(|slot| slot.borrow().as_ref().and_then(|st| st.d2d.as_ref().map(|d| d.rt.GetSize().width)))
+                    .with(|slot| {
+                        slot.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().and_then(|st| st.d2d.as_ref().map(|d| d.rt.GetSize().width)))
+                    })
                     .unwrap_or(CLIENT_W_DIP as f32);
                 zone_editor_view::open(hwnd, cfg, dark, compute_settings_layout(win_w).nav_w);
             }
@@ -3758,9 +4711,11 @@ unsafe extern "system" fn settings_wnd_proc(
             if let Some(current_hex) = pending_edge_bar_color_pick {
                 if let Some(picked) = pick_edge_bar_color_hex(hwnd, &current_hex) {
                     SETTINGS_WIN.with(|slot| {
-                        if let Some(ref mut st) = *slot.borrow_mut() {
-                            st.config.trigger.edge_bar_color = picked;
-                            push_config_update(st);
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            if let Some(ref mut st) = *guard {
+                                st.config.trigger.edge_bar_color = picked;
+                                push_config_update(st);
+                            }
                         }
                     });
                     let _ = InvalidateRect(hwnd, None, false);
@@ -3773,9 +4728,11 @@ unsafe extern "system" fn settings_wnd_proc(
                 if let Some(mut cfg) = zone_editor_view::take_save_request() {
                     cfg.normalize();
                     SETTINGS_WIN.with(|slot| {
-                        if let Some(st) = slot.borrow_mut().as_mut() {
-                            st.config.desktop_zones = cfg;
-                            push_config_update(st);
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            if let Some(st) = guard.as_mut() {
+                                st.config.desktop_zones = cfg;
+                                push_config_update(st);
+                            }
                         }
                     });
                 }
@@ -3788,30 +4745,42 @@ unsafe extern "system" fn settings_wnd_proc(
             if wparam.0 == 1 {
                 if let Some((target, cfg)) = widget_detail_view::take_save_request() {
                     SETTINGS_WIN.with(|slot| {
-                        if let Some(st) = slot.borrow_mut().as_mut() {
-                            let win_h = st.d2d.as_ref().map(|d| unsafe { d.rt.GetSize().height }).unwrap_or(CLIENT_H_DIP as f32);
-                            match target {
-                                widget_detail_view::DetailTarget::FixedNetwork => {
-                                    st.config.desktop_widgets.network_card = cfg;
-                                }
-                                widget_detail_view::DetailTarget::UserCard(i) => {
-                                    let n = st.config.desktop_widgets.widgets.len();
-                                    if i < n {
-                                        st.config.desktop_widgets.widgets[i] = cfg;
-                                        st.widget_page = i / card_rows_per_page(win_h);
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            if let Some(st) = guard.as_mut() {
+                                let win_h = st
+                                    .d2d
+                                    .as_ref()
+                                    .map(|d| unsafe { d.rt.GetSize().height })
+                                    .unwrap_or(CLIENT_H_DIP as f32);
+                                match target {
+                                    widget_detail_view::DetailTarget::FixedNetwork => {
+                                        st.config.desktop_widgets.network_card = cfg;
+                                    }
+                                    widget_detail_view::DetailTarget::UserCard(i) => {
+                                        let n = st.config.desktop_widgets.widgets.len();
+                                        if i < n {
+                                            st.config.desktop_widgets.widgets[i] = cfg;
+                                            st.widget_page = i / card_rows_per_page(win_h);
+                                        }
+                                    }
+                                    widget_detail_view::DetailTarget::NewCard(_) => {
+                                        let n = st.config.desktop_widgets.widgets.len();
+                                        if n < MAX_DESKTOP_WIDGETS {
+                                            st.config.desktop_widgets.widgets.push(cfg);
+                                            st.config.desktop_widgets.enabled = true;
+                                            let pages = st
+                                                .config
+                                                .desktop_widgets
+                                                .widgets
+                                                .len()
+                                                .div_ceil(card_rows_per_page(win_h))
+                                                .max(1);
+                                            st.widget_page = pages - 1;
+                                        }
                                     }
                                 }
-                                widget_detail_view::DetailTarget::NewCard(_) => {
-                                    let n = st.config.desktop_widgets.widgets.len();
-                                    if n < MAX_DESKTOP_WIDGETS {
-                                        st.config.desktop_widgets.widgets.push(cfg);
-                                        st.config.desktop_widgets.enabled = true;
-                                        let pages = st.config.desktop_widgets.widgets.len().div_ceil(card_rows_per_page(win_h)).max(1);
-                                        st.widget_page = pages - 1;
-                                    }
-                                }
+                                push_config_update(st);
                             }
-                            push_config_update(st);
                         }
                     });
                 }
@@ -3852,6 +4821,7 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            settings_find::close(hwnd);
             notes_view::close(hwnd);
             widget_detail_view::close(hwnd);
             zone_editor_view::close(hwnd);
